@@ -501,13 +501,20 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSortMenuItems() {
         shell_view::ShellSortField field;
         std::wstring label;
     };
-    const std::array<FolderSortSpec, 5> fields = {{
-        {shell_view::ShellSortField::Name, std::wstring(Tr(StringId::FileMgrColName))},
-        {shell_view::ShellSortField::DateAdded, std::wstring(Tr(StringId::FileMgrColDateAdded))},
-        {shell_view::ShellSortField::DateModified, std::wstring(Tr(StringId::FileMgrColDateModified))},
-        {shell_view::ShellSortField::ItemType, std::wstring(Tr(StringId::FileMgrColType))},
-        {shell_view::ShellSortField::Size, std::wstring(Tr(StringId::FileMgrColSize))},
-    }};
+    const bool is_cloud_scope = state_.is_cloud_sync_scope && !state_.is_zip_archive;
+    std::vector<FolderSortSpec> fields;
+    fields.reserve(6);
+    fields.push_back({shell_view::ShellSortField::Name, std::wstring(Tr(StringId::FileMgrColName))});
+    if (is_cloud_scope || state_.sort_field == shell_view::ShellSortField::CloudStatus) {
+        fields.push_back(
+            {shell_view::ShellSortField::CloudStatus, std::wstring(Tr(StringId::FileMgrColStatus))});
+    }
+    fields.push_back(
+        {shell_view::ShellSortField::DateAdded, std::wstring(Tr(StringId::FileMgrColDateAdded))});
+    fields.push_back(
+        {shell_view::ShellSortField::DateModified, std::wstring(Tr(StringId::FileMgrColDateModified))});
+    fields.push_back({shell_view::ShellSortField::ItemType, std::wstring(Tr(StringId::FileMgrColType))});
+    fields.push_back({shell_view::ShellSortField::Size, std::wstring(Tr(StringId::FileMgrColSize))});
 
     for (const auto& spec : fields) {
         ui::PopupMenuItem item{};
@@ -633,22 +640,6 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
             show_sub.submenu_items.push_back(std::move(cmd_item));
             has_pane_group = true;
         }
-        if (state_.location_kind == ExplorerLocationKind::ThisPc && on_toggle_this_pc_quick_access_) {
-            ui::PopupMenuItem qa_item{};
-            qa_item.label = is_en ? L"Quick access folders" : ZhUiC(L"快速访问文件夹");
-            qa_item.is_checked = state_.show_this_pc_quick_access;
-            const bool next_qa = !state_.show_this_pc_quick_access;
-            qa_item.on_invoke = [weak_self, next_qa]() {
-                if (auto locked = weak_self.lock()) {
-                    auto* self = static_cast<ExplorerCommandBar*>(locked.get());
-                    if (self->on_toggle_this_pc_quick_access_) {
-                        self->on_toggle_this_pc_quick_access_(next_qa);
-                    }
-                }
-            };
-            show_sub.submenu_items.push_back(std::move(qa_item));
-            has_pane_group = true;
-        }
 
         if (has_pane_group) {
             show_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
@@ -698,6 +689,50 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
         }
 
         items.push_back(std::move(show_sub));
+    }
+
+    // Symmetric container display submenus (sibling of 'Show'):
+    //   - Navigation pane display (only shown when the navigation pane itself is visible)
+    //   - This PC display (Quick access, and future mounted virtual cloud drives)
+    std::vector<ui::PopupMenuItem> nav_display_items;
+    if (state_.show_nav_pane && nav_pane_display_menu_builder_) {
+        nav_display_items = nav_pane_display_menu_builder_();
+    }
+    const bool has_nav_display = !nav_display_items.empty();
+    const bool has_this_pc_display = static_cast<bool>(on_toggle_this_pc_quick_access_);
+
+    if (has_nav_display || has_this_pc_display) {
+        items.push_back(ui::PopupMenuItem::Separator());
+    }
+
+    if (has_nav_display) {
+        ui::PopupMenuItem nav_sub{};
+        nav_sub.label = is_en ? L"Navigation pane display" : ZhUiC(L"导航窗格显示");
+        nav_sub.icon = FluentIconGlyph::GlobalNavButton;
+        nav_sub.submenu_items = std::move(nav_display_items);
+        items.push_back(std::move(nav_sub));
+    }
+
+    if (has_this_pc_display) {
+        ui::PopupMenuItem this_pc_sub{};
+        this_pc_sub.label = is_en ? L"This PC display" : ZhUiC(L"此电脑显示");
+        this_pc_sub.icon = FluentIconGlyph::ThisPC;
+
+        ui::PopupMenuItem qa_item{};
+        qa_item.label = is_en ? L"Quick access" : ZhUiC(L"快速访问");
+        qa_item.is_checked = state_.show_this_pc_quick_access;
+        const bool next_qa = !state_.show_this_pc_quick_access;
+        qa_item.on_invoke = [weak_self, next_qa]() {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<ExplorerCommandBar*>(locked.get());
+                if (self->on_toggle_this_pc_quick_access_) {
+                    self->on_toggle_this_pc_quick_access_(next_qa);
+                }
+            }
+        };
+        this_pc_sub.submenu_items.push_back(std::move(qa_item));
+
+        items.push_back(std::move(this_pc_sub));
     }
 
     return items;

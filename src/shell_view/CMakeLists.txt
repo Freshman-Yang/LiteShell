@@ -6,6 +6,8 @@ add_library(LiteShell.ShellView STATIC
     AppCatalogBridge.h
     DesktopNamespaceModel.h
     DesktopNamespaceModel.cpp
+    CloudSyncRootManager.h
+    CloudSyncRootManager.cpp
     IconExtractionPipeline.h
     IconExtractionPipeline.cpp
     PinnedItemsManager.h
@@ -39,6 +41,7 @@ target_link_libraries(LiteShell.ShellView
         LiteShell.LiteUI
         mpr
         bcrypt
+        cldapi
 )
 
 target_precompile_headers(LiteShell.ShellView REUSE_FROM LiteShell.OS)

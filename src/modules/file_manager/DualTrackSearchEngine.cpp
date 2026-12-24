@@ -986,6 +986,8 @@ std::shared_ptr<DirectorySnapshot> DualTrackSearchEngine::BuildSnapshotFromTrack
     snap->status = EnumerationStatus::Ok;
     snap->is_search_result = true;
     snap->is_downloads_root = base_snap ? base_snap->is_downloads_root : false;
+    snap->is_cloud_sync_scope = base_snap ? base_snap->is_cloud_sync_scope : false;
+    snap->cloud_sync_provider_name = base_snap ? base_snap->cloud_sync_provider_name : L"";
     snap->sort_field = base_snap ? base_snap->sort_field : shell_view::ShellSortField::Name;
     snap->sort_ascending = base_snap ? base_snap->sort_ascending : true;
     if (base_snap && !track1_step.matched_base_indices.empty()) {
@@ -1070,6 +1072,7 @@ std::shared_ptr<DirectorySnapshot> DualTrackSearchEngine::BuildSnapshotFromTrack
         dst.is_hidden = rec.is_hidden;
         dst.is_reparse_point = rec.is_reparse_point;
         dst.is_cloud_placeholder = rec.is_cloud_placeholder;
+        dst.cloud_sync_state = rec.cloud_sync_state;
         dst.is_archive = rec.is_archive;
         dst.is_shortcut = rec.is_shortcut;
         dst.is_executable = rec.is_executable;
@@ -1333,8 +1336,10 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                         const bool is_surrogate_reparse =
                             DirectoryEnumerator::IsNameSurrogateReparsePoint(attrs, ffd.dwReserved0);
 
-                        // Enqueue child directory for next BFS level (pruning symlinks/junctions!)
+                        // Enqueue child directory for next BFS level (pruning symlinks/junctions
+                        // and unpopulated cloud directories to avoid network population storms!)
                         if (is_dir && !is_surrogate_reparse &&
+                            !shell_view::CloudSyncRootManager::IsUnhydratedCloudDirectoryAttributes(attrs) &&
                             current_dir_task.depth < kMaxRecursiveBfsDepth) {
                             std::wstring child_full = current_dir_task.folder_path;
                             if (!child_full.empty() && child_full.back() != L'\\') {
@@ -1465,6 +1470,11 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                             item.is_reparse_point = is_surrogate_reparse;
                             item.is_cloud_placeholder =
                                 DirectoryEnumerator::IsCloudPlaceholderAttributes(attrs);
+                            item.cloud_sync_state =
+                                shell_view::CloudSyncRootManager::ClassifyCloudSyncState(
+                                    attrs,
+                                    ffd.dwReserved0,
+                                    c->base_snap && c->base_snap->is_cloud_sync_scope);
                             item.is_archive = !is_dir && DirectoryEnumerator::IsArchiveExtension(ext);
                             item.is_shortcut = !is_dir && (ext == L".lnk" || ext == L".url");
                             item.is_executable = !is_dir && IsExecutableExtensionLower(ext);

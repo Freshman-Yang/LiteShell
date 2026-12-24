@@ -3777,7 +3777,34 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
 
     std::vector<ui::PopupMenuItem> items;
 
-    if (on_toggle_nav_pane_ || on_toggle_command_bar_ || on_toggle_quick_access_section_) {
+    // Scoped 'This PC display' submenu (mirrors Command Bar -> View -> This PC display).
+    {
+        ui::PopupMenuItem this_pc_sub{};
+        this_pc_sub.label = is_en ? L"This PC display" : ZhUiC(L"此电脑显示");
+        this_pc_sub.icon = core::FluentIconGlyph::ThisPC;
+
+        const bool cur_qa = is_quick_access_section_visible_
+                                ? is_quick_access_section_visible_()
+                                : show_quick_access_section_;
+        ui::PopupMenuItem qa_it{};
+        qa_it.label = is_en ? L"Quick access" : ZhUiC(L"快速访问");
+        qa_it.is_checked = cur_qa;
+        qa_it.on_invoke = [weak_self, next = !cur_qa]() {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                if (self->on_toggle_quick_access_section_) {
+                    self->on_toggle_quick_access_section_(next);
+                } else {
+                    self->SetShowQuickAccessSection(next);
+                }
+            }
+        };
+        this_pc_sub.submenu_items.push_back(std::move(qa_it));
+
+        items.push_back(std::move(this_pc_sub));
+    }
+
+    if (on_toggle_nav_pane_ || on_toggle_command_bar_) {
         ui::PopupMenuItem view_sub{};
         view_sub.label = is_en ? L"View" : ZhUiC(L"查看");
         view_sub.icon = core::FluentIconGlyph::ViewList;
@@ -3798,25 +3825,6 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
             auto cb = on_toggle_command_bar_;
             cmd_it.on_invoke = [cb, next = !cur_cmd]() { cb(next); };
             view_sub.submenu_items.push_back(std::move(cmd_it));
-        }
-        {
-            const bool cur_qa = is_quick_access_section_visible_
-                                    ? is_quick_access_section_visible_()
-                                    : show_quick_access_section_;
-            ui::PopupMenuItem qa_it{};
-            qa_it.label = is_en ? L"Quick access folders" : ZhUiC(L"快速访问文件夹");
-            qa_it.is_checked = cur_qa;
-            qa_it.on_invoke = [weak_self, next = !cur_qa]() {
-                if (auto locked = weak_self.lock()) {
-                    auto* self = static_cast<ThisPcDrivesView*>(locked.get());
-                    if (self->on_toggle_quick_access_section_) {
-                        self->on_toggle_quick_access_section_(next);
-                    } else {
-                        self->SetShowQuickAccessSection(next);
-                    }
-                }
-            };
-            view_sub.submenu_items.push_back(std::move(qa_it));
         }
         items.push_back(std::move(view_sub));
     }

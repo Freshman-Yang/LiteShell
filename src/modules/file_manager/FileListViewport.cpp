@@ -10,6 +10,7 @@
 #include "common/ImeCompat.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include <aclapi.h>
 #include <sddl.h>
 
@@ -103,7 +104,25 @@ constexpr float kDetailsTextLeftOffsetDip =
 
 [[nodiscard]] shell_view::ShellSortField ColumnIndexToSortField(
     size_t col_idx,
-    bool use_date_added = false) noexcept {
+    bool use_date_added = false,
+    bool has_status_col = false) noexcept {
+    if (has_status_col) {
+        switch (col_idx) {
+            case 1:
+                return shell_view::ShellSortField::CloudStatus;
+            case 2:
+                return use_date_added
+                    ? shell_view::ShellSortField::DateAdded
+                    : shell_view::ShellSortField::DateModified;
+            case 3:
+                return shell_view::ShellSortField::ItemType;
+            case 4:
+                return shell_view::ShellSortField::Size;
+            case 0:
+            default:
+                return shell_view::ShellSortField::Name;
+        }
+    }
     switch (col_idx) {
         case 1:
             return use_date_added
@@ -119,10 +138,134 @@ constexpr float kDetailsTextLeftOffsetDip =
     }
 }
 
+[[nodiscard]] constexpr bool IsStatusColumnIndex(size_t col_idx, bool has_status_col) noexcept {
+    return has_status_col && col_idx == 1u;
+}
+
+[[nodiscard]] constexpr bool IsSizeColumnIndex(size_t col_idx, bool has_status_col) noexcept {
+    return col_idx == (has_status_col ? 4u : 3u);
+}
+
+[[nodiscard]] constexpr StringId GetColumnHeaderTitleId(
+    size_t col_idx,
+    bool use_date_added,
+    bool has_status_col) noexcept {
+    if (has_status_col) {
+        switch (col_idx) {
+            case 0: return StringId::FileMgrColName;
+            case 1: return StringId::FileMgrColStatus;
+            case 2: return use_date_added ? StringId::FileMgrColDateAdded : StringId::FileMgrColDateModified;
+            case 3: return StringId::FileMgrColType;
+            case 4:
+            default: return StringId::FileMgrColSize;
+        }
+    }
+    switch (col_idx) {
+        case 0: return StringId::FileMgrColName;
+        case 1: return use_date_added ? StringId::FileMgrColDateAdded : StringId::FileMgrColDateModified;
+        case 2: return StringId::FileMgrColType;
+        case 3:
+        default: return StringId::FileMgrColSize;
+    }
+}
+
+void DrawCloudStatusColumnIcon(
+    const ui::PaintContext& ctx,
+    shell_view::CloudSyncState state,
+    const RectF& cell_rc,
+    float opacity) {
+    if (state == shell_view::CloudSyncState::None || ctx.dc == nullptr || ctx.brushes == nullptr) {
+        return;
+    }
+    const ColorRgba txt_pri = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+    const bool is_dark = (txt_pri.r > 0.5f);
+    const float alpha = std::clamp(opacity * ctx.accumulated_opacity, 0.0f, 1.0f);
+    const PointF c = cell_rc.Center();
+
+    if (state == shell_view::CloudSyncState::OnlineOnly) {
+        ColorRgba col = is_dark ? ColorRgba::FromHex("#4CC2FF") : ColorRgba::FromHex("#0078D4");
+        col.a *= alpha;
+        if (auto* b = ctx.brushes->GetOrCreateSolidBrush(col)) {
+            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::Cloud, cell_rc, b, 14.0f);
+        }
+        return;
+    }
+
+    if (state == shell_view::CloudSyncState::SyncPending) {
+        ColorRgba col = is_dark ? ColorRgba::FromHex("#4CC2FF") : ColorRgba::FromHex("#0078D4");
+        col.a *= alpha;
+        if (auto* b = ctx.brushes->GetOrCreateSolidBrush(col)) {
+            ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::Refresh, cell_rc, b, 12.5f);
+        }
+        return;
+    }
+
+    if (state == shell_view::CloudSyncState::LocallyAvailable) {
+        ColorRgba col = is_dark ? ColorRgba::FromHex("#6CCB5F") : ColorRgba::FromHex("#107C10");
+        col.a *= alpha;
+        if (auto* b = ctx.brushes->GetOrCreateSolidBrush(col)) {
+            const float r = 5.75f;
+            ctx.dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(c.x, c.y), r, r), b, 1.35f);
+            ctx.dc->DrawLine(
+                D2D1::Point2F(c.x - 2.6f, c.y + 0.1f),
+                D2D1::Point2F(c.x - 0.6f, c.y + 2.2f),
+                b,
+                1.35f);
+            ctx.dc->DrawLine(
+                D2D1::Point2F(c.x - 0.8f, c.y + 2.2f),
+                D2D1::Point2F(c.x + 2.8f, c.y - 1.9f),
+                b,
+                1.35f);
+        }
+        return;
+    }
+
+    if (state == shell_view::CloudSyncState::AlwaysAvailable) {
+        ColorRgba bg = is_dark ? ColorRgba::FromHex("#54B054") : ColorRgba::FromHex("#107C10");
+        bg.a *= alpha;
+        ColorRgba fg = ColorRgba{1.0f, 1.0f, 1.0f, alpha};
+        if (auto* bg_b = ctx.brushes->GetOrCreateSolidBrush(bg)) {
+            ctx.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(c.x, c.y), 6.2f, 6.2f), bg_b);
+        }
+        if (auto* fg_b = ctx.brushes->GetOrCreateSolidBrush(fg)) {
+            ctx.dc->DrawLine(
+                D2D1::Point2F(c.x - 2.8f, c.y + 0.2f),
+                D2D1::Point2F(c.x - 0.6f, c.y + 2.4f),
+                fg_b,
+                1.45f);
+            ctx.dc->DrawLine(
+                D2D1::Point2F(c.x - 0.8f, c.y + 2.4f),
+                D2D1::Point2F(c.x + 3.0f, c.y - 2.0f),
+                fg_b,
+                1.45f);
+        }
+    }
+}
+
 [[nodiscard]] std::wstring_view GetEntryColumnText(
     const DirectoryEntry& entry,
     size_t col_idx,
-    bool use_date_added = false) noexcept {
+    bool use_date_added = false,
+    bool has_status_col = false) noexcept {
+    if (has_status_col) {
+        switch (col_idx) {
+            case 0:
+                return entry.display_name;
+            case 1:
+                return {};
+            case 2:
+                if (use_date_added && !entry.formatted_added_date.empty()) {
+                    return entry.formatted_added_date;
+                }
+                return entry.formatted_date;
+            case 3:
+                return entry.type_name;
+            case 4:
+                return entry.formatted_size;
+            default:
+                return {};
+        }
+    }
     switch (col_idx) {
         case 0:
             return entry.display_name;
@@ -285,6 +428,10 @@ public:
 
     bool ShouldAllowItemHoverAtViewportPoint(PointF local_pt_dip) const noexcept override {
         return !(owner_ != nullptr && owner_->IsPointInDetailsRightBlankZone(local_pt_dip));
+    }
+
+    [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override {
+        return (owner_ != nullptr) ? owner_->GetTooltipTextAtViewportPoint(local_pos_dip) : std::wstring{};
     }
 
     void OnMouseMove(ui::MouseEvent& event) override {
@@ -1051,6 +1198,10 @@ void FileListViewport::ApplyPostRenameSnapshotUpdate(
     next_snap->is_partial_progressive = snapshot_->is_partial_progressive;
     next_snap->is_search_result = snapshot_->is_search_result;
     next_snap->is_downloads_root = snapshot_->is_downloads_root;
+    next_snap->is_zip_archive_view = snapshot_->is_zip_archive_view;
+    next_snap->is_read_only_volume = snapshot_->is_read_only_volume;
+    next_snap->is_cloud_sync_scope = snapshot_->is_cloud_sync_scope;
+    next_snap->cloud_sync_provider_name = snapshot_->cloud_sync_provider_name;
     next_snap->is_incremental_watcher_update = true;
     next_snap->backing_arena_owner =
         (snapshot_->string_arena.GetTotalAllocatedChars() > 0 || !snapshot_->backing_arena_owner)
@@ -1178,7 +1329,14 @@ void FileListViewport::BindSnapshot(
             viewport_->GetMarqueeBox().End();
         }
     }
+    const bool prev_has_status_col = HasCloudStatusColumn();
     snapshot_ = std::move(snapshot);
+    if (prev_has_status_col != HasCloudStatusColumn()) {
+        hovered_header_col_.reset();
+        hovered_divider_col_.reset();
+        dragging_divider_col_.reset();
+        SyncHorizontalScrollBar();
+    }
     const size_t visible_count = snapshot_ ? snapshot_->GetVisibleCount() : 0;
 
     if (btn_request_admin_) {
@@ -1428,6 +1586,7 @@ void FileListViewport::SetColumnWidths(const FileManagerColumnsState& cols) {
 
 float FileListViewport::GetTotalColumnsWidthDip() const noexcept {
     return columns_.col_name_width_dip +
+           (HasCloudStatusColumn() ? col_status_width_dip_ : 0.0f) +
            columns_.col_date_width_dip +
            columns_.col_type_width_dip +
            columns_.col_size_width_dip;
@@ -1454,19 +1613,38 @@ void FileListViewport::HandleBlankAreaContextMenu(const ui::MouseEvent& event) {
     HandleItemContextMenu(std::nullopt, event);
 }
 
-std::array<float, 4> FileListViewport::GetColumnWidthsArray() const noexcept {
+std::array<float, 5> FileListViewport::GetColumnWidthsArray() const noexcept {
+    if (HasCloudStatusColumn()) {
+        return {
+            columns_.col_name_width_dip,
+            col_status_width_dip_,
+            columns_.col_date_width_dip,
+            columns_.col_type_width_dip,
+            columns_.col_size_width_dip,
+        };
+    }
     return {
         columns_.col_name_width_dip,
         columns_.col_date_width_dip,
         columns_.col_type_width_dip,
         columns_.col_size_width_dip,
+        0.0f,
     };
 }
 
 void FileListViewport::SetColumnWidthByIndex(size_t col_index, float width_dip) {
     CommitInlineRenameIfActive();
+    const bool has_status = HasCloudStatusColumn();
+    if (IsStatusColumnIndex(col_index, has_status)) {
+        col_status_width_dip_ = std::clamp(width_dip, 48.0f, 160.0f);
+        SyncHorizontalScrollBar();
+        Invalidate();
+        return;
+    }
+
     const float clamped = (std::max)(FileManagerColumnsState::kMinColumnWidthDip, width_dip);
-    switch (col_index) {
+    const size_t base_idx = (has_status && col_index > 1u) ? (col_index - 1u) : col_index;
+    switch (base_idx) {
         case 0:
             columns_.col_name_width_dip = clamped;
             break;
@@ -1493,8 +1671,53 @@ void FileListViewport::SetColumnWidthByIndex(size_t col_index, float width_dip) 
     Invalidate();
 }
 
+std::wstring FileListViewport::GetTooltipTextAtViewportPoint(PointF viewport_local_pos_dip) const {
+    if (view_mode_ != FileExplorerViewMode::Details ||
+        !HasCloudStatusColumn() ||
+        !snapshot_ ||
+        !viewport_ ||
+        viewport_local_pos_dip.y < kDetailsHeaderHeightDip) {
+        return {};
+    }
+    const float status_left = columns_.col_name_width_dip - horizontal_scroll_dip_;
+    const float status_right = status_left + col_status_width_dip_;
+    if (viewport_local_pos_dip.x < status_left || viewport_local_pos_dip.x >= status_right) {
+        return {};
+    }
+    const auto hit_idx = viewport_->HitTestItemAtViewportLocalPoint(viewport_local_pos_dip);
+    if (!hit_idx.has_value() || *hit_idx >= snapshot_->GetVisibleCount()) {
+        return {};
+    }
+    const DirectoryEntry& entry = snapshot_->GetSortedEntry(*hit_idx);
+    return shell_view::CloudSyncRootManager::GetCloudSyncStateLabel(entry.cloud_sync_state);
+}
+
 void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
-    if (column_index >= 4 || !snapshot_) {
+    const bool has_status = HasCloudStatusColumn();
+    const size_t col_count = has_status ? 5u : 4u;
+    if (column_index >= col_count || !snapshot_) {
+        return;
+    }
+
+    const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
+    if (IsStatusColumnIndex(column_index, has_status)) {
+        float status_w = 58.0f;
+        if (brush_cache_ != nullptr) {
+            if (auto hdr_layout = brush_cache_->CreateTextLayout(
+                    Tr(StringId::FileMgrColStatus),
+                    TextFormatRole::BodyStrong,
+                    4096.0f,
+                    kDetailsHeaderHeightDip,
+                    false)) {
+                DWRITE_TEXT_METRICS hdr_tm{};
+                if (SUCCEEDED(hdr_layout->GetMetrics(&hdr_tm))) {
+                    status_w = (std::max)(
+                        status_w,
+                        std::ceil(hdr_tm.widthIncludingTrailingWhitespace) + 28.0f);
+                }
+            }
+        }
+        SetColumnWidthByIndex(column_index, status_w);
         return;
     }
 
@@ -1521,12 +1744,12 @@ void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
     uint16_t min_weight_in_top_k = 0;
     size_t min_slot_in_top_k = 0;
 
-    const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
     for (size_t i = 0; i < total; ++i) {
         const DirectoryEntry& e = snapshot_->GetSortedEntry(i);
         const uint16_t w = (column_index == 0)
             ? e.visual_name_weight
-            : DirectoryEnumerator::ComputeVisualLengthWeight(GetEntryColumnText(e, column_index, use_date_added));
+            : DirectoryEnumerator::ComputeVisualLengthWeight(
+                  GetEntryColumnText(e, column_index, use_date_added, has_status));
         if (w == 0) {
             continue;
         }
@@ -1564,16 +1787,10 @@ void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
     // Exact DirectWrite pixel width measurement over ONLY:
     //   1. Column header title (+ sort indicator space)
     //   2. Currently visible viewport rows + Top-32 visual-weight candidates (< 0.3ms on 100K items)
-    const std::array<StringId, 4> kHeaderTitleIds = {
-        StringId::FileMgrColName,
-        use_date_added ? StringId::FileMgrColDateAdded : StringId::FileMgrColDateModified,
-        StringId::FileMgrColType,
-        StringId::FileMgrColSize};
-
     float max_text_width_dip = 48.0f;
     if (brush_cache_ != nullptr) {
         if (auto hdr_layout = brush_cache_->CreateTextLayout(
-                Tr(kHeaderTitleIds[column_index]),
+                Tr(GetColumnHeaderTitleId(column_index, use_date_added, has_status)),
                 TextFormatRole::BodyStrong,
                 4096.0f,
                 kDetailsHeaderHeightDip,
@@ -1591,7 +1808,7 @@ void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
         (column_index == 0) ? TextFormatRole::Body : TextFormatRole::Caption;
     for (size_t idx : candidates) {
         const DirectoryEntry& e = snapshot_->GetSortedEntry(idx);
-        const std::wstring_view text = GetEntryColumnText(e, column_index, use_date_added);
+        const std::wstring_view text = GetEntryColumnText(e, column_index, use_date_added, has_status);
         if (text.empty()) {
             continue;
         }
@@ -1772,6 +1989,10 @@ shell_view::IconExtractionRequest FileListViewport::BuildIconExtractionRequest(
         req.target_size_px = shell_view::ResolveTierPhysicalSizePx(tier, dpi);
     }
     req.file_attributes = entry.file_attributes;
+    req.is_cloud_reparse_only =
+        entry.file_attributes != INVALID_FILE_ATTRIBUTES &&
+        ((entry.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) &&
+        !entry.is_reparse_point;
     if (entry.kind == shell_view::ShellItemKind::Directory) {
         req.folder_content_stamp = entry.last_write_time_100ns;
     }
@@ -1789,16 +2010,24 @@ shell_view::IconExtractionRequest FileListViewport::BuildIconExtractionRequest(
     if (entry.is_shortcut || entry.is_reparse_point) {
         req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::ShortcutArrow;
     }
-    if (entry.is_cloud_placeholder) {
-        req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudPending;
-    } else if (entry.file_attributes != INVALID_FILE_ATTRIBUTES &&
-               (entry.file_attributes & 0x00080000u) != 0) { // FILE_ATTRIBUTE_PINNED
-        req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudSynced;
+    // In Grid views, draw crisp 4-state cloud sync badges on the icon corner.
+    // In Details view, sync status is shown in the dedicated Status column to keep 18px icons crisp.
+    if (view_mode_ != FileExplorerViewMode::Details) {
+        if (entry.cloud_sync_state != shell_view::CloudSyncState::None) {
+            req.overlay_flags =
+                req.overlay_flags | shell_view::CloudSyncStateToOverlayFlag(entry.cloud_sync_state);
+        } else if (entry.is_cloud_placeholder &&
+                   !shell_view::CloudSyncRootManager::IsExcludedCloudAttributes(entry.file_attributes)) {
+            req.overlay_flags = req.overlay_flags | shell_view::IconOverlayFlags::CloudOnlineOnly;
+        }
     }
     // Deep-Water Guard 1: Never read file stream for cloud placeholders or virtual .zip entries!
+    const bool is_unhydrated_cloud =
+        entry.is_cloud_placeholder ||
+        entry.cloud_sync_state == shell_view::CloudSyncState::OnlineOnly;
     req.allow_content_thumbnail =
         (view_mode_ != FileExplorerViewMode::Details) &&
-        !entry.is_cloud_placeholder &&
+        !is_unhydrated_cloud &&
         !(snapshot_ && snapshot_->is_zip_archive_view);
     req.callback_owner_id = reinterpret_cast<uint64_t>(this);
     return req;
@@ -2193,19 +2422,15 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
     }
 
     const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
-    const std::array<StringId, 4> col_titles = {
-        StringId::FileMgrColName,
-        use_date_added ? StringId::FileMgrColDateAdded : StringId::FileMgrColDateModified,
-        StringId::FileMgrColType,
-        StringId::FileMgrColSize,
-    };
+    const bool has_status = HasCloudStatusColumn();
+    const size_t col_count = has_status ? 5u : 4u;
     const auto col_widths = GetColumnWidthsArray();
     const shell_view::ShellSortField active_sort =
         snapshot_ ? snapshot_->sort_field : shell_view::ShellSortField::Name;
     const bool sort_asc = snapshot_ ? snapshot_->sort_ascending : true;
 
     float x = -horizontal_scroll_dip_;
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < col_count; ++i) {
         const float w = col_widths[i];
         const RectF col_rc = RectF::FromXYWH(x, 0.0f, w, kDetailsHeaderHeightDip);
         x += w;
@@ -2226,7 +2451,7 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
             }
         }
 
-        const bool is_sorted_col = (ColumnIndexToSortField(i, use_date_added) == active_sort);
+        const bool is_sorted_col = (ColumnIndexToSortField(i, use_date_added, has_status) == active_sort);
         const float text_pad_left = (i == 0)
             ? (show_item_checkboxes_
                    ? (ui::kDetailsHeaderCheckBoxLeftDip + ui::kDetailsItemCheckBoxSizeDip + 6.0f)
@@ -2256,11 +2481,11 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
                 12.0f,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
-                (i == 3) ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING,
+                IsSizeColumnIndex(i, has_status) ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 DWRITE_WORD_WRAPPING_NO_WRAP);
             auto layout = ctx.brushes->GetOrCreateTextLayout(
-                Tr(col_titles[i]),
+                Tr(GetColumnHeaderTitleId(i, use_date_added, has_status)),
                 hdr_fmt,
                 text_max_w,
                 kDetailsHeaderHeightDip,
@@ -2312,7 +2537,7 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
                 }
             }
         } else if (auto* border = ctx.brushes->GetBrush(ThemeBrushRole::BorderSubtle)) {
-            const float tick_h = (i == 3) ? 18.0f : 14.0f;
+            const float tick_h = IsSizeColumnIndex(i, has_status) ? 18.0f : 14.0f;
             const float tick_top = (kDetailsHeaderHeightDip - tick_h) * 0.5f;
             ctx.dc->DrawLine(
                 D2D1::Point2F(div_x, tick_top),
@@ -2713,11 +2938,22 @@ void FileListViewport::PaintListOrGridItem(
         DWRITE_WORD_WRAPPING_NO_WRAP);
 
     const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
-    for (size_t c = 1; c < 4; ++c) {
+    const bool has_status = HasCloudStatusColumn();
+    const size_t col_count = has_status ? 5u : 4u;
+    for (size_t c = 1; c < col_count; ++c) {
         const float cw = col_widths[c];
-        const std::wstring_view col_text = GetEntryColumnText(entry, c, use_date_added);
+        if (IsStatusColumnIndex(c, has_status)) {
+            if (cw >= 16.0f && entry.cloud_sync_state != shell_view::CloudSyncState::None) {
+                const RectF status_rc = RectF::FromXYWH(
+                    col_x, item_local_rect_dip.top, cw, item_local_rect_dip.Height());
+                DrawCloudStatusColumnIcon(ctx, entry.cloud_sync_state, status_rc, content_opacity);
+            }
+            col_x += cw;
+            continue;
+        }
+        const std::wstring_view col_text = GetEntryColumnText(entry, c, use_date_added, has_status);
         if (!col_text.empty() && cw > 16.0f && sec_brush != nullptr) {
-            auto layout = (c == 3 && trailing_caption_fmt != nullptr)
+            auto layout = (IsSizeColumnIndex(c, has_status) && trailing_caption_fmt != nullptr)
                 ? ctx.brushes->GetOrCreateTextLayout(
                       col_text,
                       trailing_caption_fmt,
@@ -3078,8 +3314,9 @@ std::optional<size_t> FileListViewport::HitTestHeaderDividerIndex(
         return std::nullopt;
     }
     const auto widths = GetColumnWidthsArray();
+    const size_t col_count = GetActiveColumnCount();
     float div_x = -horizontal_scroll_dip_;
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < col_count; ++i) {
         div_x += widths[i];
         if (std::abs(local_pos_dip.x - div_x) <= kColumnDividerHitRadiusDip) {
             return i;
@@ -3096,8 +3333,9 @@ std::optional<size_t> FileListViewport::HitTestHeaderColumnIndex(
         return std::nullopt;
     }
     const auto widths = GetColumnWidthsArray();
+    const size_t col_count = GetActiveColumnCount();
     float x = -horizontal_scroll_dip_;
-    for (size_t i = 0; i < 4; ++i) {
+    for (size_t i = 0; i < col_count; ++i) {
         if (local_pos_dip.x >= x && local_pos_dip.x < x + widths[i]) {
             return i;
         }
@@ -3225,7 +3463,8 @@ void FileListViewport::OnMouseDown(ui::MouseEvent& event) {
         const auto col_idx = HitTestHeaderColumnIndex(pt);
         if (col_idx.has_value() && on_sort_changed_) {
             const bool use_date_added = ShouldUseDateAddedColumn(snapshot_.get());
-            const shell_view::ShellSortField target_field = ColumnIndexToSortField(*col_idx, use_date_added);
+            const shell_view::ShellSortField target_field =
+                ColumnIndexToSortField(*col_idx, use_date_added, HasCloudStatusColumn());
             const shell_view::ShellSortField cur_field =
                 snapshot_ ? snapshot_->sort_field : shell_view::ShellSortField::Name;
             const bool cur_asc = snapshot_ ? snapshot_->sort_ascending : true;
@@ -4087,6 +4326,7 @@ void FileListViewport::HandleItemContextMenu(
             bg_state.show_nav_pane = is_nav_pane_visible_ ? is_nav_pane_visible_() : true;
             bg_state.sort_field = snapshot_->sort_field;
             bg_state.sort_ascending = snapshot_->sort_ascending;
+            bg_state.is_cloud_sync_scope = snapshot_->is_cloud_sync_scope;
 
             std::wstring physical_dir = snapshot_->folder_path;
             if (physical_dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
@@ -4651,6 +4891,10 @@ void FileListViewport::DeleteSelectedItems(bool permanent) {
                     next_snap->is_partial_progressive = snapshot_->is_partial_progressive;
                     next_snap->is_search_result = true;
                     next_snap->is_downloads_root = snapshot_->is_downloads_root;
+                    next_snap->is_zip_archive_view = snapshot_->is_zip_archive_view;
+                    next_snap->is_read_only_volume = snapshot_->is_read_only_volume;
+                    next_snap->is_cloud_sync_scope = snapshot_->is_cloud_sync_scope;
+                    next_snap->cloud_sync_provider_name = snapshot_->cloud_sync_provider_name;
                     next_snap->is_incremental_watcher_update = true;
                     next_snap->backing_arena_owner =
                         (snapshot_->string_arena.GetTotalAllocatedChars() > 0 ||

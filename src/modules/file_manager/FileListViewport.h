@@ -225,11 +225,18 @@ private:
         const std::wstring& new_full_path,
         const std::wstring& fallback_new_raw_name);
 
+    [[nodiscard]] bool HasCloudStatusColumn() const noexcept {
+        return snapshot_ != nullptr && snapshot_->is_cloud_sync_scope;
+    }
+    [[nodiscard]] size_t GetActiveColumnCount() const noexcept {
+        return HasCloudStatusColumn() ? 5u : 4u;
+    }
     [[nodiscard]] float GetTotalColumnsWidthDip() const noexcept;
-    [[nodiscard]] std::array<float, 4> GetColumnWidthsArray() const noexcept;
+    [[nodiscard]] std::array<float, 5> GetColumnWidthsArray() const noexcept;
     void SetColumnWidthByIndex(size_t col_index, float width_dip);
     [[nodiscard]] std::optional<size_t> HitTestHeaderDividerIndex(PointF local_pos_dip) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestHeaderColumnIndex(PointF local_pos_dip) const noexcept;
+    [[nodiscard]] std::wstring GetTooltipTextAtViewportPoint(PointF viewport_local_pos_dip) const;
 
     [[nodiscard]] float GetDetailsCheckboxSlotWidthDip() const noexcept;
     [[nodiscard]] float GetDetailsIconLeftOffsetDip() const noexcept;
@@ -379,6 +386,7 @@ private:
     bool slow_rename_timer_running_ = false;
 
     // Column header interaction state
+    float col_status_width_dip_ = 58.0f;
     std::optional<size_t> hovered_header_col_;
     std::optional<size_t> hovered_divider_col_;
     std::optional<size_t> dragging_divider_col_;

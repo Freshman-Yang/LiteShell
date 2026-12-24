@@ -3,12 +3,14 @@
 #include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
+#include "modules/file_manager/FileManagerStateStore.h"
 #include "modules/file_manager/TabBarController.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "modules/file_manager/ThisPcDrivesView.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include <cfgmgr32.h>
 #include <cwctype>
@@ -734,6 +736,16 @@ void NavigationSidebarView::RefreshSidebarEntries() {
             }
         });
 
+    // Refresh OS-standard Cloud Filter sync roots (OneDrive, iCloud Drive, etc.) asynchronously
+    shell_view::CloudSyncRootManager::RefreshSyncRootsAsync(
+        thread_pool_,
+        event_bus_,
+        [this, alive]() {
+            if (alive && alive->load(std::memory_order_acquire)) {
+                RebuildVisibleEntries();
+            }
+        });
+
     // Re-validate any currently expanded tree nodes in the background, and invalidate
     // collapsed caches (retaining local probe_state with probe_stale=true to avoid flicker,
     // while immediately resetting non-auto-probed remote/optical nodes to Unknown).
@@ -815,6 +827,7 @@ void NavigationSidebarView::SyncDirectoryHasSubfolders(
         bool visible_chevron_mismatch = false;
         for (auto& entry : entries_) {
             if ((entry.kind == SidebarItemKind::DriveVolume ||
+                 entry.kind == SidebarItemKind::CloudSyncRoot ||
                  entry.kind == SidebarItemKind::LinuxDistro ||
                  entry.kind == SidebarItemKind::TreeDirectory) &&
                 !entry.target_path.empty() &&
@@ -835,6 +848,7 @@ void NavigationSidebarView::SyncDirectoryHasSubfolders(
     // Only materialize a TreeNodeState if this directory is currently visible in the sidebar tree.
     for (auto& entry : entries_) {
         if ((entry.kind == SidebarItemKind::DriveVolume ||
+             entry.kind == SidebarItemKind::CloudSyncRoot ||
              entry.kind == SidebarItemKind::LinuxDistro ||
              entry.kind == SidebarItemKind::TreeDirectory) &&
             !entry.target_path.empty() &&
@@ -880,7 +894,9 @@ void NavigationSidebarView::RebuildVisibleEntries() {
     // ------------------------------------------------------------------------
     // Root 1: Quick Access (Collapsible Root -> Pinned Folders at depth = 1)
     // ------------------------------------------------------------------------
-    {
+    const bool show_nav_quick_access =
+        (state_store_ == nullptr) || state_store_->GetLayoutState().show_nav_quick_access;
+    if (show_nav_quick_access) {
         SidebarEntry qa_root{};
         qa_root.kind = SidebarItemKind::QuickAccessRoot;
         qa_root.depth = 0;
@@ -943,6 +959,48 @@ void NavigationSidebarView::RebuildVisibleEntries() {
     }
 
     // ------------------------------------------------------------------------
+    // Root 1.5: Cloud Sync Roots (OneDrive, iCloud Drive, standard CFAPI roots)
+    // ------------------------------------------------------------------------
+    if (const auto sync_roots = shell_view::CloudSyncRootManager::GetCachedSyncRoots();
+        !sync_roots.empty()) {
+        for (const auto& root : sync_roots) {
+            if (!root.is_nav_pane_registered) {
+                continue;
+            }
+            const bool show_root = (state_store_ != nullptr)
+                ? state_store_->IsCloudRootVisibleInNavPane(root.root_path, root.show_in_nav_pane)
+                : root.show_in_nav_pane;
+            if (!show_root) {
+                continue;
+            }
+            const uint64_t root_key = ComputeTreeNodeKey(root.root_path);
+            const auto node_it = tree_nodes_.find(root_key);
+            const TreeNodeState* node_ptr =
+                (node_it != tree_nodes_.end()) ? &node_it->second : nullptr;
+            const bool root_has_chev = ResolveHasChevron(node_ptr);
+            const bool root_expanded =
+                root_has_chev && (node_ptr != nullptr && node_ptr->is_expanded);
+            const bool root_loading = (node_ptr != nullptr && node_ptr->is_loading);
+
+            SidebarEntry cloud_entry{};
+            cloud_entry.kind = SidebarItemKind::CloudSyncRoot;
+            cloud_entry.depth = 0;
+            cloud_entry.has_chevron = root_has_chev;
+            cloud_entry.is_expanded = root_expanded;
+            cloud_entry.is_loading = root_loading;
+            cloud_entry.needs_subfolder_probe = false;
+            cloud_entry.display_name = root.display_name;
+            cloud_entry.target_path = root.root_path;
+            cloud_entry.icon_glyph = FluentIconGlyph::Cloud;
+            entries_.push_back(std::move(cloud_entry));
+
+            if (root_expanded) {
+                AppendExpandedSubtreeEntries(root.root_path, 1, 32);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Root 2: This PC (Collapsible Tree Root -> Drives at depth = 1 -> Lazy Subfolders at depth = 2..N)
     // ------------------------------------------------------------------------
     {
@@ -1000,8 +1058,10 @@ void NavigationSidebarView::RebuildVisibleEntries() {
     // ------------------------------------------------------------------------
     // Root 3: Linux / WSL (Shown only when installed distros are detected; zero VM wakeup)
     // ------------------------------------------------------------------------
+    const bool show_nav_linux =
+        (state_store_ == nullptr) || state_store_->GetLayoutState().show_nav_linux;
     if (const auto wsl_distros = DirectoryEnumerator::GetCachedWslDistros();
-        !wsl_distros.empty()) {
+        show_nav_linux && !wsl_distros.empty()) {
         SidebarEntry linux_root{};
         linux_root.kind = SidebarItemKind::LinuxRoot;
         linux_root.depth = 0;
@@ -1046,7 +1106,9 @@ void NavigationSidebarView::RebuildVisibleEntries() {
     // ------------------------------------------------------------------------
     // Root 4: Recycle Bin (depth = 0, no redundant section header)
     // ------------------------------------------------------------------------
-    {
+    const bool show_nav_recycle_bin =
+        (state_store_ == nullptr) || state_store_->GetLayoutState().show_nav_recycle_bin;
+    if (show_nav_recycle_bin) {
         SidebarEntry rb{};
         rb.kind = SidebarItemKind::RecycleBin;
         rb.depth = 0;
@@ -1197,6 +1259,7 @@ void NavigationSidebarView::ToggleEntryExpanded(size_t entry_index) {
         return;
     }
     if (entry.kind == SidebarItemKind::DriveVolume ||
+        entry.kind == SidebarItemKind::CloudSyncRoot ||
         entry.kind == SidebarItemKind::LinuxDistro ||
         entry.kind == SidebarItemKind::TreeDirectory) {
         const uint64_t key = ComputeTreeNodeKey(entry.target_path);
@@ -1724,7 +1787,8 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
                 item.full_path = std::move(child_full);
                 item.is_hidden = (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
                 item.skip_auto_probe =
-                    (fd.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | kFileAttributeRecallOnOpen)) != 0;
+                    shell_view::CloudSyncRootManager::IsUnhydratedCloudDirectoryAttributes(
+                        fd.dwFileAttributes);
                 children.push_back(std::move(item));
 
                 if (children.size() >= kMaxSidebarSubfoldersPerNode ||
@@ -1855,8 +1919,14 @@ void NavigationSidebarView::LayoutEntryRects() {
     float y = 6.0f;
     for (size_t i = 0; i < entries_.size(); ++i) {
         auto& entry = entries_[i];
+        const bool is_first_cloud_root =
+            (entry.kind == SidebarItemKind::CloudSyncRoot &&
+             i > 0 &&
+             (entries_[i - 1].kind == SidebarItemKind::QuickAccessRoot ||
+              entries_[i - 1].kind == SidebarItemKind::QuickAccessFolder));
         if (i > 0 &&
-            (entry.kind == SidebarItemKind::ThisPcRoot ||
+            (is_first_cloud_root ||
+             entry.kind == SidebarItemKind::ThisPcRoot ||
              entry.kind == SidebarItemKind::LinuxRoot ||
              entry.kind == SidebarItemKind::RecycleBin)) {
             y += 9.0f; // Space for subtle group divider line
@@ -2127,6 +2197,7 @@ shell_view::DropTargetHitResult NavigationSidebarView::HitTestDropTarget(
             return res;
         }
         if (entry.kind == SidebarItemKind::DriveVolume ||
+            entry.kind == SidebarItemKind::CloudSyncRoot ||
             entry.kind == SidebarItemKind::LinuxDistro ||
             entry.kind == SidebarItemKind::TreeDirectory) {
             if (!os::DriveStorageUtils::IsPathOnReadOnlyVolume(entry.target_path)) {
@@ -2185,6 +2256,7 @@ bool NavigationSidebarView::HandleHoverDwellTrigger(uint64_t hover_dwell_id) {
         }
         // Hovering dragged files over a collapsed tree node auto-expands its folder tree!
         if ((entry.kind == SidebarItemKind::DriveVolume ||
+             entry.kind == SidebarItemKind::CloudSyncRoot ||
              entry.kind == SidebarItemKind::LinuxDistro ||
              entry.kind == SidebarItemKind::TreeDirectory) &&
             entry.has_chevron && !entry.is_expanded) {
@@ -2324,9 +2396,15 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
         const SidebarEntry& entry = entries_[i];
         const RectF& rc = entry.row_rect_local;
 
-        // Subtle group separator above "This PC", "Linux", and "Recycle Bin" roots
+        // Subtle group separator above Cloud Sync Roots, "This PC", "Linux", and "Recycle Bin"
+        const bool is_first_cloud_root =
+            (entry.kind == SidebarItemKind::CloudSyncRoot &&
+             i > 0 &&
+             (entries_[i - 1].kind == SidebarItemKind::QuickAccessRoot ||
+              entries_[i - 1].kind == SidebarItemKind::QuickAccessFolder));
         if (i > 0 &&
-            (entry.kind == SidebarItemKind::ThisPcRoot ||
+            (is_first_cloud_root ||
+             entry.kind == SidebarItemKind::ThisPcRoot ||
              entry.kind == SidebarItemKind::LinuxRoot ||
              entry.kind == SidebarItemKind::RecycleBin) &&
             border_brush != nullptr) {
@@ -2468,6 +2546,9 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
             case FluentIconGlyph::Folder:
             case FluentIconGlyph::FolderOpen:
                 icon_col = is_dark_theme ? ColorRgba::FromHex("#F5BA45") : ColorRgba::FromHex("#D9961A");
+                break;
+            case FluentIconGlyph::Cloud:
+                icon_col = is_dark_theme ? ColorRgba::FromHex("#4CC2FF") : ColorRgba::FromHex("#0078D4");
                 break;
             case FluentIconGlyph::ThisPC:
             case FluentIconGlyph::HardDrive:
@@ -2649,6 +2730,15 @@ void NavigationSidebarView::OnMouseDown(ui::MouseEvent& event) {
 
     const auto hit_idx = HitTestEntryIndex(event.local_pos_dip);
     if (!hit_idx.has_value()) {
+        if (event.button == ui::MouseButton::Right &&
+            GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
+            POINT screen_pt{
+                DipToPhysical(event.window_pos_dip.x, GetHost()->GetDpi()),
+                DipToPhysical(event.window_pos_dip.y, GetHost()->GetDpi())};
+            ::ClientToScreen(GetHost()->GetHwnd(), &screen_pt);
+            ShowBackgroundContextMenu(PointI{screen_pt.x, screen_pt.y});
+            event.handled = true;
+        }
         return;
     }
 
@@ -2663,8 +2753,7 @@ void NavigationSidebarView::OnMouseDown(ui::MouseEvent& event) {
     }
 
     if (event.button == ui::MouseButton::Right) {
-        if (hit_entry.kind != SidebarItemKind::QuickAccessRoot &&
-            GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
+        if (GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
             POINT screen_pt{
                 DipToPhysical(event.window_pos_dip.x, GetHost()->GetDpi()),
                 DipToPhysical(event.window_pos_dip.y, GetHost()->GetDpi())};
@@ -2758,6 +2847,7 @@ void NavigationSidebarView::OnMouseDoubleClick(ui::MouseEvent& event) {
     // Double-clicking an expandable drive, folder, Linux, or This PC label toggles its tree expansion!
     if (entry.has_chevron &&
         (entry.kind == SidebarItemKind::ThisPcRoot ||
+         entry.kind == SidebarItemKind::CloudSyncRoot ||
          entry.kind == SidebarItemKind::DriveVolume ||
          entry.kind == SidebarItemKind::LinuxRoot ||
          entry.kind == SidebarItemKind::LinuxDistro ||
@@ -2903,6 +2993,7 @@ bool NavigationSidebarView::OpenPropertiesForEntry(size_t entry_index) {
         return false;
     }
     if (cur.kind == SidebarItemKind::DriveVolume ||
+        cur.kind == SidebarItemKind::CloudSyncRoot ||
         cur.kind == SidebarItemKind::LinuxDistro ||
         cur.kind == SidebarItemKind::TreeDirectory) {
         if (!cur.target_path.empty()) {
@@ -3033,7 +3124,7 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
     const HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
 
     if (event.virtual_key == VK_APPS || (event.virtual_key == VK_F10 && shift && !ctrl && !alt)) {
-        if (cur.kind != SidebarItemKind::QuickAccessRoot && hwnd != nullptr && GetHost() != nullptr) {
+        if (hwnd != nullptr && GetHost() != nullptr) {
             const uint32_t dpi = GetHost()->GetDpi();
             const RectF rc = cur.row_rect_local;
             const PointF win_pt = LocalToWindow(PointF{rc.left + 32.0f, rc.top + rc.Height() * 0.5f});
@@ -3133,7 +3224,8 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
             std::wstring dest_path;
             if (cur.kind == SidebarItemKind::DriveVolume && cur.drive_type != DRIVE_CDROM) {
                 dest_path = cur.target_path;
-            } else if (cur.kind == SidebarItemKind::LinuxDistro ||
+            } else if (cur.kind == SidebarItemKind::CloudSyncRoot ||
+                       cur.kind == SidebarItemKind::LinuxDistro ||
                        cur.kind == SidebarItemKind::TreeDirectory) {
                 dest_path = cur.target_path;
             } else if (cur.kind == SidebarItemKind::QuickAccessFolder) {
@@ -3222,6 +3314,137 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
 // Sidebar Context Menu Matrix (Quick Access, This PC, Drives, Tree Folders, Recycle Bin)
 // ============================================================================
 
+std::vector<ui::PopupMenuItem> NavigationSidebarView::BuildNavPaneDisplayMenuItems(
+    FileManagerStateStore* state_store,
+    std::function<void()> on_changed) {
+    std::vector<ui::PopupMenuItem> items;
+    if (state_store == nullptr) {
+        return items;
+    }
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+    // Group 1: Built-in navigation pane sections (symmetric with This PC display)
+    {
+        const auto layout = state_store->GetLayoutState();
+        const bool cur_qa = layout.show_nav_quick_access;
+        const bool next_qa = !cur_qa;
+        ui::PopupMenuItem qa_it{};
+        qa_it.label = is_en ? L"Quick access" : ZhUiC(L"快速访问");
+        qa_it.is_checked = cur_qa;
+        qa_it.on_invoke = [state_store, next_qa, on_changed]() {
+            state_store->SetShowNavQuickAccess(next_qa);
+            if (on_changed) {
+                on_changed();
+            }
+        };
+        items.push_back(std::move(qa_it));
+
+        if (!DirectoryEnumerator::GetCachedWslDistros().empty()) {
+            const bool cur_linux = layout.show_nav_linux;
+            const bool next_linux = !cur_linux;
+            ui::PopupMenuItem linux_it{};
+            linux_it.label = L"Linux";
+            linux_it.is_checked = cur_linux;
+            linux_it.on_invoke = [state_store, next_linux, on_changed]() {
+                state_store->SetShowNavLinux(next_linux);
+                if (on_changed) {
+                    on_changed();
+                }
+            };
+            items.push_back(std::move(linux_it));
+        }
+
+        const bool cur_rb = layout.show_nav_recycle_bin;
+        const bool next_rb = !cur_rb;
+        ui::PopupMenuItem rb_it{};
+        rb_it.label = std::wstring(Tr(StringId::FileMgrRecycleBin));
+        rb_it.is_checked = cur_rb;
+        rb_it.on_invoke = [state_store, next_rb, on_changed]() {
+            state_store->SetShowNavRecycleBin(next_rb);
+            if (on_changed) {
+                on_changed();
+            }
+        };
+        items.push_back(std::move(rb_it));
+    }
+
+    // Group 2: Detected OS-standard CFAPI cloud sync roots actively registered in Explorer Desktop\NameSpace
+    const auto sync_roots = shell_view::CloudSyncRootManager::GetCachedSyncRoots();
+    std::vector<const shell_view::CloudSyncRootInfo*> nav_sync_roots;
+    nav_sync_roots.reserve(sync_roots.size());
+    for (const auto& root : sync_roots) {
+        if (root.is_nav_pane_registered) {
+            nav_sync_roots.push_back(&root);
+        }
+    }
+    if (!nav_sync_roots.empty()) {
+        items.push_back(ui::PopupMenuItem::Separator());
+        for (const auto* root : nav_sync_roots) {
+            const bool is_visible =
+                state_store->IsCloudRootVisibleInNavPane(root->root_path, root->show_in_nav_pane);
+            const bool next_visible = !is_visible;
+
+            ui::PopupMenuItem it{};
+            it.label = root->display_name;
+            it.is_checked = is_visible;
+            it.on_invoke = [state_store, root_path = root->root_path, next_visible, on_changed]() {
+                state_store->SetCloudRootNavVisibility(root_path, next_visible);
+                if (on_changed) {
+                    on_changed();
+                }
+            };
+            items.push_back(std::move(it));
+        }
+    }
+    return items;
+}
+
+void NavigationSidebarView::ShowBackgroundContextMenu(PointI screen_pt) {
+    if (GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
+        return;
+    }
+
+    auto& popup = ui::PopupMenuWindow::Shared();
+    popup.BindServicesFromHostIfUnset(GetHost());
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+    auto on_nav_display_changed = on_cloud_nav_visibility_changed_;
+
+    std::vector<ui::PopupMenuItem> items;
+    auto nav_display_items = BuildNavPaneDisplayMenuItems(
+        state_store_,
+        [weak_self, on_nav_display_changed]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+            }
+            if (on_nav_display_changed) {
+                on_nav_display_changed();
+            }
+        });
+    if (!nav_display_items.empty()) {
+        ui::PopupMenuItem nav_sub{};
+        nav_sub.label = is_en ? L"Navigation pane display" : ZhUiC(L"导航窗格显示");
+        nav_sub.icon = core::FluentIconGlyph::GlobalNavButton;
+        nav_sub.submenu_items = std::move(nav_display_items);
+        items.push_back(std::move(nav_sub));
+        items.push_back(ui::PopupMenuItem::Separator());
+    }
+
+    ui::PopupMenuItem refresh_it{};
+    refresh_it.label = is_en ? L"Refresh" : ZhUiC(L"刷新");
+    refresh_it.icon = core::FluentIconGlyph::Refresh;
+    refresh_it.on_invoke = [weak_self]() {
+        if (auto locked = weak_self.lock()) {
+            static_cast<NavigationSidebarView*>(locked.get())->RefreshSidebarEntries();
+        }
+    };
+    items.push_back(std::move(refresh_it));
+
+    popup.ShowAtScreenPoint(GetHost()->GetHwnd(), screen_pt, std::move(items));
+}
+
 void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI screen_pt) {
     if (entry_index >= entries_.size() || GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
         return;
@@ -3244,6 +3467,61 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         (GetHost() != nullptr && GetHost()->GetRenderEngine() != nullptr)
             ? GetHost()->GetRenderEngine()
             : (context_menu_host_ != nullptr ? context_menu_host_->GetRenderEngine() : nullptr);
+
+    if (entry.kind == SidebarItemKind::QuickAccessRoot) {
+        std::vector<ui::PopupMenuItem> items;
+        {
+            ui::PopupMenuItem toggle_it{};
+            toggle_it.label = quick_access_expanded_
+                                  ? (is_en ? L"Collapse" : ZhUiC(L"折叠"))
+                                  : (is_en ? L"Expand" : ZhUiC(L"展开"));
+            toggle_it.icon = quick_access_expanded_
+                                 ? core::FluentIconGlyph::ChevronUp
+                                 : core::FluentIconGlyph::ChevronDown;
+            toggle_it.on_invoke = [weak_self]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                    self->quick_access_expanded_ = !self->quick_access_expanded_;
+                    self->RebuildVisibleEntries();
+                }
+            };
+            items.push_back(std::move(toggle_it));
+        }
+
+        if (state_store_ != nullptr) {
+            ui::PopupMenuItem hide_it{};
+            hide_it.label = is_en ? L"Hide from navigation pane" : ZhUiC(L"从导航窗格隐藏");
+            hide_it.icon = core::FluentIconGlyph::Hide;
+            hide_it.on_invoke = [weak_self, store = state_store_,
+                                 on_nav_display_changed = on_cloud_nav_visibility_changed_]() {
+                store->SetShowNavQuickAccess(false);
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                }
+                if (on_nav_display_changed) {
+                    on_nav_display_changed();
+                }
+            };
+            items.push_back(std::move(hide_it));
+        }
+
+        items.push_back(ui::PopupMenuItem::Separator());
+
+        {
+            ui::PopupMenuItem refresh_it{};
+            refresh_it.label = is_en ? L"Refresh" : ZhUiC(L"刷新");
+            refresh_it.icon = core::FluentIconGlyph::Refresh;
+            refresh_it.on_invoke = [weak_self]() {
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RefreshSidebarEntries();
+                }
+            };
+            items.push_back(std::move(refresh_it));
+        }
+
+        (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(items));
+        return;
+    }
 
     if (entry.kind == SidebarItemKind::QuickAccessFolder) {
         QuickAccessContextMenuParams params{};
@@ -3293,9 +3571,10 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
 
     std::vector<ui::PopupMenuItem> items;
 
-    // Optional Expand / Collapse item for expandable tree nodes (This PC, Drive, Linux, Distro, TreeDirectory)
+    // Optional Expand / Collapse item for expandable tree nodes (This PC, CloudSyncRoot, Drive, Linux, Distro, TreeDirectory)
     if (entry.has_chevron &&
         (entry.kind == SidebarItemKind::ThisPcRoot ||
+         entry.kind == SidebarItemKind::CloudSyncRoot ||
          entry.kind == SidebarItemKind::DriveVolume ||
          entry.kind == SidebarItemKind::LinuxRoot ||
          entry.kind == SidebarItemKind::LinuxDistro ||
@@ -3375,6 +3654,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
     }
 
     if (entry.kind == SidebarItemKind::TreeDirectory ||
+        entry.kind == SidebarItemKind::CloudSyncRoot ||
         entry.kind == SidebarItemKind::LinuxDistro) {
         ui::PopupMenuItem term_it{};
         term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
@@ -3705,6 +3985,23 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             items.push_back(std::move(prop_it));
         }
     } else if (entry.kind == SidebarItemKind::LinuxRoot) {
+        if (state_store_ != nullptr) {
+            ui::PopupMenuItem hide_it{};
+            hide_it.label = is_en ? L"Hide from navigation pane" : ZhUiC(L"从导航窗格隐藏");
+            hide_it.icon = core::FluentIconGlyph::Hide;
+            hide_it.on_invoke = [weak_self, store = state_store_,
+                                 on_nav_display_changed = on_cloud_nav_visibility_changed_]() {
+                store->SetShowNavLinux(false);
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                }
+                if (on_nav_display_changed) {
+                    on_nav_display_changed();
+                }
+            };
+            items.push_back(std::move(hide_it));
+        }
+
         ui::PopupMenuItem refresh_it{};
         refresh_it.label = is_en ? L"Refresh" : ZhUiC(L"刷新");
         refresh_it.icon = core::FluentIconGlyph::Refresh;
@@ -3714,6 +4011,94 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             }
         };
         items.push_back(std::move(refresh_it));
+    } else if (entry.kind == SidebarItemKind::CloudSyncRoot) {
+        if (pinned_mgr != nullptr) {
+            const bool in_qa = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, entry.target_path);
+            ui::PopupMenuItem qa_it{};
+            qa_it.label = in_qa ? (is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
+                                : (is_en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
+            qa_it.icon = in_qa ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+            qa_it.on_invoke = [weak_self, pinned_mgr, path = entry.target_path, name = entry.display_name]() {
+                (void)pinned_mgr->TogglePinItem(events::PinTargetArea::QuickAccess, path, name);
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                }
+            };
+            items.push_back(std::move(qa_it));
+        }
+
+        if (auto pin_start = make_pin_start_item(entry.target_path, entry.display_name)) {
+            items.push_back(std::move(*pin_start));
+        }
+
+        if (state_store_ != nullptr) {
+            ui::PopupMenuItem hide_it{};
+            hide_it.label = is_en ? L"Hide from navigation pane" : ZhUiC(L"从导航窗格隐藏");
+            hide_it.icon = core::FluentIconGlyph::Hide;
+            hide_it.on_invoke = [weak_self, store = state_store_, path = entry.target_path,
+                                 on_cloud_changed = on_cloud_nav_visibility_changed_]() {
+                store->SetCloudRootNavVisibility(path, false);
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                }
+                if (on_cloud_changed) {
+                    on_cloud_changed();
+                }
+            };
+            items.push_back(std::move(hide_it));
+        }
+
+        items.push_back(make_new_folder_item(entry.target_path));
+
+        if (file_op != nullptr && shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+            ui::PopupMenuItem paste_it{};
+            paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+            paste_it.shortcut_hint = L"Ctrl+V";
+            paste_it.icon = core::FluentIconGlyph::Paste;
+            paste_it.on_invoke = [file_op, path = entry.target_path, hwnd]() {
+                (void)file_op->PasteFilesFromClipboardAsync(path, hwnd);
+            };
+            items.push_back(std::move(paste_it));
+        }
+
+        {
+            ui::PopupMenuItem copy_path{};
+            copy_path.label = is_en ? L"Copy as path" : ZhUiC(L"复制路径");
+            copy_path.shortcut_hint = L"Ctrl+Shift+C";
+            copy_path.icon = core::FluentIconGlyph::ClipboardList;
+            copy_path.on_invoke = [path = entry.target_path, hwnd]() {
+                const std::array<std::wstring, 1> single{path};
+                (void)shell_view::FileOperationEngine::CopyQuotedPathsToClipboard(single, hwnd);
+            };
+            items.push_back(std::move(copy_path));
+        }
+
+        items.push_back(ui::PopupMenuItem::Separator());
+
+        {
+            ui::PopupMenuItem refresh_it{};
+            refresh_it.label = is_en ? L"Refresh" : ZhUiC(L"刷新");
+            refresh_it.icon = core::FluentIconGlyph::Refresh;
+            refresh_it.on_invoke = [weak_self]() {
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RefreshSidebarEntries();
+                }
+            };
+            items.push_back(std::move(refresh_it));
+        }
+
+        {
+            ui::PopupMenuItem prop_it{};
+            prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
+            prop_it.shortcut_hint = L"Alt+Enter";
+            prop_it.icon = core::FluentIconGlyph::Properties;
+            prop_it.on_invoke = [file_op, path = entry.target_path, hwnd]() {
+                if (file_op != nullptr) {
+                    file_op->ShowNativePropertiesDialogAsync({path}, hwnd);
+                }
+            };
+            items.push_back(std::move(prop_it));
+        }
     } else if (entry.kind == SidebarItemKind::LinuxDistro) {
         if (pinned_mgr != nullptr) {
             const bool in_qa = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, entry.target_path);
@@ -3905,6 +4290,23 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
 
         if (auto pin_start = make_pin_start_item(shell_view::kVirtualPathRecycleBin)) {
             items.push_back(std::move(*pin_start));
+        }
+
+        if (state_store_ != nullptr) {
+            ui::PopupMenuItem hide_it{};
+            hide_it.label = is_en ? L"Hide from navigation pane" : ZhUiC(L"从导航窗格隐藏");
+            hide_it.icon = core::FluentIconGlyph::Hide;
+            hide_it.on_invoke = [weak_self, store = state_store_,
+                                 on_nav_display_changed = on_cloud_nav_visibility_changed_]() {
+                store->SetShowNavRecycleBin(false);
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                }
+                if (on_nav_display_changed) {
+                    on_nav_display_changed();
+                }
+            };
+            items.push_back(std::move(hide_it));
         }
 
         items.push_back(ui::PopupMenuItem::Separator());

@@ -195,7 +195,7 @@ public:
         float icon_size_dip,
         float opacity);
     [[nodiscard]] static std::wstring ResolvePathDisplayTitle(std::wstring_view path);
-    [[nodiscard]] static FluentIconGlyph ResolvePathIconGlyph(std::wstring_view path) noexcept;
+    [[nodiscard]] static FluentIconGlyph ResolvePathIconGlyph(std::wstring_view path);
     [[nodiscard]] static std::wstring ResolveParentPath(std::wstring_view path);
 
     // Callbacks

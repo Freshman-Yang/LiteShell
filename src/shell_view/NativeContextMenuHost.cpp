@@ -4,6 +4,7 @@
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/OpenWithManager.h"
 #include "shell_view/ShellContextExtensionManager.h"
@@ -2857,6 +2858,118 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
     };
 
+    auto append_cloud_pin_items =
+        [is_en, thread_pool, event_bus, refresh_cb = callbacks.on_refresh,
+         append_separator_if_needed](
+            std::vector<ui::PopupMenuItem>& target_items,
+            const std::vector<std::wstring>& candidate_paths) {
+            if (candidate_paths.empty() || CloudSyncRootManager::GetCachedSyncRoots().empty()) {
+                return;
+            }
+            constexpr size_t kMaxSyncCloudProbeCount = 64u;
+            const bool is_large_selection = (candidate_paths.size() > kMaxSyncCloudProbeCount);
+
+            std::vector<std::wstring> filtered_paths;
+            if (!is_large_selection) {
+                filtered_paths.reserve(candidate_paths.size());
+            }
+            bool any_cloud_item = false;
+            bool can_pin_always = false;
+            bool can_free_space = false;
+
+            const size_t probe_limit = (std::min)(candidate_paths.size(), kMaxSyncCloudProbeCount);
+            for (size_t idx = 0; idx < probe_limit; ++idx) {
+                const auto& raw_p = candidate_paths[idx];
+                if (raw_p.empty() ||
+                    IsVirtualShellNodePath(raw_p) ||
+                    CloudSyncRootManager::IsExactSyncRootPath(raw_p) ||
+                    !CloudSyncRootManager::MatchSyncRoot(raw_p).has_value() ||
+                    os::DriveStorageUtils::IsPathOnReadOnlyVolume(raw_p)) {
+                    continue;
+                }
+                const DWORD attrs = ::GetFileAttributesW(
+                    os::FileSystemUtils::ToExtendedLengthPath(raw_p).c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES ||
+                    CloudSyncRootManager::IsExcludedCloudAttributes(attrs)) {
+                    continue;
+                }
+                any_cloud_item = true;
+                if (!is_large_selection) {
+                    filtered_paths.push_back(raw_p);
+                }
+
+                const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                const bool is_pinned = (attrs & CloudSyncRootManager::kAttrPinned) != 0;
+                const bool is_unhydrated =
+                    (attrs & (FILE_ATTRIBUTE_OFFLINE |
+                              CloudSyncRootManager::kAttrRecallOnOpen |
+                              CloudSyncRootManager::kAttrRecallOnDataAccess)) != 0;
+                if (is_dir || !is_pinned) {
+                    can_pin_always = true;
+                }
+                if (is_dir || is_pinned || !is_unhydrated) {
+                    can_free_space = true;
+                }
+                if (is_large_selection && can_pin_always && can_free_space) {
+                    break;
+                }
+            }
+
+            if (!any_cloud_item) {
+                return;
+            }
+            if (is_large_selection) {
+                // Unprobed tail items in a >64 selection may have mixed pin/hydration states;
+                // offer both actions and let SetPinStateForPaths filter per-item on MTA.
+                can_pin_always = true;
+                can_free_space = true;
+            }
+            if (!can_pin_always && !can_free_space) {
+                return;
+            }
+
+            auto shared_cloud_paths = is_large_selection
+                ? std::make_shared<std::vector<std::wstring>>(candidate_paths)
+                : std::make_shared<std::vector<std::wstring>>(std::move(filtered_paths));
+
+            auto dispatch_pin_op =
+                [thread_pool, event_bus, refresh_cb, shared_cloud_paths](
+                    bool always_keep) {
+                    const bool run_async = (thread_pool != nullptr && thread_pool->IsRunning());
+                    auto work = [shared_cloud_paths, always_keep, event_bus, refresh_cb, run_async]() {
+                        (void)CloudSyncRootManager::SetPinStateForPaths(*shared_cloud_paths, always_keep);
+                        if (refresh_cb) {
+                            if (event_bus != nullptr) {
+                                event_bus->PostCallbackToMainThread(refresh_cb);
+                            } else if (!run_async) {
+                                refresh_cb();
+                            }
+                        }
+                    };
+                    if (run_async) {
+                        thread_pool->SubmitMta(std::move(work));
+                    } else {
+                        work();
+                    }
+                };
+
+            append_separator_if_needed(target_items);
+            if (can_pin_always) {
+                ui::PopupMenuItem pin_it{};
+                pin_it.label = is_en ? L"Always keep on this device" : ZhUiC(L"始终保留在此设备上");
+                pin_it.icon = core::FluentIconGlyph::CloudDownload;
+                pin_it.on_invoke = [dispatch_pin_op]() { dispatch_pin_op(true); };
+                target_items.push_back(std::move(pin_it));
+            }
+            if (can_free_space) {
+                ui::PopupMenuItem free_it{};
+                free_it.label = is_en ? L"Free up space" : ZhUiC(L"释放空间");
+                free_it.icon = core::FluentIconGlyph::Cloud;
+                free_it.on_invoke = [dispatch_pin_op]() { dispatch_pin_op(false); };
+                target_items.push_back(std::move(free_it));
+            }
+        };
+
     auto append_third_party_extensions =
         [config_center, owner_hwnd, render_engine, event_bus, desktop_model, shift_extended,
          refresh_cb = callbacks.on_refresh, append_separator_if_needed](
@@ -3136,6 +3249,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                         }
                     }
                 }
+                append_cloud_pin_items(menu_items, physical_paths);
                 append_third_party_extensions(
                     menu_items, physical_paths, false, multi_all_dirs, multi_all_files);
             }
@@ -4027,6 +4141,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             menu_items.push_back(std::move(open_loc));
         }
 
+        append_cloud_pin_items(menu_items, {clean_primary});
         append_third_party_extensions(menu_items, {clean_primary}, false, false, true);
 
         // Organize & Send to group: Quick access -> Start -> Taskbar -> Send to
@@ -4118,6 +4233,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         };
         menu_items.push_back(std::move(term_dir));
 
+        append_cloud_pin_items(menu_items, {clean_primary});
         append_third_party_extensions(menu_items, {clean_primary}, false, true, false);
 
         // Organize & Send to group: Compress to -> Quick access -> Start -> Send to
@@ -4196,6 +4312,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             menu_items.push_back(std::move(open_with));
         }
 
+        append_cloud_pin_items(menu_items, {clean_primary});
         append_third_party_extensions(menu_items, {clean_primary}, false, false, true);
 
         // Organize & Send to group: Compress to -> Start -> Taskbar -> Send to
@@ -4338,6 +4455,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         menu_items.push_back(std::move(*extract_it));
     }
 
+    append_cloud_pin_items(menu_items, {clean_primary});
     append_third_party_extensions(menu_items, {clean_primary}, false, false, true);
 
     // Organize & Send to group: Compress to -> Start -> Send to
@@ -4660,6 +4778,9 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildBackgroundContextMenu
             add_sort_field(is_en ? L"Date modified" : ZhUiC(L"修改日期"), ShellSortField::DateModified);
         } else {
             add_sort_field(is_en ? L"Name" : ZhUiC(L"名称"), ShellSortField::Name);
+            if (view_state.is_cloud_sync_scope || cur_field == ShellSortField::CloudStatus) {
+                add_sort_field(is_en ? L"Status" : ZhUiC(L"状态"), ShellSortField::CloudStatus);
+            }
             add_sort_field(is_en ? L"Date added" : ZhUiC(L"添加日期"), ShellSortField::DateAdded);
             add_sort_field(is_en ? L"Date modified" : ZhUiC(L"修改日期"), ShellSortField::DateModified);
             add_sort_field(is_en ? L"Type" : ZhUiC(L"类型"), ShellSortField::ItemType);

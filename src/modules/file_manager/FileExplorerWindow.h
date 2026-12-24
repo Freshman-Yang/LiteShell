@@ -152,6 +152,7 @@ public:
     [[nodiscard]] bool IsThisPcQuickAccessVisible() const noexcept {
         return show_this_pc_quick_access_;
     }
+    void RefreshNavSidebarCloudVisibility();
 
     [[nodiscard]] TabBarController* GetTabBar() const noexcept { return tab_bar_.get(); }
     void SetExternalTabMergePreview(std::optional<ExternalTabMergePreview> preview);
@@ -201,6 +202,9 @@ public:
     }
     void SetOnShowThisPcQuickAccessChanged(std::function<void(bool)> cb) {
         on_show_this_pc_quick_access_changed_ = std::move(cb);
+    }
+    void SetOnCloudNavVisibilityChanged(std::function<void()> cb) {
+        on_cloud_nav_visibility_changed_ = std::move(cb);
     }
     void UpdateStatusSummaryFromCustomView(const ViewportSelectionSummary& summary) {
         UpdateStatusBarSummary(summary);
@@ -352,6 +356,7 @@ private:
     CustomViewOleDropHitTestCallback on_custom_view_ole_drop_hit_test_;
     BlurBudgetStateChangedCallback on_blur_budget_state_changed_;
     std::function<void(bool)> on_show_this_pc_quick_access_changed_;
+    std::function<void()> on_cloud_nav_visibility_changed_;
     CustomViewCommandAdapter custom_cmd_adapter_;
 };
 

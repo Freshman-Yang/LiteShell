@@ -367,6 +367,51 @@ void FileManagerStateStore::SetShowCommandBar(bool show) {
     }
 }
 
+void FileManagerStateStore::SetShowNavQuickAccess(bool show) {
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        if (state_.layout.show_nav_quick_access != show) {
+            state_.layout.show_nav_quick_access = show;
+            MarkDirtyLocked();
+            mutated = true;
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
+void FileManagerStateStore::SetShowNavLinux(bool show) {
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        if (state_.layout.show_nav_linux != show) {
+            state_.layout.show_nav_linux = show;
+            MarkDirtyLocked();
+            mutated = true;
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
+void FileManagerStateStore::SetShowNavRecycleBin(bool show) {
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        if (state_.layout.show_nav_recycle_bin != show) {
+            state_.layout.show_nav_recycle_bin = show;
+            MarkDirtyLocked();
+            mutated = true;
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
 void FileManagerStateStore::SetShowThisPcQuickAccess(bool show) {
     bool mutated = false;
     {
@@ -445,6 +490,30 @@ FolderSortPreference FileManagerStateStore::GetSortOrderForFolder(std::wstring_v
     return ResolveDefaultSortForFolder(is_downloads);
 }
 
+std::optional<bool> FileManagerStateStore::GetCloudRootNavVisibilityOverride(
+    std::wstring_view root_path) const {
+    const std::wstring norm_path = DirectoryEnumerator::NormalizeDirectoryPath(root_path);
+    if (norm_path.empty()) {
+        return std::nullopt;
+    }
+    std::shared_lock lock(mutex_);
+    for (const auto& entry : state_.cloud_nav_overrides) {
+        if (PathsEqualOrdinalIgnoreCase(entry.normalized_path, norm_path)) {
+            return entry.visible;
+        }
+    }
+    return std::nullopt;
+}
+
+bool FileManagerStateStore::IsCloudRootVisibleInNavPane(
+    std::wstring_view root_path,
+    bool system_default_visible) const {
+    if (const auto ov = GetCloudRootNavVisibilityOverride(root_path); ov.has_value()) {
+        return *ov;
+    }
+    return system_default_visible;
+}
+
 void FileManagerStateStore::SetSortOrder(shell_view::ShellSortField sort_by, bool ascending) {
     bool mutated = false;
     {
@@ -510,6 +579,43 @@ void FileManagerStateStore::SetSortOrderForFolder(
                 MarkDirtyLocked();
                 mutated = true;
             }
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
+void FileManagerStateStore::SetCloudRootNavVisibility(
+    std::wstring_view root_path,
+    bool visible) {
+    const std::wstring norm_path = DirectoryEnumerator::NormalizeDirectoryPath(root_path);
+    if (norm_path.empty()) {
+        return;
+    }
+
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        auto it = std::find_if(
+            state_.cloud_nav_overrides.begin(),
+            state_.cloud_nav_overrides.end(),
+            [&](const CloudNavVisibilityOverride& e) {
+                return PathsEqualOrdinalIgnoreCase(e.normalized_path, norm_path);
+            });
+        if (it != state_.cloud_nav_overrides.end()) {
+            if (it->visible != visible) {
+                it->visible = visible;
+                MarkDirtyLocked();
+                mutated = true;
+            }
+        } else {
+            if (state_.cloud_nav_overrides.size() >= FileManagerPersistentState::kMaxCloudNavOverrides) {
+                state_.cloud_nav_overrides.erase(state_.cloud_nav_overrides.begin());
+            }
+            state_.cloud_nav_overrides.push_back(CloudNavVisibilityOverride{norm_path, visible});
+            MarkDirtyLocked();
+            mutated = true;
         }
     }
     if (mutated) {
@@ -660,6 +766,9 @@ std::string FileManagerStateStore::SerializeToToml(const FileManagerPersistentSt
         << static_cast<int32_t>(std::lround(state.layout.nav_sidebar_width_dip)) << "\n";
     oss << "show_nav_pane = " << (state.layout.show_nav_pane ? "true" : "false") << "\n";
     oss << "show_command_bar = " << (state.layout.show_command_bar ? "true" : "false") << "\n";
+    oss << "show_nav_quick_access = " << (state.layout.show_nav_quick_access ? "true" : "false") << "\n";
+    oss << "show_nav_linux = " << (state.layout.show_nav_linux ? "true" : "false") << "\n";
+    oss << "show_nav_recycle_bin = " << (state.layout.show_nav_recycle_bin ? "true" : "false") << "\n";
     oss << "show_this_pc_quick_access = " << (state.layout.show_this_pc_quick_access ? "true" : "false") << "\n";
     oss << "preview_pane_open = " << (state.layout.preview_pane_open ? "true" : "false") << "\n";
     oss << "preview_pane_width_dip = "
@@ -691,6 +800,15 @@ std::string FileManagerStateStore::SerializeToToml(const FileManagerPersistentSt
         oss << "sort_by = \"" << shell_view::ToShellSortFieldString(entry.sort_by) << "\"\n";
         oss << "sort_ascending = " << (entry.sort_ascending ? "true" : "false") << "\n";
     }
+
+    for (const auto& entry : state.cloud_nav_overrides) {
+        if (entry.normalized_path.empty()) {
+            continue;
+        }
+        oss << "\n[[cloud_nav_overrides]]\n";
+        oss << "path = \"" << EscapeTomlBasicString(WideToUtf8(entry.normalized_path)) << "\"\n";
+        oss << "visible = " << (entry.visible ? "true" : "false") << "\n";
+    }
     return oss.str();
 }
 
@@ -699,9 +817,12 @@ bool FileManagerStateStore::ParseFromToml(
     FileManagerPersistentState& out_state) {
     FileManagerPersistentState parsed = out_state;
     parsed.folder_sorts.clear();
+    parsed.cloud_nav_overrides.clear();
     std::string current_section;
     bool has_pending_folder_sort = false;
     FolderSortOverrideEntry pending_folder_sort{};
+    bool has_pending_cloud_nav = false;
+    CloudNavVisibilityOverride pending_cloud_nav{};
 
     auto flush_pending_folder_sort = [&]() {
         if (!has_pending_folder_sort) {
@@ -726,6 +847,29 @@ bool FileManagerStateStore::ParseFromToml(
         pending_folder_sort = FolderSortOverrideEntry{};
     };
 
+    auto flush_pending_cloud_nav = [&]() {
+        if (!has_pending_cloud_nav) {
+            return;
+        }
+        has_pending_cloud_nav = false;
+        if (pending_cloud_nav.normalized_path.empty() ||
+            parsed.cloud_nav_overrides.size() >= FileManagerPersistentState::kMaxCloudNavOverrides) {
+            pending_cloud_nav = CloudNavVisibilityOverride{};
+            return;
+        }
+        const bool duplicate = std::any_of(
+            parsed.cloud_nav_overrides.begin(),
+            parsed.cloud_nav_overrides.end(),
+            [&](const CloudNavVisibilityOverride& existing) {
+                return PathsEqualOrdinalIgnoreCase(
+                    existing.normalized_path, pending_cloud_nav.normalized_path);
+            });
+        if (!duplicate) {
+            parsed.cloud_nav_overrides.push_back(std::move(pending_cloud_nav));
+        }
+        pending_cloud_nav = CloudNavVisibilityOverride{};
+    };
+
     size_t pos = 0;
     while (pos < utf8_toml.size()) {
         size_t line_end = utf8_toml.find('\n', pos);
@@ -741,18 +885,23 @@ bool FileManagerStateStore::ParseFromToml(
 
         if (line.size() >= 4 && line.starts_with("[[") && line.ends_with("]]")) {
             flush_pending_folder_sort();
+            flush_pending_cloud_nav();
             const std::string_view array_section =
                 TrimAsciiWhitespace(line.substr(2, line.size() - 4));
             current_section = std::string(array_section);
             if (current_section == "folder_sorts") {
                 pending_folder_sort = FolderSortOverrideEntry{};
                 has_pending_folder_sort = true;
+            } else if (current_section == "cloud_nav_overrides") {
+                pending_cloud_nav = CloudNavVisibilityOverride{};
+                has_pending_cloud_nav = true;
             }
             continue;
         }
 
         if (line.front() == '[' && line.back() == ']') {
             flush_pending_folder_sort();
+            flush_pending_cloud_nav();
             current_section = std::string(TrimAsciiWhitespace(line.substr(1, line.size() - 2)));
             continue;
         }
@@ -784,6 +933,12 @@ bool FileManagerStateStore::ParseFromToml(
                 (void)TryParseBool(raw_val, parsed.layout.show_nav_pane);
             } else if (key == "show_command_bar") {
                 (void)TryParseBool(raw_val, parsed.layout.show_command_bar);
+            } else if (key == "show_nav_quick_access") {
+                (void)TryParseBool(raw_val, parsed.layout.show_nav_quick_access);
+            } else if (key == "show_nav_linux") {
+                (void)TryParseBool(raw_val, parsed.layout.show_nav_linux);
+            } else if (key == "show_nav_recycle_bin") {
+                (void)TryParseBool(raw_val, parsed.layout.show_nav_recycle_bin);
             } else if (key == "show_this_pc_quick_access") {
                 (void)TryParseBool(raw_val, parsed.layout.show_this_pc_quick_access);
             } else if (key == "preview_pane_open") {
@@ -822,9 +977,18 @@ bool FileManagerStateStore::ParseFromToml(
             } else if (key == "sort_ascending") {
                 (void)TryParseBool(raw_val, pending_folder_sort.sort_ascending);
             }
+        } else if (current_section == "cloud_nav_overrides" && has_pending_cloud_nav) {
+            if (key == "path") {
+                pending_cloud_nav.normalized_path =
+                    DirectoryEnumerator::NormalizeDirectoryPath(
+                        Utf8ToWide(UnescapeTomlBasicString(raw_val)));
+            } else if (key == "visible") {
+                (void)TryParseBool(raw_val, pending_cloud_nav.visible);
+            }
         }
     }
     flush_pending_folder_sort();
+    flush_pending_cloud_nav();
 
     parsed.window.width_dip = std::clamp(parsed.window.width_dip, 560.0f, 7680.0f);
     parsed.window.height_dip = std::clamp(parsed.window.height_dip, 360.0f, 4320.0f);

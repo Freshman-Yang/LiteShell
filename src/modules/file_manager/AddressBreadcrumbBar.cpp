@@ -7,6 +7,7 @@
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include <cwctype>
 #include <shlobj.h>
 
@@ -1223,6 +1224,43 @@ std::vector<BreadcrumbSegment> AddressBreadcrumbBar::BuildBreadcrumbSegments(
         desk_seg.target_path = shell_view::kVirtualPathDesktop;
         desk_seg.has_chevron = true;
         out.push_back(std::move(desk_seg));
+        return out;
+    }
+
+    // OS-standard Cloud Sync Root path (e.g. "C:\Users\Name\OneDrive\Documents" -> "OneDrive - Personal > Documents")
+    if (const auto sync_root = shell_view::CloudSyncRootManager::MatchSyncRoot(stripped)) {
+        BreadcrumbSegment cloud_seg{};
+        cloud_seg.label = sync_root->display_name;
+        cloud_seg.target_path = sync_root->root_path;
+        cloud_seg.has_chevron = true;
+        out.push_back(std::move(cloud_seg));
+
+        size_t pos = sync_root->root_path.size();
+        while (pos < stripped.size() && (stripped[pos] == L'\\' || stripped[pos] == L'/')) {
+            ++pos;
+        }
+
+        std::wstring accum = sync_root->root_path;
+        while (pos < stripped.size()) {
+            size_t next_sep = stripped.find_first_of(L"\\/", pos);
+            if (next_sep == std::wstring::npos) {
+                next_sep = stripped.size();
+            }
+            const std::wstring part = stripped.substr(pos, next_sep - pos);
+            if (!part.empty()) {
+                if (!accum.empty() && accum.back() != L'\\') {
+                    accum.push_back(L'\\');
+                }
+                accum.append(part);
+
+                BreadcrumbSegment folder_seg{};
+                folder_seg.label = part;
+                folder_seg.target_path = accum;
+                folder_seg.has_chevron = true;
+                out.push_back(std::move(folder_seg));
+            }
+            pos = next_sep + 1;
+        }
         return out;
     }
 

@@ -30,6 +30,7 @@ struct BackgroundViewMenuState {
     bool show_nav_pane = true;
     ShellSortField sort_field = ShellSortField::Name;
     bool sort_ascending = true;
+    bool is_cloud_sync_scope = false;
 };
 
 struct ContextMenuCallbacks {

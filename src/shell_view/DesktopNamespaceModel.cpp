@@ -1178,6 +1178,7 @@ void DesktopNamespaceModel::SortItemsInPlace(
                     cmp = (a.last_write_time_100ns < b.last_write_time_100ns) ? -1 : 1;
                 }
                 break;
+            case ShellSortField::CloudStatus:
             case ShellSortField::Name:
             default:
                 break;

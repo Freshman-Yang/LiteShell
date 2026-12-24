@@ -32,6 +32,7 @@ struct ExplorerCommandBarState {
     bool can_rename = false;
     bool is_zip_archive = false;
     bool is_read_only_volume = false;
+    bool is_cloud_sync_scope = false;
     wchar_t ejectable_drive_letter = 0;
     std::wstring mountable_image_path;
 
@@ -115,6 +116,9 @@ public:
     // Callbacks
     void SetNewMenuItemsBuilder(MenuItemsBuilderCallback cb) { new_menu_builder_ = std::move(cb); }
     void SetMoreMenuItemsBuilder(MenuItemsBuilderCallback cb) { more_menu_builder_ = std::move(cb); }
+    void SetNavPaneDisplayMenuItemsBuilder(MenuItemsBuilderCallback cb) {
+        nav_pane_display_menu_builder_ = std::move(cb);
+    }
     void SetOnNewItemRequested(NewItemCallback cb) { on_new_item_ = std::move(cb); }
     void SetOnCutClicked(SimpleCommandCallback cb) { on_cut_ = std::move(cb); }
     void SetOnCopyClicked(SimpleCommandCallback cb) { on_copy_ = std::move(cb); }
@@ -207,6 +211,7 @@ private:
 
     MenuItemsBuilderCallback new_menu_builder_;
     MenuItemsBuilderCallback more_menu_builder_;
+    MenuItemsBuilderCallback nav_pane_display_menu_builder_;
     NewItemCallback on_new_item_;
     SimpleCommandCallback on_cut_;
     SimpleCommandCallback on_copy_;

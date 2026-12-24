@@ -11,6 +11,7 @@
 #include "os/services/PrivacyAccessService.h"
 #include "os/services/WindowsUpdateService.h"
 #include "host/ShellHostApp.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include <dbghelp.h>
 
 namespace {
@@ -1212,9 +1213,10 @@ int WINAPI wWinMain(
         }
     }
 
-    // 2. Enable Per-Monitor DPI Awareness V2 & Crash MiniDump handler
+    // 2. Enable Per-Monitor DPI Awareness V2, Cloud Files placeholder visibility & Crash MiniDump handler
     ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    (void)liteshell::shell_view::CloudSyncRootManager::EnsurePlaceholderVisibilityEnabled();
     liteshell::Logger::PrepareCrashDumpsDirectory(liteshell::kMaxRetainedMiniDumps);
     ::SetUnhandledExceptionFilter(&HostUnhandledExceptionFilter);
 

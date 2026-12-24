@@ -4,6 +4,7 @@
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include "ui/LayoutEngine.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include <cwctype>
@@ -113,19 +114,33 @@ bool TabBarController::TryDrawSystemPathIcon(
     const RectF& slot_rect_dip,
     float icon_size_dip,
     float opacity) {
-    if (!shell_view::IsLinuxWslRootPath(target_path) ||
-        icon_pipeline == nullptr ||
+    if (icon_pipeline == nullptr ||
         ctx.dc == nullptr ||
         owner_widget == nullptr ||
         icon_size_dip <= 0.0f) {
         return false;
     }
 
+    const bool is_linux_root = shell_view::IsLinuxWslRootPath(target_path);
+    shell_view::CloudSyncRootInfo sync_root{};
+    const bool is_cloud_root =
+        !is_linux_root &&
+        shell_view::CloudSyncRootManager::IsExactSyncRootPath(target_path, &sync_root) &&
+        !sync_root.icon_resource.empty();
+    if (!is_linux_root && !is_cloud_root) {
+        return false;
+    }
+
     const uint32_t target_px = static_cast<uint32_t>(
         std::clamp(DipToPhysical(icon_size_dip, ctx.dpi), 16, 256));
     shell_view::IconExtractionRequest req{};
-    req.path_or_aumid = std::wstring(shell_view::kVirtualPathLinux);
-    req.item_kind = shell_view::ShellItemKind::VirtualLinux;
+    if (is_linux_root) {
+        req.path_or_aumid = std::wstring(shell_view::kVirtualPathLinux);
+        req.item_kind = shell_view::ShellItemKind::VirtualLinux;
+    } else {
+        req.path_or_aumid = sync_root.root_path;
+        req.item_kind = shell_view::ShellItemKind::Directory;
+    }
     req.target_size_px = target_px;
     req.file_attributes = INVALID_FILE_ATTRIBUTES;
     req.allow_content_thumbnail = false;
@@ -203,6 +218,12 @@ std::wstring TabBarController::ResolvePathDisplayTitle(std::wstring_view path) {
         return shell_view::CanonicalizeUncHostRootPath(stripped);
     }
 
+    shell_view::CloudSyncRootInfo sync_root{};
+    if (shell_view::CloudSyncRootManager::IsExactSyncRootPath(stripped, &sync_root) &&
+        !sync_root.display_name.empty()) {
+        return sync_root.display_name;
+    }
+
     // Drive root check (e.g. "C:\" or "C:") — pure O(1) memory lookup, zero UI thread disk/SMB stall!
     if ((stripped.size() == 2 && stripped[1] == L':') ||
         (stripped.size() == 3 && stripped[1] == L':' &&
@@ -221,7 +242,7 @@ std::wstring TabBarController::ResolvePathDisplayTitle(std::wstring_view path) {
     return trimmed;
 }
 
-FluentIconGlyph TabBarController::ResolvePathIconGlyph(std::wstring_view path) noexcept {
+FluentIconGlyph TabBarController::ResolvePathIconGlyph(std::wstring_view path) {
     if (path == shell_view::kVirtualPathThisPc || path == shell_view::kClsidThisPc) {
         return FluentIconGlyph::ThisPC;
     }
@@ -245,6 +266,9 @@ FluentIconGlyph TabBarController::ResolvePathIconGlyph(std::wstring_view path) n
     }
     if (shell_view::IsUncShareRootPath(path)) {
         return FluentIconGlyph::Folder;
+    }
+    if (shell_view::CloudSyncRootManager::IsExactSyncRootPath(path)) {
+        return FluentIconGlyph::Cloud;
     }
     if ((path.size() == 2 && path[1] == L':') ||
         (path.size() == 3 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/'))) {

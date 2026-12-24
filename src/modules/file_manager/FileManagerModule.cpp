@@ -2881,6 +2881,14 @@ private:
                     }
                 }
             });
+            bundle->window->SetOnCloudNavVisibilityChanged([this, raw_bundle]() {
+                for (const auto& b : windows_) {
+                    if (!b || b.get() == raw_bundle || !b->window) {
+                        continue;
+                    }
+                    b->window->RefreshNavSidebarCloudVisibility();
+                }
+            });
         }
         if (bundle->recycle_bin_view) {
             bundle->recycle_bin_view->SetChromeVisibilityHooks(

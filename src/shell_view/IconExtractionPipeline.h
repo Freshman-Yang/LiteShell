@@ -5,6 +5,7 @@
 #include "core/bus/EventBus.h"
 #include "core/config/ThemeManager.h"
 #include "core/render/TextureResourcePool.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include "shell_view/DesktopNamespaceModel.h"
 
 namespace liteshell::shell_view {
@@ -72,12 +73,27 @@ enum class IconSizeTier : uint8_t {
 }
 
 enum class IconOverlayFlags : uint8_t {
-    None          = 0,
-    ShortcutArrow = 1u << 0,
-    UacShield     = 1u << 1,
-    CloudSynced   = 1u << 2,
-    CloudPending  = 1u << 3,
+    None                  = 0,
+    ShortcutArrow         = 1u << 0,
+    UacShield             = 1u << 1,
+    CloudAlwaysAvailable  = 1u << 2,
+    CloudOnlineOnly       = 1u << 3,
+    CloudLocallyAvailable = 1u << 4,
+    CloudSyncPending      = 1u << 5,
+    CloudSynced           = CloudAlwaysAvailable,
+    CloudPending          = CloudOnlineOnly,
 };
+
+[[nodiscard]] constexpr IconOverlayFlags CloudSyncStateToOverlayFlag(CloudSyncState state) noexcept {
+    switch (state) {
+        case CloudSyncState::OnlineOnly:       return IconOverlayFlags::CloudOnlineOnly;
+        case CloudSyncState::SyncPending:      return IconOverlayFlags::CloudSyncPending;
+        case CloudSyncState::LocallyAvailable: return IconOverlayFlags::CloudLocallyAvailable;
+        case CloudSyncState::AlwaysAvailable:  return IconOverlayFlags::CloudAlwaysAvailable;
+        case CloudSyncState::None:
+        default:                               return IconOverlayFlags::None;
+    }
+}
 
 [[nodiscard]] constexpr IconOverlayFlags operator|(IconOverlayFlags a, IconOverlayFlags b) noexcept {
     return static_cast<IconOverlayFlags>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
@@ -131,6 +147,7 @@ struct IconExtractionRequest {
     bool allow_content_thumbnail = true;
     bool suppress_auto_overlays = false;
     bool force_fresh_folder_thumbnail = false; // Internal hint: bypass stale Windows thumbcache on folder mutation
+    bool is_cloud_reparse_only = false; // True when REPARSE_POINT is a CFAPI cloud placeholder tag, not a symlink/junction
     // Optional scoped cancellation token & owner dedup tag for breadth-on-demand viewports/pages.
     std::shared_ptr<const std::atomic<uint64_t>> cancel_token;
     uint64_t cancel_generation = 0;
@@ -334,7 +351,7 @@ private:
 
     static void RenderCloudStatusBadge(
         core::CpuBitmapData& dest,
-        bool is_synced);
+        CloudSyncState state);
 
     static void AlphaBlendOverlayBottomRight(
         core::CpuBitmapData& dest,

@@ -1507,9 +1507,10 @@ uint64_t IconExtractionPipeline::ComputeRequestKey(const IconExtractionRequest& 
         h *= kFnv1aPrime64;
     }
     if (req.item_kind == ShellItemKind::Directory) {
+        const uint32_t reparse_mask = req.is_cloud_reparse_only ? 0u : FILE_ATTRIBUTE_REPARSE_POINT;
         const uint32_t dir_attr_sig = (req.file_attributes == INVALID_FILE_ATTRIBUTES)
             ? 0u
-            : (req.file_attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT));
+            : (req.file_attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | reparse_mask));
         h ^= static_cast<uint64_t>(dir_attr_sig) * 0xBF58476D1CE4E5B9ULL;
         h *= kFnv1aPrime64;
         if (req.folder_content_stamp != 0) {
@@ -1533,6 +1534,11 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestNamespaceItemIcon(
     req.item_kind = item.kind;
     req.target_size_px = (target_size_px > 0) ? target_size_px : 48;
     req.file_attributes = item.is_virtual_node ? INVALID_FILE_ATTRIBUTES : item.file_attributes;
+    req.is_cloud_reparse_only =
+        !item.is_virtual_node &&
+        item.file_attributes != INVALID_FILE_ATTRIBUTES &&
+        ((item.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) &&
+        !item.is_reparse_link;
     if (!item.is_virtual_node && item.kind == ShellItemKind::Directory) {
         req.folder_content_stamp = item.last_write_time_100ns;
     }
@@ -1548,10 +1554,12 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestNamespaceItemIcon(
     }
 
     if (!item.is_virtual_node && item.file_attributes != INVALID_FILE_ATTRIBUTES) {
-        if (IsCloudPlaceholderAttributes(item.file_attributes)) {
-            req.overlay_flags = req.overlay_flags | IconOverlayFlags::CloudPending;
-        } else if ((item.file_attributes & FILE_ATTRIBUTE_PINNED) != 0) {
-            req.overlay_flags = req.overlay_flags | IconOverlayFlags::CloudSynced;
+        const bool in_sync_root =
+            CloudSyncRootManager::MatchSyncRoot(item.full_path).has_value();
+        const CloudSyncState cloud_state = CloudSyncRootManager::ClassifyCloudSyncState(
+            item.file_attributes, item.reparse_tag, in_sync_root);
+        if (cloud_state != CloudSyncState::None) {
+            req.overlay_flags = req.overlay_flags | CloudSyncStateToOverlayFlag(cloud_state);
         }
     }
 
@@ -1568,6 +1576,10 @@ bool IconExtractionPipeline::CanUsePureSharedTypeIcon(const IconExtractionReques
         return false;
     }
     if (is_dir) {
+        // Exact cloud sync roots (e.g. OneDrive, iCloud Drive) use their provider's registered IconResource.
+        if (CloudSyncRootManager::IsExactSyncRootPath(req.path_or_aumid)) {
+            return false;
+        }
         // Allow Win11 live folder content thumbnails on local non-cloud folders when
         // content thumbnails are enabled and requested size is large enough (>= 32px).
         if (req.allow_content_thumbnail && req.target_size_px >= 32 &&
@@ -1576,9 +1588,11 @@ bool IconExtractionPipeline::CanUsePureSharedTypeIcon(const IconExtractionReques
             return false;
         }
         // Folders only customize icons via desktop.ini when READONLY or SYSTEM is set,
-        // or via junction/symlink targets when REPARSE_POINT is set.
+        // or via junction/symlink targets when REPARSE_POINT is a name-surrogate reparse tag
+        // (ordinary CFAPI cloud placeholder folders retain the shared folder icon fast path).
+        const uint32_t reparse_mask = req.is_cloud_reparse_only ? 0u : FILE_ATTRIBUTE_REPARSE_POINT;
         return (req.file_attributes &
-                (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+                (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | reparse_mask)) == 0;
     }
     if (req.item_kind != ShellItemKind::File) {
         return false;
@@ -3803,6 +3817,19 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
         }
         // Always terminate VirtualLinux here so it never falls through to UNC/Shell network probing.
         return ExtractStockIconPixels(SIID_WORLD, size_px);
+    } else if (CloudSyncRootInfo sync_root{};
+               CloudSyncRootManager::IsExactSyncRootPath(req.path_or_aumid, &sync_root) &&
+               !sync_root.icon_resource.empty()) {
+        std::wstring icon_file;
+        int icon_idx = 0;
+        if (CloudSyncRootManager::ParseIconResourceLocation(
+                sync_root.icon_resource, icon_file, icon_idx)) {
+            if (auto root_bmp = ExtractIconPixelsFromFileAndIndex(icon_file, icon_idx, size_px);
+                root_bmp.has_value() && root_bmp->IsValid()) {
+                CompositeOverlaysInPlace(*root_bmp, req.overlay_flags);
+                return Result<core::CpuBitmapData>::Ok(std::move(*root_bmp));
+            }
+        }
     } else if (IsLinuxWslDistroRootPath(req.path_or_aumid)) {
         // Resolve the native network-share folder icon (imageres.dll,-143 on Win11) via
         // SHGFI_USEFILEATTRIBUTES: zero WSL2 VM wakeup and skips failing IShellItemImageFactory.
@@ -5235,14 +5262,19 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractViaShellItemImageFact
         return Result<core::CpuBitmapData>::Err(ErrorCode::InvalidArgument, L"Empty parsing name");
     }
 
-    // Double-check cloud placeholder attributes on local physical paths to guarantee SIIGBF_INCACHEONLY
+    // Double-check cloud placeholder attributes on local physical paths to guarantee SIIGBF_INCACHEONLY.
+    // Also enforce SIIGBF_INCACHEONLY for directories inside any registered cloud sync root so
+    // Windows folder cover thumbnail generation can never hydrate cloud-only children.
     if (!force_cache_only &&
         !parsing_name.starts_with(L"shell:") &&
         !parsing_name.starts_with(L"::{") &&
         !IsDriveOrShareRootPath(parsing_name) &&
         !AnalyzePathRemoteCharacteristics(parsing_name).is_remote) {
         const DWORD attrs = ::GetFileAttributesW(FileSystemUtils::ToExtendedLengthPath(parsing_name).c_str());
-        if (IsCloudPlaceholderAttributes(attrs)) {
+        if (IsCloudPlaceholderAttributes(attrs) ||
+            (attrs != INVALID_FILE_ATTRIBUTES &&
+             (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+             CloudSyncRootManager::MatchSyncRoot(parsing_name).has_value())) {
             force_cache_only = true;
         }
     }
@@ -5607,22 +5639,29 @@ void IconExtractionPipeline::CompositeOverlaysInPlace(
         if (shield_res.IsOk() && shield_res.Value().IsValid()) {
             AlphaBlendOverlayBottomRight(base_bitmap, shield_res.Value(), false);
         }
-    } else if (HasIconOverlay(overlays, IconOverlayFlags::CloudPending)) {
-        RenderCloudStatusBadge(base_bitmap, false);
-    } else if (HasIconOverlay(overlays, IconOverlayFlags::CloudSynced)) {
-        RenderCloudStatusBadge(base_bitmap, true);
+    } else if (HasIconOverlay(overlays, IconOverlayFlags::CloudSyncPending)) {
+        RenderCloudStatusBadge(base_bitmap, CloudSyncState::SyncPending);
+    } else if (HasIconOverlay(overlays, IconOverlayFlags::CloudOnlineOnly)) {
+        RenderCloudStatusBadge(base_bitmap, CloudSyncState::OnlineOnly);
+    } else if (HasIconOverlay(overlays, IconOverlayFlags::CloudAlwaysAvailable)) {
+        RenderCloudStatusBadge(base_bitmap, CloudSyncState::AlwaysAvailable);
+    } else if (HasIconOverlay(overlays, IconOverlayFlags::CloudLocallyAvailable)) {
+        RenderCloudStatusBadge(base_bitmap, CloudSyncState::LocallyAvailable);
     }
 }
 
 void IconExtractionPipeline::RenderCloudStatusBadge(
     core::CpuBitmapData& dest,
-    bool is_synced) {
+    CloudSyncState state) {
+    if (state == CloudSyncState::None) {
+        return;
+    }
     const uint32_t min_dim = (std::min)(dest.width, dest.height);
     const uint32_t max_dim = (std::max)(dest.width, dest.height);
     if (min_dim < 8u) {
         return;
     }
-    const uint32_t d = (std::min)(min_dim, (std::clamp)(max_dim / 3u, 12u, 64u));
+    const uint32_t d = (std::min)(min_dim, (std::clamp)(max_dim / 3u, 14u, 64u));
     core::CpuBitmapData badge{};
     badge.width = d;
     badge.height = d;
@@ -5632,13 +5671,8 @@ void IconExtractionPipeline::RenderCloudStatusBadge(
     const float cx = (static_cast<float>(d) - 1.0f) * 0.5f;
     const float cy = (static_cast<float>(d) - 1.0f) * 0.5f;
     const float outer_r = static_cast<float>(d) * 0.46f;
-    const float inner_r = outer_r * 0.80f;
-    const float glyph_thickness = (std::max)(1.1f, static_cast<float>(d) * 0.095f);
-
-    // Fill color: green (#389E0D) for synced, cloud blue (#0078D4) for online-only pending
-    const uint8_t fill_r = is_synced ? 0x38 : 0x00;
-    const uint8_t fill_g = is_synced ? 0x9E : 0x78;
-    const uint8_t fill_b = is_synced ? 0x0D : 0xD4;
+    const float inner_r = outer_r * 0.78f;
+    const float glyph_thickness = (std::max)(1.05f, static_cast<float>(d) * 0.088f);
 
     auto dist_to_segment = [](float px, float py, float ax, float ay, float bx, float by) noexcept -> float {
         const float vx = bx - ax;
@@ -5652,6 +5686,19 @@ void IconExtractionPipeline::RenderCloudStatusBadge(
         return std::sqrt(dx * dx + dy * dy);
     };
 
+    auto box_sdf = [](float px, float py, float bx, float by, float hw, float hh) noexcept -> float {
+        const float dx = std::abs(px - bx) - hw;
+        const float dy = std::abs(py - by) - hh;
+        const float out_d = std::sqrt((std::max)(dx, 0.0f) * (std::max)(dx, 0.0f) +
+                                      (std::max)(dy, 0.0f) * (std::max)(dy, 0.0f));
+        const float in_d = (std::min)((std::max)(dx, dy), 0.0f);
+        return out_d + in_d;
+    };
+
+    auto circle_sdf = [](float px, float py, float bx, float by, float r) noexcept -> float {
+        return std::sqrt((px - bx) * (px - bx) + (py - by) * (py - by)) - r;
+    };
+
     for (uint32_t y = 0; y < d; ++y) {
         uint8_t* row = badge.pixels_pbgra.data() + static_cast<size_t>(y) * badge.stride;
         for (uint32_t x = 0; x < d; ++x) {
@@ -5663,38 +5710,85 @@ void IconExtractionPipeline::RenderCloudStatusBadge(
                 continue;
             }
 
-            // White crisp outer ring + colored interior disc
-            const float inner_cov = (std::clamp)(inner_r + 0.5f - dist, 0.0f, 1.0f);
-            float r = 255.0f * (1.0f - inner_cov) + static_cast<float>(fill_r) * inner_cov;
-            float g = 255.0f * (1.0f - inner_cov) + static_cast<float>(fill_g) * inner_cov;
-            float b = 255.0f * (1.0f - inner_cov) + static_cast<float>(fill_b) * inner_cov;
+            float r = 255.0f;
+            float g = 255.0f;
+            float b = 255.0f;
 
-            // Foreground white glyph inside disc
-            float glyph_cov = 0.0f;
-            if (is_synced) {
-                // Checkmark glyph
-                const float x1 = cx - outer_r * 0.36f, y1 = cy + outer_r * 0.02f;
-                const float x2 = cx - outer_r * 0.08f, y2 = cy + outer_r * 0.30f;
-                const float x3 = cx + outer_r * 0.40f, y3 = cy - outer_r * 0.26f;
+            if (state == CloudSyncState::AlwaysAvailable) {
+                // Solid green disc (#107C10) with crisp white halo + white checkmark
+                const float inner_cov = (std::clamp)(inner_r + 0.5f - dist, 0.0f, 1.0f);
+                r = 255.0f * (1.0f - inner_cov) + 16.0f * inner_cov;
+                g = 255.0f * (1.0f - inner_cov) + 124.0f * inner_cov;
+                b = 255.0f * (1.0f - inner_cov) + 16.0f * inner_cov;
+
+                const float x1 = cx - outer_r * 0.34f, y1 = cy + outer_r * 0.02f;
+                const float x2 = cx - outer_r * 0.08f, y2 = cy + outer_r * 0.28f;
+                const float x3 = cx + outer_r * 0.38f, y3 = cy - outer_r * 0.25f;
                 const float seg_d = (std::min)(
                     dist_to_segment(px, py, x1, y1, x2, y2),
                     dist_to_segment(px, py, x2, y2, x3, y3));
-                glyph_cov = (std::clamp)(glyph_thickness + 0.5f - seg_d, 0.0f, 1.0f);
-            } else {
-                // Downward cloud-arrow / clock-like online-only indicator
-                const float stem_d = dist_to_segment(
-                    px, py, cx, cy - outer_r * 0.36f, cx, cy + outer_r * 0.26f);
-                const float left_d = dist_to_segment(
-                    px, py, cx - outer_r * 0.28f, cy + outer_r * 0.02f, cx, cy + outer_r * 0.30f);
-                const float right_d = dist_to_segment(
-                    px, py, cx + outer_r * 0.28f, cy + outer_r * 0.02f, cx, cy + outer_r * 0.30f);
-                const float min_d = (std::min)({stem_d, left_d, right_d});
-                glyph_cov = (std::clamp)(glyph_thickness + 0.5f - min_d, 0.0f, 1.0f);
-            }
+                const float glyph_cov = (std::clamp)(glyph_thickness + 0.5f - seg_d, 0.0f, 1.0f);
+                r = r * (1.0f - glyph_cov) + 255.0f * glyph_cov;
+                g = g * (1.0f - glyph_cov) + 255.0f * glyph_cov;
+                b = b * (1.0f - glyph_cov) + 255.0f * glyph_cov;
+            } else if (state == CloudSyncState::LocallyAvailable) {
+                // White disc + crisp green ring (#107C10) + green checkmark
+                const float ring_mid = outer_r * 0.80f;
+                const float ring_half = (std::max)(0.95f, outer_r * 0.14f);
+                const float ring_d = std::abs(dist - ring_mid);
+                const float ring_cov = (std::clamp)(ring_half + 0.5f - ring_d, 0.0f, 1.0f);
 
-            r = r * (1.0f - glyph_cov) + 255.0f * glyph_cov;
-            g = g * (1.0f - glyph_cov) + 255.0f * glyph_cov;
-            b = b * (1.0f - glyph_cov) + 255.0f * glyph_cov;
+                const float x1 = cx - outer_r * 0.32f, y1 = cy + outer_r * 0.02f;
+                const float x2 = cx - outer_r * 0.07f, y2 = cy + outer_r * 0.26f;
+                const float x3 = cx + outer_r * 0.35f, y3 = cy - outer_r * 0.24f;
+                const float seg_d = (std::min)(
+                    dist_to_segment(px, py, x1, y1, x2, y2),
+                    dist_to_segment(px, py, x2, y2, x3, y3));
+                const float check_cov = (std::clamp)(glyph_thickness * 0.92f + 0.5f - seg_d, 0.0f, 1.0f);
+                const float green_cov = (std::max)(ring_cov, check_cov);
+                r = 255.0f * (1.0f - green_cov) + 16.0f * green_cov;
+                g = 255.0f * (1.0f - green_cov) + 124.0f * green_cov;
+                b = 255.0f * (1.0f - green_cov) + 16.0f * green_cov;
+            } else if (state == CloudSyncState::OnlineOnly) {
+                // White backing disc + crisp hollow cloud blue outline (#0078D4)
+                const float s = outer_r;
+                const float c_left = circle_sdf(px, py, cx - s * 0.32f, cy + s * 0.12f, s * 0.23f);
+                const float c_top = circle_sdf(px, py, cx - s * 0.04f, cy - s * 0.12f, s * 0.31f);
+                const float c_right = circle_sdf(px, py, cx + s * 0.30f, cy + s * 0.10f, s * 0.25f);
+                const float b_base = box_sdf(px, py, cx, cy + s * 0.18f, s * 0.31f, s * 0.17f);
+                const float cloud_sdf = (std::min)({c_left, c_top, c_right, b_base});
+                const float stroke_half = (std::max)(0.85f, s * 0.115f);
+                const float blue_cov = (std::clamp)(stroke_half + 0.5f - std::abs(cloud_sdf), 0.0f, 1.0f);
+                r = 255.0f * (1.0f - blue_cov) + 0.0f * blue_cov;
+                g = 255.0f * (1.0f - blue_cov) + 120.0f * blue_cov;
+                b = 255.0f * (1.0f - blue_cov) + 212.0f * blue_cov;
+            } else {
+                // SyncPending: white backing disc + blue circular sync arcs (#0078D4)
+                const float ring_r = outer_r * 0.54f;
+                const float stroke_half = (std::max)(0.85f, outer_r * 0.12f);
+                const float angle = std::atan2(py - cy, px - cx);
+                // Two open gaps near 0 and pi radians for sync arrows
+                const bool in_gap =
+                    (std::abs(angle) < 0.38f) || (std::abs(std::abs(angle) - 3.1415926f) < 0.38f);
+                float arc_cov = 0.0f;
+                if (!in_gap) {
+                    arc_cov = (std::clamp)(stroke_half + 0.5f - std::abs(dist - ring_r), 0.0f, 1.0f);
+                }
+                // Small arrowheads at top-right and bottom-left arc tips
+                const float a1x = cx + ring_r * 0.92f, a1y = cy - ring_r * 0.38f;
+                const float a2x = cx - ring_r * 0.92f, a2y = cy + ring_r * 0.38f;
+                const float arr1 = (std::min)(
+                    dist_to_segment(px, py, a1x, a1y, a1x - outer_r * 0.24f, a1y - outer_r * 0.02f),
+                    dist_to_segment(px, py, a1x, a1y, a1x + outer_r * 0.02f, a1y - outer_r * 0.24f));
+                const float arr2 = (std::min)(
+                    dist_to_segment(px, py, a2x, a2y, a2x + outer_r * 0.24f, a2y + outer_r * 0.02f),
+                    dist_to_segment(px, py, a2x, a2y, a2x - outer_r * 0.02f, a2y + outer_r * 0.24f));
+                const float arr_cov = (std::clamp)(stroke_half + 0.5f - (std::min)(arr1, arr2), 0.0f, 1.0f);
+                const float blue_cov = (std::max)(arc_cov, arr_cov);
+                r = 255.0f * (1.0f - blue_cov) + 0.0f * blue_cov;
+                g = 255.0f * (1.0f - blue_cov) + 120.0f * blue_cov;
+                b = 255.0f * (1.0f - blue_cov) + 212.0f * blue_cov;
+            }
 
             const uint8_t alpha = static_cast<uint8_t>(std::lround(outer_cov * 255.0f));
             row[x * 4 + 0] = static_cast<uint8_t>(std::lround(b * outer_cov));

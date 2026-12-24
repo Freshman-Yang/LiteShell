@@ -4,6 +4,7 @@
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/IconExtractionPipeline.h"
 
@@ -1094,16 +1095,38 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
                                : 0;
 
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    const auto sync_root = shell_view::CloudSyncRootManager::MatchSyncRoot(file_path);
+    const shell_view::CloudSyncState cloud_state = sync_root.has_value()
+        ? shell_view::CloudSyncRootManager::QueryPathCloudSyncState(file_path, true)
+        : (is_cloud_placeholder ? shell_view::CloudSyncState::OnlineOnly : shell_view::CloudSyncState::None);
+    const std::wstring cloud_state_label =
+        shell_view::CloudSyncRootManager::GetCloudSyncStateLabel(cloud_state);
 
     if (is_dir) {
         metadata_rows_.push_back({
             is_en ? L"Type" : ZhUiC(L"类型"),
             is_en ? L"Folder" : ZhUiC(L"文件夹")});
 
+        if (sync_root.has_value()) {
+            metadata_rows_.push_back({
+                is_en ? L"Cloud" : ZhUiC(L"云盘"),
+                sync_root->display_name});
+            if (!cloud_state_label.empty()) {
+                metadata_rows_.push_back({
+                    is_en ? L"Status" : ZhUiC(L"状态"),
+                    cloud_state_label});
+            }
+        }
+
+        const bool is_unhydrated_cloud_dir =
+            got_attr &&
+            shell_view::CloudSyncRootManager::IsUnhydratedCloudDirectoryAttributes(fad.dwFileAttributes);
+
         uint32_t sub_dirs = 0;
         uint32_t sub_files = 0;
         bool capped = false;
-        if (!shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(file_path).is_remote) {
+        if (!is_unhydrated_cloud_dir &&
+            !shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(file_path).is_remote) {
             std::wstring pattern = ext_path;
             if (!pattern.empty() && pattern.back() != L'\\') {
                 pattern.push_back(L'\\');
@@ -1155,7 +1178,9 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
                 sub_dirs,
                 sub_files);
         }
-        metadata_rows_.push_back({is_en ? L"Contents" : ZhUiC(L"包含内容"), cnt_buf});
+        if (!is_unhydrated_cloud_dir) {
+            metadata_rows_.push_back({is_en ? L"Contents" : ZhUiC(L"包含内容"), cnt_buf});
+        }
 
         if (mtime > 0) {
             metadata_rows_.push_back({
@@ -1182,6 +1207,17 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
     metadata_rows_.push_back({
         is_en ? L"Name" : ZhUiC(L"文件名"),
         active_display_name_});
+
+    if (sync_root.has_value()) {
+        metadata_rows_.push_back({
+            is_en ? L"Cloud" : ZhUiC(L"云盘"),
+            sync_root->display_name});
+    }
+    if (!cloud_state_label.empty()) {
+        metadata_rows_.push_back({
+            is_en ? L"Status" : ZhUiC(L"状态"),
+            cloud_state_label});
+    }
 
     if (content_kind_ == PreviewContentKind::ImageLightPreview) {
         if (image_width_px_ > 0 && image_height_px_ > 0) {
@@ -1219,7 +1255,7 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
     } else {
         std::wstring type_str(
             DirectoryEnumerator::GetCachedExtensionTypeName(active_extension_, false));
-        if (is_cloud_placeholder) {
+        if (is_cloud_placeholder && cloud_state_label.empty()) {
             type_str += is_en ? L" (Cloud-only)" : ZhUiC(L" (云端未落盘)");
         }
         metadata_rows_.push_back({

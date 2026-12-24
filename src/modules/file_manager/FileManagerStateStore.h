@@ -74,6 +74,9 @@ struct FileManagerLayoutState {
     float nav_sidebar_width_dip = kDefaultNavSidebarWidthDip;
     bool show_nav_pane = true;
     bool show_command_bar = true;
+    bool show_nav_quick_access = true;
+    bool show_nav_linux = true;
+    bool show_nav_recycle_bin = true;
     bool show_this_pc_quick_access = true;
     bool preview_pane_open = false;
     float preview_pane_width_dip = kDefaultPreviewPaneWidthDip;
@@ -127,13 +130,22 @@ struct FolderSortOverrideEntry {
     bool operator==(const FolderSortOverrideEntry&) const noexcept = default;
 };
 
+struct CloudNavVisibilityOverride {
+    std::wstring normalized_path;
+    bool visible = true;
+
+    bool operator==(const CloudNavVisibilityOverride&) const noexcept = default;
+};
+
 struct FileManagerPersistentState {
     inline static constexpr size_t kMaxFolderSortOverrides = 64;
+    inline static constexpr size_t kMaxCloudNavOverrides = 32;
 
     FileManagerWindowState window;
     FileManagerLayoutState layout;
     FileManagerColumnsState columns;
     std::vector<FolderSortOverrideEntry> folder_sorts; // MRU-ordered per-folder sort overrides
+    std::vector<CloudNavVisibilityOverride> cloud_nav_overrides; // Explicit per-sync-root nav visibility
 
     bool operator==(const FileManagerPersistentState&) const noexcept = default;
 };
@@ -174,6 +186,11 @@ public:
     [[nodiscard]] FileManagerLayoutState GetLayoutState() const;
     [[nodiscard]] FileManagerColumnsState GetColumnsState() const;
     [[nodiscard]] FolderSortPreference GetSortOrderForFolder(std::wstring_view folder_path) const;
+    [[nodiscard]] std::optional<bool> GetCloudRootNavVisibilityOverride(
+        std::wstring_view root_path) const;
+    [[nodiscard]] bool IsCloudRootVisibleInNavPane(
+        std::wstring_view root_path,
+        bool system_default_visible) const;
 
     void UpdateWindowState(const FileManagerWindowState& window_state);
     void UpdateLayoutState(const FileManagerLayoutState& layout_state);
@@ -182,6 +199,9 @@ public:
     void SetNavSidebarWidthDip(float width_dip);
     void SetShowNavPane(bool show);
     void SetShowCommandBar(bool show);
+    void SetShowNavQuickAccess(bool show);
+    void SetShowNavLinux(bool show);
+    void SetShowNavRecycleBin(bool show);
     void SetShowThisPcQuickAccess(bool show);
     void SetPreviewPaneOpen(bool open);
     void SetPreviewPaneWidthDip(float width_dip);
@@ -191,6 +211,7 @@ public:
         std::wstring_view folder_path,
         shell_view::ShellSortField sort_by,
         bool ascending);
+    void SetCloudRootNavVisibility(std::wstring_view root_path, bool visible);
     void SetDetailsColumnWidths(
         float name_dip,
         float date_dip,

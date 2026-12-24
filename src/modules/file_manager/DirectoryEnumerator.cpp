@@ -5,7 +5,9 @@
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include "shell_view/NativeContextMenuHost.h"
+#include <cfapi.h>
 #include <cwctype>
 #include <knownfolders.h>
 #include <shlobj.h>
@@ -1120,6 +1122,12 @@ void DirectoryEnumerator::SortEntryIndices(
                 cmp = ::StrCmpLogicalW(a.type_name.data(), b.type_name.data());
                 break;
 
+            case shell_view::ShellSortField::CloudStatus:
+                if (a.cloud_sync_state != b.cloud_sync_state) {
+                    cmp = (static_cast<uint8_t>(a.cloud_sync_state) < static_cast<uint8_t>(b.cloud_sync_state)) ? -1 : 1;
+                }
+                break;
+
             case shell_view::ShellSortField::Name:
             default:
                 break;
@@ -1618,6 +1626,8 @@ void DirectoryEnumerator::ResortCurrentSnapshotAsync(
         next_snap->is_downloads_root = base_snapshot->is_downloads_root;
         next_snap->is_zip_archive_view = base_snapshot->is_zip_archive_view;
         next_snap->is_read_only_volume = base_snapshot->is_read_only_volume;
+        next_snap->is_cloud_sync_scope = base_snapshot->is_cloud_sync_scope;
+        next_snap->cloud_sync_provider_name = base_snapshot->cloud_sync_provider_name;
         next_snap->is_incremental_watcher_update = true;
         next_snap->backing_arena_owner = base_snapshot->backing_arena_owner
             ? base_snapshot->backing_arena_owner
@@ -1753,6 +1763,13 @@ void DirectoryEnumerator::PopulateDesktopVirtualSnapshot(
         }
 
         const std::wstring base_dir = NormalizeDirectoryPath(dir_path.wstring());
+        const auto desktop_sync_root =
+            !is_public ? shell_view::CloudSyncRootManager::MatchSyncRoot(base_dir) : std::nullopt;
+        const bool dir_in_cloud_sync = desktop_sync_root.has_value();
+        if (desktop_sync_root.has_value()) {
+            snapshot.is_cloud_sync_scope = true;
+            snapshot.cloud_sync_provider_name = desktop_sync_root->display_name;
+        }
         do {
             const std::wstring_view raw_name(fd.cFileName);
             if (raw_name == L"." || raw_name == L"..") {
@@ -1814,6 +1831,8 @@ void DirectoryEnumerator::PopulateDesktopVirtualSnapshot(
             entry.is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
             entry.is_reparse_point = IsNameSurrogateReparsePoint(attrs, fd.dwReserved0);
             entry.is_cloud_placeholder = IsCloudPlaceholderAttributes(attrs);
+            entry.cloud_sync_state = shell_view::CloudSyncRootManager::ClassifyCloudSyncState(
+                attrs, fd.dwReserved0, dir_in_cloud_sync);
             entry.is_archive = !is_dir && IsArchiveExtension(lower_ext);
             entry.is_shortcut = !is_dir && (lower_ext == L".lnk" || lower_ext == L".url");
             entry.is_executable = !is_dir && IsExecutableExt(lower_ext);
@@ -1926,6 +1945,28 @@ void DirectoryEnumerator::ExecuteScanOnMta(
     snapshot->sort_ascending = sort_ascending;
     snapshot->is_incremental_watcher_update = is_incremental_update;
     snapshot->is_downloads_root = IsDownloadsRootPath(folder_path);
+    if (const auto sync_root = shell_view::CloudSyncRootManager::MatchSyncRoot(folder_path)) {
+        snapshot->is_cloud_sync_scope = true;
+        snapshot->cloud_sync_provider_name = sync_root->display_name;
+    } else if (folder_path.size() >= 2 && folder_path[1] == L':') {
+        CF_SYNC_ROOT_PROVIDER_INFO prov_info{};
+        DWORD ret_len = 0;
+        if (SUCCEEDED(::CfGetSyncRootInfoByPath(
+                folder_path.c_str(),
+                CF_SYNC_ROOT_INFO_PROVIDER,
+                &prov_info,
+                sizeof(prov_info),
+                &ret_len))) {
+            snapshot->is_cloud_sync_scope = true;
+            snapshot->cloud_sync_provider_name = prov_info.ProviderName;
+            if (shell_view::CloudSyncRootManager::GetCachedSyncRoots().empty()) {
+                (void)shell_view::CloudSyncRootManager::EnumerateSyncRoots();
+                if (const auto refreshed = shell_view::CloudSyncRootManager::MatchSyncRoot(folder_path)) {
+                    snapshot->cloud_sync_provider_name = refreshed->display_name;
+                }
+            }
+        }
+    }
     const bool folders_first =
         (sort_field != shell_view::ShellSortField::DateAdded) &&
         !(snapshot->is_downloads_root && sort_field == shell_view::ShellSortField::DateModified);
@@ -1987,6 +2028,8 @@ void DirectoryEnumerator::ExecuteScanOnMta(
     // Virtual .zip archive folder browsing (archive root or inner subfolder)
     if (const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(folder_path); zip_split.has_value()) {
         snapshot->is_zip_archive_view = true;
+        snapshot->is_cloud_sync_scope = false;
+        snapshot->cloud_sync_provider_name.clear();
         std::vector<ZipDirectoryItem> zip_items;
         ZipOpenError zip_err = ZipOpenError::None;
         uint32_t zip_win32_err = 0;
@@ -2421,6 +2464,8 @@ void DirectoryEnumerator::ExecuteScanOnMta(
         entry.is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
         entry.is_reparse_point = IsNameSurrogateReparsePoint(attrs, fd.dwReserved0);
         entry.is_cloud_placeholder = IsCloudPlaceholderAttributes(attrs);
+        entry.cloud_sync_state = shell_view::CloudSyncRootManager::ClassifyCloudSyncState(
+            attrs, fd.dwReserved0, snapshot->is_cloud_sync_scope);
         entry.is_archive = !is_dir && IsArchiveExtension(lower_ext);
         entry.is_shortcut = !is_dir && (lower_ext == L".lnk" || lower_ext == L".url");
         entry.is_executable = !is_dir && IsExecutableExt(lower_ext);
@@ -2449,6 +2494,8 @@ void DirectoryEnumerator::ExecuteScanOnMta(
                 first_screen->status = EnumerationStatus::Ok;
                 first_screen->is_partial_progressive = true;
                 first_screen->is_downloads_root = snapshot->is_downloads_root;
+                first_screen->is_cloud_sync_scope = snapshot->is_cloud_sync_scope;
+                first_screen->cloud_sync_provider_name = snapshot->cloud_sync_provider_name;
                 first_screen->sort_field = sort_field;
                 first_screen->sort_ascending = sort_ascending;
                 first_screen->entries.reserve(snapshot->entries.size());

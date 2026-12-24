@@ -194,6 +194,8 @@ enum class FluentIconGlyph : wchar_t {
     PreviewPane        = 0xE89F,
     Terminal           = 0xF8F0, // Custom lightweight D2D vector: tight-corner modern >_ window
     ZipFolder          = 0xF012, // Win11 Segoe Fluent Icons compressed archive / zip folder
+    Cloud              = 0xE753, // Win11 Segoe Fluent Icons Cloud sync root / online-only
+    CloudDownload      = 0xEBD3, // Win11 Segoe Fluent Icons Cloud download / keep on device
 
     // Plugins & Status Badges
     ClipboardList      = 0xF0E3,

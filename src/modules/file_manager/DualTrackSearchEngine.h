@@ -159,6 +159,7 @@ private:
         bool is_hidden = false;
         bool is_reparse_point = false;
         bool is_cloud_placeholder = false;
+        shell_view::CloudSyncState cloud_sync_state = shell_view::CloudSyncState::None;
         bool is_archive = false;
         bool is_shortcut = false;
         bool is_executable = false;

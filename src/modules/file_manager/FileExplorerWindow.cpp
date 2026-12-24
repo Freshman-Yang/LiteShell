@@ -1277,6 +1277,12 @@ void FileExplorerWindow::BuildUiTree() {
     address_bar_->BindIconPipeline(host_ctx_.iconPipeline);
     address_bar_->SetPreviewPaneOpen(preview_pane_open_);
 
+    nav_sidebar_->SetStateStore(state_store_);
+    nav_sidebar_->SetOnCloudNavVisibilityChanged([this]() {
+        if (on_cloud_nav_visibility_changed_) {
+            on_cloud_nav_visibility_changed_();
+        }
+    });
     nav_sidebar_->Initialize(
         host_ctx_.configCenter,
         host_ctx_.eventBus,
@@ -1680,6 +1686,18 @@ void FileExplorerWindow::BuildUiTree() {
     });
     command_bar_->SetOnToggleThisPcQuickAccess([this](bool enabled) {
         SetShowThisPcQuickAccess(enabled);
+    });
+    command_bar_->SetNavPaneDisplayMenuItemsBuilder([this]() {
+        return NavigationSidebarView::BuildNavPaneDisplayMenuItems(
+            state_store_,
+            [this]() {
+                if (nav_sidebar_) {
+                    nav_sidebar_->RebuildForCloudVisibilityChange();
+                }
+                if (on_cloud_nav_visibility_changed_) {
+                    on_cloud_nav_visibility_changed_();
+                }
+            });
     });
     command_bar_->SetOnEscapeToContent([this]() {
         FocusActiveCenterView(true);
@@ -2443,6 +2461,8 @@ void FileExplorerWindow::ApplyFolderSortOrder(shell_view::ShellSortField field, 
             next_snap->win32_error_code = cur_snap->win32_error_code;
             next_snap->is_search_result = true;
             next_snap->is_downloads_root = cur_snap->is_downloads_root;
+            next_snap->is_cloud_sync_scope = cur_snap->is_cloud_sync_scope;
+            next_snap->cloud_sync_provider_name = cur_snap->cloud_sync_provider_name;
             next_snap->is_incremental_watcher_update = true;
             next_snap->backing_arena_owner =
                 (cur_snap->string_arena.GetTotalAllocatedChars() > 0 ||
@@ -3102,6 +3122,14 @@ void FileExplorerWindow::SetShowThisPcQuickAccess(bool show, bool notify_listene
     RenderFrame();
 }
 
+void FileExplorerWindow::RefreshNavSidebarCloudVisibility() {
+    if (nav_sidebar_) {
+        nav_sidebar_->RebuildForCloudVisibilityChange();
+        widget_host_.InvalidateAll();
+        RenderFrame();
+    }
+}
+
 void FileExplorerWindow::SyncCommandBarState() {
     const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
     const std::wstring current_path = active_tab ? active_tab->current_path : std::wstring{};
@@ -3124,6 +3152,7 @@ void FileExplorerWindow::SyncCommandBarState() {
     st.selected_count = latest_selection_summary_.selected_count;
     st.is_zip_archive = is_zip;
     st.is_read_only_volume = is_read_only;
+    st.is_cloud_sync_scope = (snap && snap->is_cloud_sync_scope && !is_zip);
     st.show_command_bar = show_command_bar_;
     st.show_nav_pane = show_nav_pane_;
     st.show_this_pc_quick_access = show_this_pc_quick_access_;

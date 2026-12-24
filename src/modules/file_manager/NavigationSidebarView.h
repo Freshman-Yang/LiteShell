@@ -17,6 +17,8 @@
 
 namespace liteshell::modules::file_manager {
 
+class FileManagerStateStore;
+
 enum class SidebarItemKind : uint8_t {
     QuickAccessRoot = 0,
     QuickAccessFolder = 1,
@@ -26,6 +28,7 @@ enum class SidebarItemKind : uint8_t {
     RecycleBin = 5,
     LinuxRoot = 6,
     LinuxDistro = 7,
+    CloudSyncRoot = 8,
 };
 
 struct SidebarEntry {
@@ -152,6 +155,17 @@ public:
     bool HandleHoverDwellTrigger(uint64_t hover_dwell_id);
 
     void SetOnNavigate(NavigateCallback callback) { on_navigate_ = std::move(callback); }
+    void SetStateStore(FileManagerStateStore* state_store) noexcept { state_store_ = state_store; }
+    void SetOnCloudNavVisibilityChanged(std::function<void()> callback) {
+        on_cloud_nav_visibility_changed_ = std::move(callback);
+    }
+    void RebuildForCloudVisibilityChange() { RebuildVisibleEntries(); }
+
+    // Builds checkable menu items for navigation pane visibility (Quick Access +
+    // detected OS-standard cloud sync roots) shared by sidebar background menu & command bar.
+    [[nodiscard]] static std::vector<ui::PopupMenuItem> BuildNavPaneDisplayMenuItems(
+        FileManagerStateStore* state_store,
+        std::function<void()> on_changed);
     void SetOnBeforeEjectDrive(BeforeEjectDriveCallback callback) {
         on_before_eject_drive_ = std::move(callback);
     }
@@ -238,6 +252,7 @@ private:
     [[nodiscard]] bool OpenPropertiesForEntry(size_t entry_index);
     [[nodiscard]] bool BeginInlineRenameForEntry(const SidebarEntry& entry);
     void ShowEntryContextMenu(size_t entry_index, PointI screen_pt);
+    void ShowBackgroundContextMenu(PointI screen_pt);
     void DisconnectNetworkDriveAsync(wchar_t drive_letter);
 
     std::shared_ptr<std::atomic<bool>> alive_token_;
@@ -249,6 +264,7 @@ private:
     shell_view::FileOperationEngine* file_op_engine_ = nullptr;
     shell_view::NativeContextMenuHost* context_menu_host_ = nullptr;
     shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
+    FileManagerStateStore* state_store_ = nullptr;
 
     core::EventBus::ScopedSubscription pinned_changed_sub_;
     core::EventBus::ScopedSubscription recycle_bin_sub_;
@@ -292,6 +308,7 @@ private:
     mutable bool drag_pin_cache_result_ = false;
 
     NavigateCallback on_navigate_;
+    std::function<void()> on_cloud_nav_visibility_changed_;
     BeforeEjectDriveCallback on_before_eject_drive_;
     BeforeEjectDriveCallback on_before_format_drive_;
 };

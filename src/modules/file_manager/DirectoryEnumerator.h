@@ -4,6 +4,7 @@
 #include "core/async/ThreadPool.h"
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
+#include "shell_view/CloudSyncRootManager.h"
 #include "shell_view/DesktopNamespaceModel.h"
 
 namespace liteshell::modules::file_manager {
@@ -90,6 +91,7 @@ struct DirectoryEntry {
     bool is_hidden = false;               // FILE_ATTRIBUTE_HIDDEN (renders at 50% opacity)
     bool is_reparse_point = false;        // Name-surrogate reparse point (symlink / junction)
     bool is_cloud_placeholder = false;    // OneDrive/iCloud recall-on-access placeholder
+    shell_view::CloudSyncState cloud_sync_state = shell_view::CloudSyncState::None;
     bool is_archive = false;              // .zip / .7z / .rar (open externally, never zipfldr)
     bool is_shortcut = false;             // .lnk / .url
     bool is_executable = false;           // .exe / .bat / .cmd / .msi
@@ -108,6 +110,8 @@ struct DirectorySnapshot {
     bool is_downloads_root = false;             // True when folder_path matches FOLDERID_Downloads root
     bool is_zip_archive_view = false;           // True when browsing inside a .zip archive
     bool is_read_only_volume = false;           // True for DRIVE_CDROM or FILE_READ_ONLY_VOLUME
+    bool is_cloud_sync_scope = false;           // True when browsing inside a Cloud Filter sync root
+    std::wstring cloud_sync_provider_name;      // Display name of active sync root (e.g. "OneDrive - Personal")
 
     // Optional pin keeping the root ContiguousStringArena alive across zero-copy re-sorts
     // so entries' std::wstring_view pointers never dangle and const snapshots are never mutated.
