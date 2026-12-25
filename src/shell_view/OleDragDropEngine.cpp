@@ -1,4 +1,5 @@
 #include "shell_view/OleDragDropEngine.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "os/system/DriveStorageUtils.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
@@ -786,7 +787,8 @@ void WriteDwordToDataObject(IDataObject* data_obj, CLIPFORMAT cf, DWORD value) n
         IsLinuxWslDistroRootPath(clean)) {
         return true;
     }
-    if (IsVirtualNodePath(clean) || IsControlPanelVirtualPath(clean)) {
+    if (IsVirtualNodePath(clean) || IsControlPanelVirtualPath(clean) ||
+        PortableDeviceManager::IsPortableDevicePath(clean)) {
         return false;
     }
 

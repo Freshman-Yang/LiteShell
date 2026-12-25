@@ -2,6 +2,7 @@
 #include "modules/file_manager/DirectoryEnumerator.h"
 #include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ZipArchiveReader.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
@@ -530,6 +531,9 @@ std::wstring DirectoryEnumerator::NormalizeDirectoryPath(std::wstring_view raw_p
     }
     if (shell_view::IsUncHostRootPath(raw_path)) {
         return shell_view::CanonicalizeUncHostRootPath(raw_path);
+    }
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(raw_path)) {
+        return shell_view::PortableDeviceManager::CanonicalizePath(raw_path);
     }
     std::wstring stripped = os::FileSystemUtils::StripExtendedLengthPrefix(raw_path);
     for (wchar_t& ch : stripped) {
@@ -1625,6 +1629,8 @@ void DirectoryEnumerator::ResortCurrentSnapshotAsync(
         next_snap->is_search_result = base_snapshot->is_search_result;
         next_snap->is_downloads_root = base_snapshot->is_downloads_root;
         next_snap->is_zip_archive_view = base_snapshot->is_zip_archive_view;
+        next_snap->is_portable_device_view = base_snapshot->is_portable_device_view;
+        next_snap->is_portable_device_root = base_snapshot->is_portable_device_root;
         next_snap->is_read_only_volume = base_snapshot->is_read_only_volume;
         next_snap->is_cloud_sync_scope = base_snapshot->is_cloud_sync_scope;
         next_snap->cloud_sync_provider_name = base_snapshot->cloud_sync_provider_name;
@@ -1701,6 +1707,7 @@ void DirectoryEnumerator::AdoptCachedSnapshotAndWatch(
             : std::wstring{};
     } else if (watch_dir.starts_with(L"shell:") ||
                watch_dir.starts_with(L"::{") ||
+               shell_view::PortableDeviceManager::IsPortableDevicePath(watch_dir) ||
                shell_view::IsLinuxWslRootPath(watch_dir) ||
                shell_view::IsUncHostRootPath(watch_dir)) {
         watch_dir.clear();
@@ -2021,6 +2028,115 @@ void DirectoryEnumerator::ExecuteScanOnMta(
             // and publishes DesktopNamespaceChangedEvent; avoid running a redundant duplicate watcher.
             StopDirectoryWatcher();
         }
+        deliver_to_main(snapshot);
+        return;
+    }
+
+    // Standard WPD (MTP / PTP) portable device browsing (device root -> storages -> folders/files)
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(folder_path)) {
+        StopDirectoryWatcher();
+        const std::wstring canonical_wpd = shell_view::PortableDeviceManager::CanonicalizePath(folder_path);
+        snapshot->folder_path = canonical_wpd;
+        snapshot->is_portable_device_view = true;
+        snapshot->is_portable_device_root =
+            shell_view::PortableDeviceManager::IsPortableDeviceRootPath(canonical_wpd);
+        snapshot->is_cloud_sync_scope = false;
+        snapshot->cloud_sync_provider_name.clear();
+
+        std::vector<shell_view::PortableDeviceItem> wpd_items;
+        bool is_ro = snapshot->is_portable_device_root;
+        shell_view::PortableDeviceError wpd_err = shell_view::PortableDeviceError::None;
+        const bool ok = shell_view::PortableDeviceManager::ListDirectory(
+            canonical_wpd,
+            wpd_items,
+            &is_ro,
+            &wpd_err,
+            &lifetime->active_request_token,
+            request_token);
+
+        if (!lifetime->alive.load(std::memory_order_acquire) ||
+            lifetime->active_request_token.load(std::memory_order_acquire) != request_token) {
+            return;
+        }
+
+        snapshot->is_read_only_volume = is_ro || snapshot->is_portable_device_root;
+        if (!ok) {
+            switch (wpd_err) {
+                case shell_view::PortableDeviceError::Cancelled:
+                    snapshot->status = EnumerationStatus::Cancelled;
+                    return;
+                case shell_view::PortableDeviceError::DeviceNotFound:
+                case shell_view::PortableDeviceError::PathNotFound:
+                    snapshot->status = EnumerationStatus::PathNotFound;
+                    break;
+                case shell_view::PortableDeviceError::AccessDenied:
+                    snapshot->status = EnumerationStatus::AccessDenied;
+                    break;
+                default:
+                    snapshot->status = EnumerationStatus::IoError;
+                    break;
+            }
+            deliver_to_main(snapshot);
+            return;
+        }
+
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+        snapshot->entries.reserve(wpd_items.size());
+        for (const auto& wi : wpd_items) {
+            if (wi.is_hidden && !show_hidden) {
+                continue;
+            }
+            const std::wstring lower_ext = ExtractLowercaseExtension(wi.name, wi.is_directory);
+            std::wstring disp_name = wi.name;
+            if (!wi.is_directory && !show_extensions && !lower_ext.empty() &&
+                wi.name.size() > lower_ext.size()) {
+                disp_name = wi.name.substr(0, wi.name.size() - lower_ext.size());
+            }
+
+            DirectoryEntry entry{};
+            entry.id_hash = HashNormalizedPathFnv1a64(wi.full_path);
+            entry.full_path = snapshot->string_arena.Allocate(wi.full_path);
+            entry.raw_name = snapshot->string_arena.Allocate(wi.name);
+            entry.display_name = snapshot->string_arena.Allocate(disp_name);
+            entry.extension = snapshot->string_arena.Allocate(lower_ext);
+            if (wi.is_storage) {
+                const std::wstring storage_type_str = wi.is_removable_storage
+                    ? (is_en ? L"Removable storage" : std::wstring(ZhUiC(L"可移动存储")))
+                    : (is_en ? L"Internal storage" : std::wstring(ZhUiC(L"内部存储")));
+                entry.type_name = snapshot->string_arena.Allocate(storage_type_str);
+                entry.is_storage_volume = true;
+                entry.is_removable_storage = wi.is_removable_storage;
+                entry.storage_free_bytes = wi.storage_free_bytes;
+                entry.storage_total_bytes = wi.storage_capacity_bytes;
+                entry.file_size = wi.storage_capacity_bytes;
+            } else {
+                entry.type_name = GetCachedExtensionTypeName(lower_ext, wi.is_directory);
+                entry.formatted_size = wi.is_directory
+                    ? std::wstring_view{}
+                    : snapshot->string_arena.Allocate(FormatFileSizeForDisplay(wi.size_bytes, false));
+                entry.file_size = wi.size_bytes;
+            }
+            entry.formatted_date = snapshot->string_arena.Allocate(
+                FormatFileTimeForDisplay(wi.last_write_time_100ns));
+            entry.formatted_added_date = entry.formatted_date;
+            entry.last_write_time_100ns = wi.last_write_time_100ns;
+            entry.added_time_100ns = (std::max)(wi.created_time_100ns, wi.last_write_time_100ns);
+            entry.file_attributes =
+                (wi.is_directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL) |
+                (wi.is_hidden ? FILE_ATTRIBUTE_HIDDEN : 0u);
+            entry.visual_name_weight = ComputeVisualLengthWeight(entry.display_name);
+            entry.is_directory = wi.is_directory;
+            entry.is_hidden = wi.is_hidden;
+            entry.is_archive = !wi.is_directory && IsArchiveExtension(lower_ext);
+            entry.is_shortcut = !wi.is_directory && (lower_ext == L".lnk" || lower_ext == L".url");
+            entry.is_executable = !wi.is_directory && IsExecutableExt(lower_ext);
+            entry.kind = wi.is_directory
+                ? shell_view::ShellItemKind::Directory
+                : shell_view::ShellItemKind::File;
+            snapshot->entries.push_back(entry);
+        }
+        SortEntryIndices(snapshot->entries, snapshot->sorted_indices, sort_field, sort_ascending, folders_first);
+        snapshot->status = snapshot->entries.empty() ? EnumerationStatus::Empty : EnumerationStatus::Ok;
         deliver_to_main(snapshot);
         return;
     }
@@ -2716,6 +2832,12 @@ void DirectoryEnumerator::EnumerateSubfoldersAsync(
                     GetCachedDriveDisplayLabel(letter, dtype),
                     std::wstring(root_path));
             }
+            for (const auto& wpd : shell_view::PortableDeviceManager::GetCachedDevices()) {
+                subfolders.emplace_back(wpd.friendly_name, wpd.root_path);
+            }
+        } else if (shell_view::PortableDeviceManager::IsPortableDevicePath(parent_path)) {
+            (void)shell_view::PortableDeviceManager::ListSubfolders(
+                parent_path, subfolders, max_subfolders);
         } else if (shell_view::IsLinuxWslRootPath(parent_path)) {
             const std::vector<WslDistroInfo> distros = EnumerateWslDistros();
             for (const auto& d : distros) {

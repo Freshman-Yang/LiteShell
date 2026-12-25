@@ -29,6 +29,7 @@
 #include "modules/file_manager/RecycleBinView.h"
 #include "modules/file_manager/ThisPcDrivesView.h"
 #include "shell_view/ThisPcNamespaceManager.h"
+#include "shell_view/PortableDeviceManager.h"
 
 #include <cwctype>
 #include <dwmapi.h>
@@ -521,6 +522,9 @@ struct ParsedExplorerCommand {
     }
     if (shell_view::IsUncHostRootPath(path_str)) {
         return shell_view::CanonicalizeUncHostRootPath(path_str);
+    }
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(path_str)) {
+        return shell_view::PortableDeviceManager::CanonicalizePath(path_str);
     }
 
     if (IsExternalSystemShellPath(path_str)) {
@@ -2201,6 +2205,7 @@ public:
             RegisterDirectoryAndDriveShellVerbs();
             ThisPcDrivesView::WarmUpLocalDrivesCacheAsync(ctx_.threadPool);
             shell_view::ThisPcNamespaceManager::RefreshAsync(ctx_.threadPool, ctx_.eventBus, nullptr, true);
+            shell_view::PortableDeviceManager::RefreshAsync(ctx_.threadPool, ctx_.eventBus, nullptr, true);
             verbs_registered_ = true;
         }
     }

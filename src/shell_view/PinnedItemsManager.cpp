@@ -1,4 +1,5 @@
 #include "shell_view/PinnedItemsManager.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
@@ -428,7 +429,8 @@ namespace {
     }
     if (clean_dir.starts_with(L"shell:") ||
         clean_dir.starts_with(L"::{") ||
-        IsControlPanelVirtualPath(clean_dir)) {
+        IsControlPanelVirtualPath(clean_dir) ||
+        PortableDeviceManager::IsPortableDevicePath(clean_dir)) {
         return false;
     }
     const DWORD attrs =

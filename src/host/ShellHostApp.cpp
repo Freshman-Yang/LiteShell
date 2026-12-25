@@ -19,6 +19,7 @@
 #include "modules/start_menu/StartMenuModule.h"
 #include "modules/flyouts/FlyoutsModule.h"
 #include "modules/file_manager/FileManagerModule.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "plugins/launcher/LauncherPlugin.h"
 #include "plugins/clipboard/ClipboardPlugin.h"
 #include "plugins/screen_capture/ScreenCapturePlugin.h"
@@ -29,6 +30,8 @@ namespace {
 
 constexpr GUID kGuidDevInterfaceVolume = {
     0x53F5630Du, 0xB6BFu, 0x11D0u, {0x94u, 0xF2u, 0x00u, 0xA0u, 0xC9u, 0x1Eu, 0xFBu, 0x8Bu}};
+constexpr GUID kGuidDevInterfaceWpd = {
+    0x6AC27878u, 0xA6FAu, 0x4155u, {0xBAu, 0x85u, 0xF9u, 0x8Fu, 0x49u, 0x1Du, 0x4Fu, 0x33u}};
 
 std::atomic<ShellHostApp::ExitDeadManSwitchCallback> g_exit_deadman_cb{nullptr};
 std::atomic<bool> g_preserve_ime_on_clean_exit{false};
@@ -928,6 +931,7 @@ void ShellHostApp::Shutdown() noexcept {
     thread_pool_.Shutdown();
 
     // 4. Shutdown L3.5 Shared ShellView Services in reverse order
+    shell_view::PortableDeviceManager::Shutdown();
     context_menu_host_.Shutdown();
     file_op_engine_.Shutdown();
     pinned_mgr_.Shutdown();
@@ -1078,6 +1082,12 @@ bool ShellHostApp::CreateHostControlWindow() {
     vol_dbi.dbcc_classguid = kGuidDevInterfaceVolume;
     vol_dev_notify_ = ::RegisterDeviceNotificationW(hwnd, &vol_dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
 
+    DEV_BROADCAST_DEVICEINTERFACE_W wpd_dbi{};
+    wpd_dbi.dbcc_size = sizeof(wpd_dbi);
+    wpd_dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    wpd_dbi.dbcc_classguid = kGuidDevInterfaceWpd;
+    wpd_dev_notify_ = ::RegisterDeviceNotificationW(hwnd, &wpd_dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
+
     last_logical_drives_mask_ = ::GetLogicalDrives();
     drive_topology_bridge_msg_ = ::RegisterWindowMessageW(drop_bridge::kDriveTopologyBridgeMsgName);
     if (drive_topology_bridge_msg_ != 0) {
@@ -1109,6 +1119,10 @@ void ShellHostApp::DestroyHostControlWindow() noexcept {
     if (vol_dev_notify_ != nullptr) {
         ::UnregisterDeviceNotification(vol_dev_notify_);
         vol_dev_notify_ = nullptr;
+    }
+    if (wpd_dev_notify_ != nullptr) {
+        ::UnregisterDeviceNotification(wpd_dev_notify_);
+        wpd_dev_notify_ = nullptr;
     }
     const HWND hwnd = host_control_window_.GetHwnd();
     if (hwnd != nullptr && ::IsWindow(hwnd)) {
@@ -1487,6 +1501,8 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                     hint_removal,
                     is_media,
                     /*schedule_followup_rescan=*/true);
+                shell_view::PortableDeviceManager::RefreshAsync(
+                    &thread_pool_, &event_bus_, nullptr, true);
                 ScheduleTabletPostureCheck();
                 if (render_engine_.IsUsingSoftwareRendering()) {
                     ScheduleGpuHardwareUpgradeCheck(/*reset_retry_budget=*/true, 2000u);

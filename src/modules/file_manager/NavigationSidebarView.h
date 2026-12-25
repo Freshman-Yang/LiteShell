@@ -15,6 +15,7 @@
 #include "shell_view/OleDragDropEngine.h"
 #include "shell_view/PinnedItemsManager.h"
 #include "shell_view/ThisPcNamespaceManager.h"
+#include "shell_view/PortableDeviceManager.h"
 
 namespace liteshell::modules::file_manager {
 
@@ -31,6 +32,7 @@ enum class SidebarItemKind : uint8_t {
     LinuxDistro = 7,
     CloudSyncRoot = 8,
     ThisPcNamespace = 9,
+    PortableDevice = 10,
 };
 
 struct SidebarEntry {
@@ -52,6 +54,7 @@ struct SidebarEntry {
     UINT drive_type = DRIVE_UNKNOWN; // DRIVE_FIXED / DRIVE_REMOVABLE / DRIVE_REMOTE
     size_t quick_access_index = 0;
     std::wstring namespace_clsid;    // Canonical "{...}" for ThisPcNamespace
+    std::wstring portable_device_token; // Canonical token for PortableDevice
     shell_view::ThisPcNamespaceKind namespace_kind = shell_view::ThisPcNamespaceKind::CommandLaunch;
     std::wstring subtitle_text;      // Tooltip subtitle for ThisPcNamespace
     std::wstring open_exe_path;      // Executable path for CommandLaunch

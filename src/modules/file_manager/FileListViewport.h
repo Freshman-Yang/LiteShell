@@ -292,6 +292,19 @@ private:
         shift_range_active_ = false;
     }
     void RequestCoalescedIconRepaint();
+    [[nodiscard]] bool IsStorageTilesView() const noexcept {
+        return snapshot_ != nullptr && snapshot_->is_portable_device_root;
+    }
+    [[nodiscard]] bool IsEffectiveDetailsView() const noexcept {
+        return !IsStorageTilesView() && view_mode_ == FileExplorerViewMode::Details;
+    }
+    [[nodiscard]] ui::GridParams GetActiveGridParams() const noexcept;
+    void PaintStorageTileItem(
+        const ui::PaintContext& ctx,
+        const DirectoryEntry& entry,
+        ID2D1Bitmap1* icon_bmp,
+        const RectF& item_local_rect_dip,
+        ui::WidgetStateFlags item_state);
     [[nodiscard]] uint32_t ResolveCurrentDpi() const noexcept;
     [[nodiscard]] shell_view::IconExtractionRequest BuildIconExtractionRequest(
         const DirectoryEntry& entry,
@@ -350,6 +363,7 @@ private:
     };
     uint64_t icon_key_cache_snap_gen_ = 0;
     FileExplorerViewMode icon_key_cache_view_mode_ = FileExplorerViewMode::Details;
+    bool icon_key_cache_storage_tiles_ = false;
     uint32_t icon_key_cache_dpi_ = 0;
     std::unordered_map<uint64_t, CachedIconKeySlot> icon_key_cache_;
     IDWriteTextFormat* frame_grid_label_format_ = nullptr;

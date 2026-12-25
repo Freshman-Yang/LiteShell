@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/PreviewPaneHost.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
@@ -491,7 +492,8 @@ void PreviewPaneHost::UpdatePreviewTarget(const std::wstring& file_path, bool pa
         v_scrollbar_->SetVisible(false);
     }
 
-    if (file_path.empty() || file_path.starts_with(L"shell:") || file_path.starts_with(L"::{")) {
+    if (file_path.empty() || file_path.starts_with(L"shell:") || file_path.starts_with(L"::{") ||
+        shell_view::PortableDeviceManager::IsPortableDevicePath(file_path)) {
         content_kind_ = PreviewContentKind::Empty;
         active_display_name_.clear();
         active_extension_.clear();

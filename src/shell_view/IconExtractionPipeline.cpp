@@ -6,6 +6,7 @@
 #include "os/system/ProcessLauncher.h"
 #include "shell_view/OpenWithManager.h"
 #include "shell_view/ThisPcNamespaceManager.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "ui/controls/MessageDialogWindow.h"
 
 #include <commoncontrols.h>
@@ -252,7 +253,8 @@ struct ScopedComInit {
         IsControlPanelVirtualPath(req.path_or_aumid) ||
         IsLinuxWslRootPath(req.path_or_aumid) ||
         IsUncHostRootPath(req.path_or_aumid) ||
-        IsUncShareRootPath(req.path_or_aumid)) {
+        IsUncShareRootPath(req.path_or_aumid) ||
+        PortableDeviceManager::IsPortableDevicePath(req.path_or_aumid)) {
         return false;
     }
     if (req.path_or_aumid.find(L'!') != std::wstring::npos &&
@@ -303,6 +305,7 @@ enum class DriveFastFallbackKind : uint8_t {
         IsLinuxWslDistroRootPath(req.path_or_aumid) ||
         IsUncHostRootPath(req.path_or_aumid) ||
         IsUncShareRootPath(req.path_or_aumid) ||
+        PortableDeviceManager::IsPortableDevicePath(req.path_or_aumid) ||
         !IsDriveOrShareRootPath(req.path_or_aumid)) {
         return DriveFastFallbackKind::None;
     }
@@ -2701,6 +2704,15 @@ bool IconExtractionPipeline::ShouldRouteToSlowRemotePool(const IconExtractionReq
         req.path_or_aumid.starts_with(L"::{")) {
         return false;
     }
+    if (req.allow_content_thumbnail &&
+        req.item_kind != ShellItemKind::Directory &&
+        PortableDeviceManager::IsPortableDevicePath(req.path_or_aumid)) {
+        PortableDeviceParsedPath parsed{};
+        if (PortableDeviceManager::TryParsePath(req.path_or_aumid, parsed) &&
+            parsed.segments.size() >= 2) {
+            return true;
+        }
+    }
     return AnalyzePathRemoteCharacteristics(req.path_or_aumid).is_remote;
 }
 
@@ -4361,6 +4373,108 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
             }
         }
         return ExtractStockIconPixels(SIID_APPLICATION, size_px);
+    } else if (std::wstring wpd_dev_token;
+               PortableDeviceManager::TryParseDeviceIconRequestPath(req.path_or_aumid, wpd_dev_token)) {
+        uint32_t dev_type = 0;
+        if (const auto info = PortableDeviceManager::FindCachedByToken(wpd_dev_token); info.has_value()) {
+            dev_type = info->device_type;
+        }
+        if (dev_type == 1) { // WPD_DEVICE_TYPE_CAMERA
+            return ExtractStockIconPixels(SIID_DEVICECAMERA, size_px);
+        }
+        if (dev_type == 2) { // WPD_DEVICE_TYPE_MEDIA_PLAYER
+            return ExtractStockIconPixels(SIID_DEVICEAUDIOPLAYER, size_px);
+        }
+        if (dev_type == 4) { // WPD_DEVICE_TYPE_VIDEO
+            return ExtractStockIconPixels(SIID_DEVICEVIDEOCAMERA, size_px);
+        }
+        // Standard Win11 WPD class icon (%SystemRoot%\System32\wpd_ci.dll,-100) for phones & portable devices.
+        std::wstring wpd_icon_file;
+        int wpd_icon_idx = 0;
+        if (CloudSyncRootManager::ParseIconResourceLocation(
+                L"%SystemRoot%\\System32\\wpd_ci.dll,-100", wpd_icon_file, wpd_icon_idx)) {
+            if (auto dev_bmp = ExtractIconPixelsFromFileAndIndex(wpd_icon_file, wpd_icon_idx, size_px);
+                dev_bmp.has_value() && dev_bmp->IsValid()) {
+                CompositeOverlaysInPlace(*dev_bmp, req.overlay_flags);
+                return Result<core::CpuBitmapData>::Ok(std::move(*dev_bmp));
+            }
+        }
+        return ExtractStockIconPixels(SIID_MOBILEPC, size_px);
+    } else if (bool wpd_storage_removable = false;
+               PortableDeviceManager::TryParseStorageIconRequestPath(req.path_or_aumid, wpd_storage_removable)) {
+        return ExtractStockIconPixels(wpd_storage_removable ? SIID_DRIVEREMOVE : SIID_DRIVEFIXED, size_px);
+    } else if (PortableDeviceParsedPath wpd_parsed{};
+               PortableDeviceManager::TryParsePath(req.path_or_aumid, wpd_parsed)) {
+        if (wpd_parsed.is_device_root) {
+            uint32_t dev_type = 0;
+            if (const auto info = PortableDeviceManager::FindCachedByToken(wpd_parsed.device_token);
+                info.has_value()) {
+                dev_type = info->device_type;
+            }
+            if (dev_type == 1) { // WPD_DEVICE_TYPE_CAMERA
+                return ExtractStockIconPixels(SIID_DEVICECAMERA, size_px);
+            }
+            if (dev_type == 2) { // WPD_DEVICE_TYPE_MEDIA_PLAYER
+                return ExtractStockIconPixels(SIID_DEVICEAUDIOPLAYER, size_px);
+            }
+            if (dev_type == 4) { // WPD_DEVICE_TYPE_VIDEO
+                return ExtractStockIconPixels(SIID_DEVICEVIDEOCAMERA, size_px);
+            }
+            std::wstring wpd_icon_file;
+            int wpd_icon_idx = 0;
+            if (CloudSyncRootManager::ParseIconResourceLocation(
+                    L"%SystemRoot%\\System32\\wpd_ci.dll,-100", wpd_icon_file, wpd_icon_idx)) {
+                if (auto dev_bmp = ExtractIconPixelsFromFileAndIndex(wpd_icon_file, wpd_icon_idx, size_px);
+                    dev_bmp.has_value() && dev_bmp->IsValid()) {
+                    CompositeOverlaysInPlace(*dev_bmp, req.overlay_flags);
+                    return Result<core::CpuBitmapData>::Ok(std::move(*dev_bmp));
+                }
+            }
+            return ExtractStockIconPixels(SIID_MOBILEPC, size_px);
+        }
+        if (wpd_parsed.is_storage_root) {
+            return ExtractStockIconPixels(SIID_DRIVEFIXED, size_px);
+        }
+        if (req.item_kind == ShellItemKind::Directory) {
+            return ExtractStockIconPixels(SIID_FOLDER, size_px);
+        }
+        // Optional fast embedded MTP/PTP thumbnail for media files without downloading full payloads.
+        if (req.allow_content_thumbnail && !wpd_parsed.segments.empty()) {
+            const std::wstring_view ext = ExtractPathExtensionView(wpd_parsed.segments.back());
+            const bool is_media_thumb =
+                EqualsIgnoreCaseW(ext, L".jpg") || EqualsIgnoreCaseW(ext, L".jpeg") ||
+                EqualsIgnoreCaseW(ext, L".png") || EqualsIgnoreCaseW(ext, L".bmp") ||
+                EqualsIgnoreCaseW(ext, L".webp") || EqualsIgnoreCaseW(ext, L".heic") ||
+                EqualsIgnoreCaseW(ext, L".mp4") || EqualsIgnoreCaseW(ext, L".mov") ||
+                EqualsIgnoreCaseW(ext, L".mkv");
+            if (is_media_thumb) {
+                std::vector<uint8_t> thumb_bytes;
+                if (PortableDeviceManager::ExtractObjectThumbnailBytes(req.path_or_aumid, thumb_bytes) &&
+                    !thumb_bytes.empty()) {
+                    auto wic_res = core::TextureResourcePool::DecodeWicMemoryToCpuPixels(
+                        thumb_bytes.data(), thumb_bytes.size(), size_px, size_px);
+                    if (wic_res.IsOk() && wic_res.Value().IsValid()) {
+                        CompositeOverlaysInPlace(wic_res.Value(), req.overlay_flags);
+                        return wic_res;
+                    }
+                }
+            }
+        }
+        // Zero-I/O extension icon lookup via SHGFI_USEFILEATTRIBUTES.
+        const std::wstring& leaf = wpd_parsed.segments.back();
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(
+                leaf.c_str(),
+                FILE_ATTRIBUTE_NORMAL,
+                &sfi,
+                sizeof(sfi),
+                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) != 0) {
+            if (auto conv = ExtractSystemImageListIconPixels(sfi.iIcon, size_px); conv.IsOk()) {
+                CompositeOverlaysInPlace(conv.Value(), req.overlay_flags);
+                return conv;
+            }
+        }
+        return ExtractStockIconPixels(SIID_DOCNOASSOC, size_px);
     } else if (CloudSyncRootInfo sync_root{};
                CloudSyncRootManager::IsExactSyncRootPath(req.path_or_aumid, &sync_root) &&
                !sync_root.icon_resource.empty()) {

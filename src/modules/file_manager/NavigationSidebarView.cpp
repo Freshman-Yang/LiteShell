@@ -65,6 +65,11 @@ enum class ProbeResult : uint8_t {
 }
 
 [[nodiscard]] bool ShouldAutoProbeChildSubfolders(std::wstring_view norm_dir) noexcept {
+    // Allow asynchronous visible-slice probing for WPD (MTP/PTP) portable devices and folders
+    // using PortableDeviceManager::ProbeHasSubfolder (bounded, lightweight, foreground-yielding).
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(norm_dir)) {
+        return true;
+    }
     // Allow probing children inside an already-expanded WSL distro (local 9p loopback; VM is
     // already running because the parent was explicitly expanded). Still block the Linux root
     // itself and all non-WSL UNC shares to avoid VM cold-boots or network stalls.
@@ -152,6 +157,21 @@ enum class ProbeResult : uint8_t {
     }
     if (alive && !alive->load(std::memory_order_acquire)) {
         return ProbeResult::Cancelled;
+    }
+
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(norm_dir)) {
+        switch (shell_view::PortableDeviceManager::ProbeHasSubfolder(
+            norm_dir, show_hidden, alive)) {
+            case shell_view::PortableDeviceProbeResult::Cancelled:
+                return ProbeResult::Cancelled;
+            case shell_view::PortableDeviceProbeResult::HasSubfolders:
+                return ProbeResult::HasSubfolders;
+            case shell_view::PortableDeviceProbeResult::NoSubfolders:
+                return ProbeResult::NoSubfolders;
+            case shell_view::PortableDeviceProbeResult::Indeterminate:
+            default:
+                return ProbeResult::Indeterminate;
+        }
     }
 
     std::wstring ext_dir = os::FileSystemUtils::ToExtendedLengthPath(norm_dir);
@@ -251,6 +271,9 @@ enum class ProbeResult : uint8_t {
 [[nodiscard]] std::wstring NormalizePathForMatch(std::wstring_view raw) {
     if (shell_view::IsLinuxWslPath(raw)) {
         return shell_view::CanonicalizeLinuxWslPath(raw);
+    }
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(raw)) {
+        return shell_view::PortableDeviceManager::CanonicalizePath(raw);
     }
     std::wstring s = os::FileSystemUtils::StripExtendedLengthPrefix(raw);
     for (wchar_t& ch : s) {
@@ -680,7 +703,12 @@ void NavigationSidebarView::SetActivePath(std::wstring path) {
 }
 
 void NavigationSidebarView::PruneRemovedDriveTreeNodes(DWORD present_drive_mask) {
-    const size_t erased = std::erase_if(tree_nodes_, [present_drive_mask](const auto& kv) {
+    std::unordered_set<std::wstring> present_wpd_tokens;
+    for (const auto& wpd : shell_view::PortableDeviceManager::GetCachedDevices()) {
+        present_wpd_tokens.insert(wpd.device_token);
+    }
+
+    const size_t erased = std::erase_if(tree_nodes_, [present_drive_mask, &present_wpd_tokens](const auto& kv) {
         const std::wstring& p = kv.second.path;
         if (p.size() >= 2 && p[1] == L':') {
             const wchar_t upper = static_cast<wchar_t>(std::towupper(p[0]));
@@ -688,6 +716,10 @@ void NavigationSidebarView::PruneRemovedDriveTreeNodes(DWORD present_drive_mask)
                 const uint32_t bit = 1u << static_cast<uint32_t>(upper - L'A');
                 return (present_drive_mask & bit) == 0;
             }
+        }
+        shell_view::PortableDeviceParsedPath parsed{};
+        if (shell_view::PortableDeviceManager::TryParsePath(p, parsed)) {
+            return !present_wpd_tokens.contains(parsed.device_token);
         }
         return false;
     });
@@ -844,6 +876,7 @@ void NavigationSidebarView::SyncDirectoryHasSubfolders(
         bool visible_chevron_mismatch = false;
         for (auto& entry : entries_) {
             if ((entry.kind == SidebarItemKind::DriveVolume ||
+                 entry.kind == SidebarItemKind::PortableDevice ||
                  entry.kind == SidebarItemKind::CloudSyncRoot ||
                  entry.kind == SidebarItemKind::LinuxDistro ||
                  entry.kind == SidebarItemKind::TreeDirectory) &&
@@ -865,6 +898,7 @@ void NavigationSidebarView::SyncDirectoryHasSubfolders(
     // Only materialize a TreeNodeState if this directory is currently visible in the sidebar tree.
     for (auto& entry : entries_) {
         if ((entry.kind == SidebarItemKind::DriveVolume ||
+             entry.kind == SidebarItemKind::PortableDevice ||
              entry.kind == SidebarItemKind::CloudSyncRoot ||
              entry.kind == SidebarItemKind::LinuxDistro ||
              entry.kind == SidebarItemKind::TreeDirectory) &&
@@ -1072,6 +1106,35 @@ void NavigationSidebarView::RebuildVisibleEntries() {
 
                 if (drv_expanded) {
                     AppendExpandedSubtreeEntries(root_path, 2, 32);
+                }
+            }
+
+            // Append standard WPD (MTP / PTP) portable devices under This PC
+            for (const auto& wpd : shell_view::PortableDeviceManager::GetCachedDevices()) {
+                const uint64_t wpd_key = ComputeTreeNodeKey(wpd.root_path);
+                const auto node_it = tree_nodes_.find(wpd_key);
+                const TreeNodeState* node_ptr =
+                    (node_it != tree_nodes_.end()) ? &node_it->second : nullptr;
+                const bool wpd_has_chev = ResolveHasChevron(node_ptr);
+                const bool wpd_expanded =
+                    wpd_has_chev && (node_ptr != nullptr && node_ptr->is_expanded);
+                const bool wpd_loading = (node_ptr != nullptr && node_ptr->is_loading);
+
+                SidebarEntry wpd_entry{};
+                wpd_entry.kind = SidebarItemKind::PortableDevice;
+                wpd_entry.depth = 1;
+                wpd_entry.has_chevron = wpd_has_chev;
+                wpd_entry.is_expanded = wpd_expanded;
+                wpd_entry.is_loading = wpd_loading;
+                wpd_entry.needs_subfolder_probe = false;
+                wpd_entry.display_name = wpd.friendly_name;
+                wpd_entry.target_path = wpd.root_path;
+                wpd_entry.portable_device_token = wpd.device_token;
+                wpd_entry.icon_glyph = FluentIconGlyph::UsbDrive;
+                entries_.push_back(std::move(wpd_entry));
+
+                if (wpd_expanded) {
+                    AppendExpandedSubtreeEntries(wpd.root_path, 2, 32);
                 }
             }
 
@@ -1329,6 +1392,7 @@ void NavigationSidebarView::ToggleEntryExpanded(size_t entry_index) {
         return;
     }
     if (entry.kind == SidebarItemKind::DriveVolume ||
+        entry.kind == SidebarItemKind::PortableDevice ||
         entry.kind == SidebarItemKind::CloudSyncRoot ||
         entry.kind == SidebarItemKind::LinuxDistro ||
         entry.kind == SidebarItemKind::TreeDirectory ||
@@ -1424,6 +1488,24 @@ void NavigationSidebarView::RequestDriveRootProbesAsync(bool force_reprobe) {
             }
         }
         targets.push_back(DriveProbeTarget{key, std::wstring(root_path), letter, dtype});
+    }
+
+    for (const auto& wpd : shell_view::PortableDeviceManager::GetCachedDevices()) {
+        if (wpd.root_path.empty()) {
+            continue;
+        }
+        const uint64_t key = ComputeTreeNodeKey(wpd.root_path);
+        if (const auto it = tree_nodes_.find(key); it != tree_nodes_.end()) {
+            if (it->second.is_expanded || it->second.is_loading) {
+                continue;
+            }
+            if (!force_reprobe &&
+                (it->second.children_loaded ||
+                 (it->second.probe_state != SubfolderProbeState::Unknown && !it->second.probe_stale))) {
+                continue;
+            }
+        }
+        targets.push_back(DriveProbeTarget{key, wpd.root_path, 0, DRIVE_UNKNOWN});
     }
 
     if (targets.empty()) {
@@ -1814,6 +1896,28 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
         std::vector<TreeChildFolder> children;
         const uint64_t start_tick = ::GetTickCount64();
 
+        if (shell_view::PortableDeviceManager::IsPortableDevicePath(norm_dir)) {
+            std::vector<shell_view::PortableDeviceItem> wpd_items;
+            if (shell_view::PortableDeviceManager::ListDirectory(norm_dir, wpd_items)) {
+                for (auto& wi : wpd_items) {
+                    if (!wi.is_directory) {
+                        continue;
+                    }
+                    if (wi.is_hidden && !show_hidden) {
+                        continue;
+                    }
+                    TreeChildFolder item{};
+                    item.name = std::move(wi.name);
+                    item.full_path = std::move(wi.full_path);
+                    item.is_hidden = wi.is_hidden;
+                    item.skip_auto_probe = false;
+                    children.push_back(std::move(item));
+                    if (children.size() >= kMaxSidebarSubfoldersPerNode) {
+                        break;
+                    }
+                }
+            }
+        } else {
         std::wstring ext_dir = os::FileSystemUtils::ToExtendedLengthPath(norm_dir);
         if (!ext_dir.empty() && ext_dir.back() != L'\\') {
             ext_dir.push_back(L'\\');
@@ -1870,6 +1974,7 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
             } while (::FindNextFileW(hFind, &fd) != FALSE);
             ::FindClose(hFind);
         }
+        }
 
         if (!alive->load(std::memory_order_acquire)) {
             return;
@@ -1882,7 +1987,11 @@ void NavigationSidebarView::RequestTreeSubfoldersAsync(
         // Fast inline probe for the initial visible slice (capped by count & tight time budget) so
         // normal folders and the first screen of huge directories render with zero chevron flicker;
         // any remaining off-screen items stay Unknown and are probed on demand when scrolled into view.
-        if (!children.empty() && ShouldAutoProbeChildSubfolders(norm_dir)) {
+        // For WPD (MTP/PTP) paths, skip inline probing so parent expansion renders immediately, and
+        // let ScheduleVisibleSubfolderProbes probe visible children asynchronously with foreground yield.
+        if (!children.empty() &&
+            !shell_view::PortableDeviceManager::IsPortableDevicePath(norm_dir) &&
+            ShouldAutoProbeChildSubfolders(norm_dir)) {
             const uint64_t probe_start = ::GetTickCount64();
             size_t probed_count = 0;
             for (auto& item : children) {
@@ -2071,7 +2180,8 @@ std::wstring NavigationSidebarView::GetTooltipTextAt(PointF local_pos_dip) const
         return {};
     }
     if (entry.kind == SidebarItemKind::ThisPcRoot ||
-        entry.kind == SidebarItemKind::RecycleBin) {
+        entry.kind == SidebarItemKind::RecycleBin ||
+        entry.kind == SidebarItemKind::PortableDevice) {
         return entry.display_name;
     }
     if (entry.kind == SidebarItemKind::ThisPcNamespace) {
@@ -2284,7 +2394,8 @@ shell_view::DropTargetHitResult NavigationSidebarView::HitTestDropTarget(
             (entry.kind == SidebarItemKind::ThisPcNamespace &&
              entry.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked &&
              !entry.target_path.empty())) {
-            if (!os::DriveStorageUtils::IsPathOnReadOnlyVolume(entry.target_path)) {
+            if (!shell_view::PortableDeviceManager::IsPortableDevicePath(entry.target_path) &&
+                !os::DriveStorageUtils::IsPathOnReadOnlyVolume(entry.target_path)) {
                 res.kind = shell_view::DropEntityKind::SubFolderItem;
                 res.target_path = entry.target_path;
                 res.target_display_name = entry.display_name;
@@ -2404,7 +2515,8 @@ bool NavigationSidebarView::BeginInlineRenameForEntry(const SidebarEntry& entry)
         return rename_controller_.BeginRename(target, this);
     }
 
-    if (entry.kind == SidebarItemKind::TreeDirectory && !entry.target_path.empty()) {
+    if (entry.kind == SidebarItemKind::TreeDirectory && !entry.target_path.empty() &&
+        !shell_view::PortableDeviceManager::IsPortableDevicePath(entry.target_path)) {
         shell_view::InlineRenameTarget target{};
         target.full_path_or_id = entry.target_path;
         target.raw_file_name = entry.display_name;
@@ -2659,7 +2771,9 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
         const std::wstring icon_lookup_path =
             (entry.kind == SidebarItemKind::ThisPcNamespace)
                 ? shell_view::ThisPcNamespaceManager::BuildIconRequestPath(entry.namespace_clsid)
-                : entry.target_path;
+                : ((entry.kind == SidebarItemKind::PortableDevice)
+                       ? shell_view::PortableDeviceManager::BuildDeviceIconRequestPath(entry.portable_device_token)
+                       : entry.target_path);
         if (!TabBarController::TryDrawSystemPathIcon(
                 ctx,
                 icon_pipeline_,
@@ -2951,6 +3065,7 @@ void NavigationSidebarView::OnMouseDoubleClick(ui::MouseEvent& event) {
         (entry.kind == SidebarItemKind::ThisPcRoot ||
          entry.kind == SidebarItemKind::CloudSyncRoot ||
          entry.kind == SidebarItemKind::DriveVolume ||
+         entry.kind == SidebarItemKind::PortableDevice ||
          entry.kind == SidebarItemKind::LinuxRoot ||
          entry.kind == SidebarItemKind::LinuxDistro ||
          entry.kind == SidebarItemKind::TreeDirectory ||
@@ -3102,7 +3217,8 @@ bool NavigationSidebarView::OpenPropertiesForEntry(size_t entry_index) {
         cur.kind == SidebarItemKind::TreeDirectory ||
         (cur.kind == SidebarItemKind::ThisPcNamespace &&
          cur.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked)) {
-        if (!cur.target_path.empty()) {
+        if (!cur.target_path.empty() &&
+            !shell_view::PortableDeviceManager::IsPortableDevicePath(cur.target_path)) {
             file_op_engine_->ShowNativePropertiesDialogAsync({cur.target_path}, hwnd);
             return true;
         }
@@ -3292,7 +3408,8 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
 
     if (event.virtual_key == VK_DELETE && !ctrl && !alt) {
         if (cur.kind == SidebarItemKind::TreeDirectory &&
-            file_op_engine_ != nullptr && !cur.target_path.empty()) {
+            file_op_engine_ != nullptr && !cur.target_path.empty() &&
+            !shell_view::PortableDeviceManager::IsPortableDevicePath(cur.target_path)) {
             if (IsPathEqualOrDescendant(active_path_, cur.target_path) && on_navigate_) {
                 const std::wstring parent = TabBarController::ResolveParentPath(cur.target_path);
                 if (!parent.empty()) {
@@ -3322,7 +3439,8 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
     if (ctrl && !alt && !shift) {
         if (event.virtual_key == 'C' &&
             cur.kind == SidebarItemKind::TreeDirectory &&
-            file_op_engine_ != nullptr && !cur.target_path.empty()) {
+            file_op_engine_ != nullptr && !cur.target_path.empty() &&
+            !shell_view::PortableDeviceManager::IsPortableDevicePath(cur.target_path)) {
             const std::wstring p = cur.target_path;
             (void)file_op_engine_->WriteFilesToClipboard(std::span<const std::wstring>(&p, 1), false, hwnd);
             event.handled = true;
@@ -3330,7 +3448,8 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
         }
         if (event.virtual_key == 'X' &&
             cur.kind == SidebarItemKind::TreeDirectory &&
-            file_op_engine_ != nullptr && !cur.target_path.empty()) {
+            file_op_engine_ != nullptr && !cur.target_path.empty() &&
+            !shell_view::PortableDeviceManager::IsPortableDevicePath(cur.target_path)) {
             const std::wstring p = cur.target_path;
             (void)file_op_engine_->WriteFilesToClipboard(std::span<const std::wstring>(&p, 1), true, hwnd);
             Invalidate();
@@ -3339,7 +3458,8 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
         }
         if (event.virtual_key == 'V' &&
             file_op_engine_ != nullptr &&
-            shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+            shell_view::FileOperationEngine::CanPasteFilesFromClipboard() &&
+            !shell_view::PortableDeviceManager::IsPortableDevicePath(cur.target_path)) {
             std::wstring dest_path;
             if (cur.kind == SidebarItemKind::DriveVolume && cur.drive_type != DRIVE_CDROM) {
                 dest_path = cur.target_path;
@@ -3588,6 +3708,72 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         (GetHost() != nullptr && GetHost()->GetRenderEngine() != nullptr)
             ? GetHost()->GetRenderEngine()
             : (context_menu_host_ != nullptr ? context_menu_host_->GetRenderEngine() : nullptr);
+
+    if (entry.kind == SidebarItemKind::PortableDevice ||
+        shell_view::PortableDeviceManager::IsPortableDevicePath(entry.target_path)) {
+        std::vector<ui::PopupMenuItem> wpd_items;
+        if (entry.has_chevron) {
+            ui::PopupMenuItem exp_it{};
+            exp_it.label = entry.is_expanded
+                ? (is_en ? L"Collapse" : ZhUiC(L"折叠"))
+                : (is_en ? L"Expand" : ZhUiC(L"展开"));
+            exp_it.icon = entry.is_expanded
+                ? core::FluentIconGlyph::ChevronDown
+                : core::FluentIconGlyph::ChevronRight;
+            exp_it.on_invoke = [weak_self, path = entry.target_path, cur_exp = entry.is_expanded]() {
+                if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->SetTreeNodeExpanded(
+                        path, !cur_exp);
+                }
+            };
+            wpd_items.push_back(std::move(exp_it));
+            wpd_items.push_back(ui::PopupMenuItem::Separator());
+        }
+        {
+            ui::PopupMenuItem open_it{};
+            open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+            open_it.icon = core::FluentIconGlyph::Folder;
+            open_it.on_invoke = [weak_self, path = entry.target_path]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                    if (self->on_navigate_ && !path.empty()) {
+                        self->on_navigate_(path, SidebarOpenDisposition::CurrentTab);
+                    }
+                }
+            };
+            wpd_items.push_back(std::move(open_it));
+        }
+        {
+            ui::PopupMenuItem open_tab{};
+            open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
+            open_tab.icon = core::FluentIconGlyph::Add;
+            open_tab.on_invoke = [weak_self, path = entry.target_path]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                    if (self->on_navigate_ && !path.empty()) {
+                        self->on_navigate_(path, SidebarOpenDisposition::NewForegroundTab);
+                    }
+                }
+            };
+            wpd_items.push_back(std::move(open_tab));
+        }
+        {
+            ui::PopupMenuItem open_win{};
+            open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
+            open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
+            open_win.on_invoke = [weak_self, path = entry.target_path]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                    if (self->on_navigate_ && !path.empty()) {
+                        self->on_navigate_(path, SidebarOpenDisposition::NewWindow);
+                    }
+                }
+            };
+            wpd_items.push_back(std::move(open_win));
+        }
+        (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(wpd_items));
+        return;
+    }
 
     if (entry.kind == SidebarItemKind::ThisPcNamespace) {
         std::vector<ui::PopupMenuItem> ns_items;
@@ -3882,6 +4068,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         (entry.kind == SidebarItemKind::ThisPcRoot ||
          entry.kind == SidebarItemKind::CloudSyncRoot ||
          entry.kind == SidebarItemKind::DriveVolume ||
+         entry.kind == SidebarItemKind::PortableDevice ||
          entry.kind == SidebarItemKind::LinuxRoot ||
          entry.kind == SidebarItemKind::LinuxDistro ||
          entry.kind == SidebarItemKind::TreeDirectory)) {

@@ -486,6 +486,11 @@ namespace detail {
             detail::TrimQuotedPathView(a),
             detail::TrimQuotedPathView(b));
     }
+    if (IsWpdPathView(detail::TrimQuotedPathView(a)) || IsWpdPathView(detail::TrimQuotedPathView(b))) {
+        return AreWpdNormalizedPathsEqual(
+            detail::TrimQuotedPathView(a),
+            detail::TrimQuotedPathView(b));
+    }
     if (a.size() != b.size()) {
         return false;
     }
@@ -523,6 +528,9 @@ namespace detail {
             return true;
         }
         return IsWslPathEqualOrDescendant(candidate, ancestor, out_matched_prefix_len);
+    }
+    if (IsWpdPathView(candidate) || IsWpdPathView(ancestor)) {
+        return IsWpdPathEqualOrDescendant(candidate, ancestor, out_matched_prefix_len);
     }
 
     // Strip redundant trailing separators from non-root Windows ancestor ("C:\Foo\" -> "C:\Foo")

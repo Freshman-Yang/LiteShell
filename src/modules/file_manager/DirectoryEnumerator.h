@@ -79,6 +79,8 @@ struct DirectoryEntry {
     std::wstring_view formatted_size;       // Pre-formatted size ("1.2 MB"), STRICTLY EMPTY L"" for folders!
 
     uint64_t file_size = 0;               // 0 for directories
+    uint64_t storage_free_bytes = 0;      // Free bytes for portable device storage volumes
+    uint64_t storage_total_bytes = 0;     // Total capacity bytes for portable device storage volumes
     uint64_t last_write_time_100ns = 0;   // FILETIME packed as uint64_t
     uint64_t added_time_100ns = 0;        // max(CreationTime, LastWriteTime) packed as uint64_t
     uint32_t file_attributes = 0;
@@ -88,6 +90,8 @@ struct DirectoryEntry {
     uint16_t highlight_start = 0;         // Search match highlight start index in display_name
     uint16_t highlight_length = 0;        // Search match highlight char count in display_name
     bool is_directory = false;
+    bool is_storage_volume = false;       // True for WPD device-root storage volumes (rendered as capacity cards)
+    bool is_removable_storage = false;    // True for removable SD/card storage on a WPD device
     bool is_hidden = false;               // FILE_ATTRIBUTE_HIDDEN (renders at 50% opacity)
     bool is_reparse_point = false;        // Name-surrogate reparse point (symlink / junction)
     bool is_cloud_placeholder = false;    // OneDrive/iCloud recall-on-access placeholder
@@ -109,6 +113,8 @@ struct DirectorySnapshot {
     bool is_search_result = false;              // True when produced by DualTrackSearchEngine
     bool is_downloads_root = false;             // True when folder_path matches FOLDERID_Downloads root
     bool is_zip_archive_view = false;           // True when browsing inside a .zip archive
+    bool is_portable_device_view = false;       // True when browsing a WPD (MTP/PTP) portable device
+    bool is_portable_device_root = false;       // True at WPD device root (listing storages)
     bool is_read_only_volume = false;           // True for DRIVE_CDROM or FILE_READ_ONLY_VOLUME
     bool is_cloud_sync_scope = false;           // True when browsing inside a Cloud Filter sync root
     std::wstring cloud_sync_provider_name;      // Display name of active sync root (e.g. "OneDrive - Personal")

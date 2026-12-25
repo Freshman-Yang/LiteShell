@@ -1,4 +1,5 @@
 #include "shell_view/NativeContextMenuHost.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "ui/controls/MessageDialogWindow.h"
 #include "os/system/DriveStorageUtils.h"
 #include "common/I18n.h"
@@ -51,7 +52,8 @@ namespace {
     if (path.starts_with(L"::{") ||
         IsControlPanelVirtualPath(path) ||
         IsLinuxWslRootPath(path) ||
-        IsUncHostRootPath(path)) {
+        IsUncHostRootPath(path) ||
+        PortableDeviceManager::IsPortableDevicePath(path)) {
         return true;
     }
     if (path.size() >= 6) {

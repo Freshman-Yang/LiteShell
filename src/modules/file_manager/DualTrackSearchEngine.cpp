@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/DualTrackSearchEngine.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "os/system/DriveStorageUtils.h"
 #include "common/Hash.h"
@@ -91,6 +92,7 @@ namespace {
 [[nodiscard]] bool CanRecurseFolderPath(const std::wstring& folder_path) noexcept {
     if (folder_path.empty() ||
         folder_path.starts_with(L"::{") ||
+        shell_view::PortableDeviceManager::IsPortableDevicePath(folder_path) ||
         shell_view::IsLinuxWslRootPath(folder_path) ||
         shell_view::IsUncHostRootPath(folder_path)) {
         return false;

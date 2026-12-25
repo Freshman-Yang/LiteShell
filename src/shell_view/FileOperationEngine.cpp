@@ -1,4 +1,5 @@
 #include "shell_view/FileOperationEngine.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
@@ -84,7 +85,8 @@ std::atomic<bool> g_suppress_reparse_delete_confirm{false};
     if (path.empty()) {
         return false;
     }
-    if (StartsWithIgnoreCase(path, L"shell:") || path.starts_with(L"::{")) {
+    if (StartsWithIgnoreCase(path, L"shell:") || path.starts_with(L"::{") ||
+        PortableDeviceManager::IsPortableDevicePath(path)) {
         return true;
     }
     return EqualsIgnoreCase(path, kVirtualPathRecycleBin) ||

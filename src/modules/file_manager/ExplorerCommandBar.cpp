@@ -4,6 +4,7 @@
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
+#include "shell_view/PortableDeviceManager.h"
 
 namespace liteshell::modules::file_manager {
 
@@ -67,7 +68,8 @@ ExplorerLocationKind ExplorerCommandBar::ClassifyLocationPath(
     if (stripped == shell_view::kVirtualPathNetwork ||
         stripped == shell_view::kClsidNetwork ||
         shell_view::IsLinuxWslRootPath(stripped) ||
-        shell_view::IsUncHostRootPath(stripped)) {
+        shell_view::IsUncHostRootPath(stripped) ||
+        shell_view::PortableDeviceManager::IsPortableDeviceRootPath(stripped)) {
         return ExplorerLocationKind::ThisPc;
     }
     return ExplorerLocationKind::NormalFolder;
@@ -319,7 +321,7 @@ void ExplorerCommandBar::ApplyStateToButtons() {
         btn_new_->SetEnabled(is_writable_normal);
     }
     if (btn_cut_) {
-        btn_cut_->SetEnabled((is_writable_normal || is_search || is_recycle) && has_sel);
+        btn_cut_->SetEnabled(((is_writable_normal && !state_.is_portable_device) || is_search || is_recycle) && has_sel);
     }
     if (btn_copy_) {
         btn_copy_->SetEnabled((is_normal || is_search) && has_sel);

@@ -10,6 +10,8 @@ add_library(LiteShell.ShellView STATIC
     CloudSyncRootManager.cpp
     ThisPcNamespaceManager.h
     ThisPcNamespaceManager.cpp
+    PortableDeviceManager.h
+    PortableDeviceManager.cpp
     IconExtractionPipeline.h
     IconExtractionPipeline.cpp
     PinnedItemsManager.h
@@ -44,6 +46,7 @@ target_link_libraries(LiteShell.ShellView
         mpr
         bcrypt
         cldapi
+        portabledeviceguids
 )
 
 target_precompile_headers(LiteShell.ShellView REUSE_FROM LiteShell.OS)

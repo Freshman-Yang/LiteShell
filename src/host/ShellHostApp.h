@@ -215,6 +215,7 @@ private:
     // Tablet posture / physical keyboard & volume hotplug monitoring
     HDEVNOTIFY kbd_dev_notify_{nullptr};
     HDEVNOTIFY vol_dev_notify_{nullptr};
+    HDEVNOTIFY wpd_dev_notify_{nullptr};
     UINT drive_topology_bridge_msg_{0};
     DWORD last_logical_drives_mask_{0};
     HKEY slate_mode_reg_key_{nullptr};

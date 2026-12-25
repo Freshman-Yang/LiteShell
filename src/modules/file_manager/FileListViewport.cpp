@@ -11,6 +11,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "shell_view/CloudSyncRootManager.h"
+#include "shell_view/PortableDeviceManager.h"
 #include <aclapi.h>
 #include <sddl.h>
 
@@ -92,6 +93,54 @@ constexpr float kDetailsTextLeftOffsetDip =
             break;
     }
     return gp;
+}
+
+[[nodiscard]] ui::GridParams MakeStorageTilesGridParams() noexcept {
+    // Matches ThisPcDrivesView card geometry (276 x 84 DIP, 12 DIP gap)
+    ui::GridParams gp{};
+    gp.flow = ui::GridFlowDirection::RowMajor;
+    gp.stretch_columns_to_fill = false;
+    gp.cell_width_dip = 276.0f;
+    gp.cell_height_dip = 84.0f;
+    gp.column_gap_dip = 12.0f;
+    gp.row_gap_dip = 12.0f;
+    return gp;
+}
+
+[[nodiscard]] constexpr float LerpFloat(float a, float b, float t) noexcept {
+    return a + (b - a) * t;
+}
+
+[[nodiscard]] std::wstring FormatStorageTileBytesUnit(uint64_t bytes) {
+    constexpr double kKB = 1024.0;
+    constexpr double kMB = kKB * 1024.0;
+    constexpr double kGB = kMB * 1024.0;
+    constexpr double kTB = kGB * 1024.0;
+
+    wchar_t buf[64]{};
+    const double val = static_cast<double>(bytes);
+    if (val >= kTB) {
+        ::swprintf_s(buf, L"%.2f TB", val / kTB);
+    } else if (val >= kGB) {
+        const double gb = val / kGB;
+        if (gb >= 100.0) {
+            ::swprintf_s(buf, L"%.0f GB", gb);
+        } else {
+            ::swprintf_s(buf, L"%.1f GB", gb);
+        }
+    } else if (val >= kMB) {
+        const double mb = val / kMB;
+        if (mb >= 100.0) {
+            ::swprintf_s(buf, L"%.0f MB", mb);
+        } else {
+            ::swprintf_s(buf, L"%.1f MB", mb);
+        }
+    } else if (val >= kKB) {
+        ::swprintf_s(buf, L"%.0f KB", val / kKB);
+    } else {
+        ::swprintf_s(buf, L"%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return buf;
 }
 
 [[nodiscard]] bool ShouldUseDateAddedColumn(const DirectorySnapshot* snap) noexcept {
@@ -890,8 +939,40 @@ void FileListViewport::Initialize(
                 on_before_file_mutation_(
                     std::span<const std::wstring>(&target.full_path_or_id, 1));
             }
-            if (target.is_pinned_item_only || file_op_engine_ == nullptr ||
-                target.full_path_or_id.empty()) {
+            if (target.is_pinned_item_only || target.full_path_or_id.empty()) {
+                return false;
+            }
+
+            if (shell_view::PortableDeviceManager::IsPortableDevicePath(target.full_path_or_id)) {
+                auto ev_bus = event_bus_;
+                auto rename_task = [this, alive, ev_bus, old_path = target.full_path_or_id, new_raw_name]() {
+                    const auto res = shell_view::PortableDeviceManager::RenameObject(old_path, new_raw_name);
+                    if (!res.succeeded || !alive || !alive->load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    const std::wstring resolved = res.created_or_renamed_path;
+                    auto post_fn = [this, alive, old_path, resolved, new_raw_name]() {
+                        if (!alive || !alive->load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        ApplyPostRenameSnapshotUpdate(old_path, resolved, new_raw_name);
+                        if (on_refresh_requested_) {
+                            on_refresh_requested_();
+                        }
+                    };
+                    if (ev_bus != nullptr) {
+                        ev_bus->PostCallbackToMainThread(std::move(post_fn));
+                    }
+                };
+                if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+                    thread_pool_->SubmitMta(std::move(rename_task));
+                } else {
+                    std::thread(std::move(rename_task)).detach();
+                }
+                return true;
+            }
+
+            if (file_op_engine_ == nullptr) {
                 return false;
             }
 
@@ -1199,6 +1280,8 @@ void FileListViewport::ApplyPostRenameSnapshotUpdate(
     next_snap->is_search_result = snapshot_->is_search_result;
     next_snap->is_downloads_root = snapshot_->is_downloads_root;
     next_snap->is_zip_archive_view = snapshot_->is_zip_archive_view;
+    next_snap->is_portable_device_view = snapshot_->is_portable_device_view;
+    next_snap->is_portable_device_root = snapshot_->is_portable_device_root;
     next_snap->is_read_only_volume = snapshot_->is_read_only_volume;
     next_snap->is_cloud_sync_scope = snapshot_->is_cloud_sync_scope;
     next_snap->cloud_sync_provider_name = snapshot_->cloud_sync_provider_name;
@@ -1330,8 +1413,18 @@ void FileListViewport::BindSnapshot(
         }
     }
     const bool prev_has_status_col = HasCloudStatusColumn();
+    const bool prev_storage_tiles = IsStorageTilesView();
     snapshot_ = std::move(snapshot);
-    if (prev_has_status_col != HasCloudStatusColumn()) {
+    const bool cur_storage_tiles = IsStorageTilesView();
+    if (prev_storage_tiles != cur_storage_tiles) {
+        icon_key_cache_.clear();
+        hovered_header_col_.reset();
+        hovered_divider_col_.reset();
+        dragging_divider_col_.reset();
+        hovered_checkbox_index_.reset();
+        SyncViewportModeAndMetrics();
+        LayoutViewportAndScrollBars();
+    } else if (prev_has_status_col != HasCloudStatusColumn()) {
         hovered_header_col_.reset();
         hovered_divider_col_.reset();
         dragging_divider_col_.reset();
@@ -1597,7 +1690,7 @@ float FileListViewport::GetDetailsContentRightEdgeDip() const noexcept {
 }
 
 bool FileListViewport::IsPointInDetailsRightBlankZone(PointF local_pos_dip) const noexcept {
-    return view_mode_ == FileExplorerViewMode::Details &&
+    return IsEffectiveDetailsView() &&
            local_pos_dip.x > GetDetailsContentRightEdgeDip();
 }
 
@@ -1672,7 +1765,7 @@ void FileListViewport::SetColumnWidthByIndex(size_t col_index, float width_dip) 
 }
 
 std::wstring FileListViewport::GetTooltipTextAtViewportPoint(PointF viewport_local_pos_dip) const {
-    if (view_mode_ != FileExplorerViewMode::Details ||
+    if (!IsEffectiveDetailsView() ||
         !HasCloudStatusColumn() ||
         !snapshot_ ||
         !viewport_ ||
@@ -1840,18 +1933,36 @@ void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
     SetColumnWidthByIndex(column_index, final_width);
 }
 
+ui::GridParams FileListViewport::GetActiveGridParams() const noexcept {
+    return IsStorageTilesView()
+        ? MakeStorageTilesGridParams()
+        : MakeGridParamsForMode(view_mode_);
+}
+
 void FileListViewport::SyncViewportModeAndMetrics() {
     if (!viewport_) {
         return;
     }
-    if (view_mode_ == FileExplorerViewMode::Details) {
+    if (IsEffectiveDetailsView()) {
+        viewport_->MutableLayoutConstraint().padding = ThicknessF{0.0f, 0.0f, 0.0f, 0.0f};
         viewport_->SetViewMode(ui::VirtualizedViewMode::List);
         viewport_->SetHeaderHeight(kDetailsHeaderHeightDip);
         viewport_->SetListRowHeight(kDetailsRowHeightDip, 0.0f);
     } else {
+        if (IsStorageTilesView()) {
+            constexpr float kTileW = 276.0f;
+            constexpr float kContentPad = 24.0f;
+            const float view_w = GetLocalBounds().Width();
+            const float pad_x = (view_w <= 0.0f || view_w >= kTileW + kContentPad * 2.0f)
+                ? kContentPad
+                : std::clamp((view_w - 220.0f) * 0.1f + 10.0f, 8.0f, kContentPad);
+            viewport_->MutableLayoutConstraint().padding = ThicknessF{pad_x, 18.0f, pad_x, 24.0f};
+        } else {
+            viewport_->MutableLayoutConstraint().padding = ThicknessF{0.0f, 0.0f, 0.0f, 0.0f};
+        }
         viewport_->SetViewMode(ui::VirtualizedViewMode::Grid);
         viewport_->SetHeaderHeight(0.0f);
-        viewport_->SetGridCellParams(MakeGridParamsForMode(view_mode_));
+        viewport_->SetGridCellParams(GetActiveGridParams());
     }
 }
 
@@ -1873,7 +1984,7 @@ void FileListViewport::LayoutViewportAndScrollBars() {
         if (!h_scrollbar_) {
             return false;
         }
-        if (view_mode_ != FileExplorerViewMode::Details) {
+        if (!IsEffectiveDetailsView()) {
             horizontal_scroll_dip_ = 0.0f;
             h_smooth_scroll_.Cancel(GetHost(), 0.0f);
             h_scrollbar_->SetVisible(false);
@@ -1898,6 +2009,17 @@ void FileListViewport::LayoutViewportAndScrollBars() {
     float h_sb_height = h_visible ? ui::ScrollBarControl::kTrackSlotThicknessDip : 0.0f;
 
     if (viewport_) {
+        if (IsStorageTilesView()) {
+            constexpr float kTileW = 276.0f;
+            constexpr float kContentPad = 24.0f;
+            const float view_w = local.Width();
+            const float pad_x = (view_w <= 0.0f || view_w >= kTileW + kContentPad * 2.0f)
+                ? kContentPad
+                : std::clamp((view_w - 220.0f) * 0.1f + 10.0f, 8.0f, kContentPad);
+            viewport_->MutableLayoutConstraint().padding = ThicknessF{pad_x, 18.0f, pad_x, 24.0f};
+        } else {
+            viewport_->MutableLayoutConstraint().padding = ThicknessF{0.0f, 0.0f, 0.0f, 0.0f};
+        }
         viewport_->Arrange(
             RectF::FromXYWH(0.0f, 0.0f, local.Width(), (std::max)(0.0f, local.Height() - h_sb_height)));
     }
@@ -1979,9 +2101,15 @@ shell_view::IconExtractionRequest FileListViewport::BuildIconExtractionRequest(
     const DirectoryEntry& entry,
     uint32_t dpi) const {
     shell_view::IconExtractionRequest req{};
-    req.path_or_aumid = std::wstring(entry.full_path);
+    req.path_or_aumid = entry.is_storage_volume
+        ? shell_view::PortableDeviceManager::BuildStorageIconRequestPath(entry.is_removable_storage)
+        : std::wstring(entry.full_path);
     req.item_kind = entry.kind;
-    if (view_mode_ == FileExplorerViewMode::Details) {
+    const bool is_storage_tiles = IsStorageTilesView();
+    if (is_storage_tiles) {
+        const int32_t raw_px = DipToPhysical(48.0f, dpi);
+        req.target_size_px = static_cast<uint32_t>(std::clamp(raw_px, 32, 256));
+    } else if (view_mode_ == FileExplorerViewMode::Details) {
         const int32_t raw_px = DipToPhysical(kDetailsRowIconSizeDip, dpi);
         req.target_size_px = static_cast<uint32_t>(std::clamp(raw_px, 16, 256));
     } else {
@@ -2012,7 +2140,7 @@ shell_view::IconExtractionRequest FileListViewport::BuildIconExtractionRequest(
     }
     // In Grid views, draw crisp 4-state cloud sync badges on the icon corner.
     // In Details view, sync status is shown in the dedicated Status column to keep 18px icons crisp.
-    if (view_mode_ != FileExplorerViewMode::Details) {
+    if (!is_storage_tiles && view_mode_ != FileExplorerViewMode::Details) {
         if (entry.cloud_sync_state != shell_view::CloudSyncState::None) {
             req.overlay_flags =
                 req.overlay_flags | shell_view::CloudSyncStateToOverlayFlag(entry.cloud_sync_state);
@@ -2026,6 +2154,7 @@ shell_view::IconExtractionRequest FileListViewport::BuildIconExtractionRequest(
         entry.is_cloud_placeholder ||
         entry.cloud_sync_state == shell_view::CloudSyncState::OnlineOnly;
     req.allow_content_thumbnail =
+        !is_storage_tiles &&
         (view_mode_ != FileExplorerViewMode::Details) &&
         !is_unhydrated_cloud &&
         !(snapshot_ && snapshot_->is_zip_archive_view);
@@ -2078,7 +2207,7 @@ void FileListViewport::PrefetchIconsForScrollTarget(
     // Prefetch the exact analytical landing viewport first, plus directional lookahead rows,
     // so icons and thumbnails decode during the ~120-160ms smooth-scroll flight instead of
     // waiting until scrolling stops.
-    const bool is_grid = (view_mode_ != FileExplorerViewMode::Details);
+    const bool is_grid = !IsEffectiveDetailsView();
     const uint32_t leading_rows = is_grid ? 1u : ((direction_sign < 0.0f) ? 4u : 1u);
     const uint32_t trailing_rows = is_grid ? 2u : ((direction_sign >= 0.0f) ? 5u : 1u);
     const ui::VisibleIndexRange core_range =
@@ -2093,12 +2222,15 @@ void FileListViewport::PrefetchIconsForScrollTarget(
     const size_t ext_end = (std::min)(ext_range.end_index, total);
 
     const uint64_t snap_gen = snapshot_->generation_id;
+    const bool cur_storage_tiles = IsStorageTilesView();
     if (icon_key_cache_snap_gen_ != snap_gen ||
         icon_key_cache_view_mode_ != view_mode_ ||
+        icon_key_cache_storage_tiles_ != cur_storage_tiles ||
         icon_key_cache_dpi_ != dpi) {
         icon_key_cache_.clear();
         icon_key_cache_snap_gen_ = snap_gen;
         icon_key_cache_view_mode_ = view_mode_;
+        icon_key_cache_storage_tiles_ = cur_storage_tiles;
         icon_key_cache_dpi_ = dpi;
     }
 
@@ -2242,16 +2374,19 @@ void FileListViewport::OnPaint(const ui::PaintContext& ctx) {
         brush_cache_ = ctx.brushes;
     }
     const uint64_t cur_snap_gen = snapshot_ ? snapshot_->generation_id : 0u;
+    const bool cur_storage_tiles = IsStorageTilesView();
     if (icon_key_cache_snap_gen_ != cur_snap_gen ||
         icon_key_cache_view_mode_ != view_mode_ ||
+        icon_key_cache_storage_tiles_ != cur_storage_tiles ||
         icon_key_cache_dpi_ != ctx.dpi) {
         icon_key_cache_.clear();
         icon_key_cache_snap_gen_ = cur_snap_gen;
         icon_key_cache_view_mode_ = view_mode_;
+        icon_key_cache_storage_tiles_ = cur_storage_tiles;
         icon_key_cache_dpi_ = ctx.dpi;
     }
     frame_grid_label_format_ =
-        (view_mode_ != FileExplorerViewMode::Details)
+        (!cur_storage_tiles && view_mode_ != FileExplorerViewMode::Details)
             ? ctx.brushes->GetOrCreateTextFormat(
                   L"Segoe UI Variable Text",
                   12.0f,
@@ -2274,7 +2409,7 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
         return;
     }
 
-    if (view_mode_ == FileExplorerViewMode::Details) {
+    if (IsEffectiveDetailsView()) {
         PaintDetailsHeaderBar(ctx);
     }
 
@@ -2353,7 +2488,12 @@ void FileListViewport::OnPaintOverlay(const ui::PaintContext& ctx) {
             hint_text = is_en ? L"No items match your search." : ZhUiC(L"未找到匹配项");
             hint_glyph = FluentIconGlyph::Search;
         } else if (snapshot_) {
-            if (shell_view::IsUncHostRootPath(snapshot_->folder_path)) {
+            if (snapshot_->is_portable_device_root) {
+                hint_text = is_en
+                    ? L"This folder is empty. Unlock the device and enable File Transfer (MTP)."
+                    : ZhUiC(L"此文件夹为空（请在设备上解锁并开启“传输文件 / MTP”）");
+                hint_glyph = FluentIconGlyph::UsbDrive;
+            } else if (shell_view::IsUncHostRootPath(snapshot_->folder_path)) {
                 hint_text = is_en
                     ? L"No shared folders are available on this host."
                     : ZhUiC(L"此主机上没有可用的共享文件夹");
@@ -2548,6 +2688,246 @@ void FileListViewport::PaintDetailsHeaderBar(const ui::PaintContext& ctx) {
     }
 }
 
+void FileListViewport::PaintStorageTileItem(
+    const ui::PaintContext& ctx,
+    const DirectoryEntry& entry,
+    ID2D1Bitmap1* icon_bmp,
+    const RectF& item_local_rect_dip,
+    ui::WidgetStateFlags item_state) {
+    if (!ctx.IsValid() || item_local_rect_dip.IsEmpty()) {
+        return;
+    }
+
+    const RectF card_rc = item_local_rect_dip;
+    const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
+    const bool is_glass_mode = surf_pal.is_glass_mode;
+    const ColorRgba txt_pri_col = ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary);
+    const bool is_dark_theme = (txt_pri_col.r > 0.5f);
+    const bool pane_focused = IsFocused();
+    const bool is_sel = ui::HasWidgetState(item_state, ui::WidgetStateFlags::Selected);
+    const bool is_hov = ui::HasWidgetState(item_state, ui::WidgetStateFlags::Hovered);
+
+    const ColorRgba accent_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
+    const ColorRgba inactive_tint_col = ctx.brushes->GetBrushColor(
+        is_dark_theme ? ThemeBrushRole::AccentLight : ThemeBrushRole::Accent);
+
+    auto resolve_card_fill_brush = [&]() -> ID2D1Brush* {
+        if (is_glass_mode) {
+            ColorRgba base = is_dark_theme
+                ? ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.112f : 0.068f}
+                : ColorRgba{1.0f, 1.0f, 1.0f, is_hov ? 0.78f : 0.62f};
+            if (is_sel) {
+                if (pane_focused) {
+                    const float mix = is_hov ? 0.20f : 0.14f;
+                    base = ColorRgba{
+                        LerpFloat(base.r, accent_col.r, mix),
+                        LerpFloat(base.g, accent_col.g, mix),
+                        LerpFloat(base.b, accent_col.b, mix),
+                        is_dark_theme ? (is_hov ? 0.20f : 0.16f) : (is_hov ? 0.82f : 0.72f),
+                    };
+                } else if (is_dark_theme) {
+                    const float mix = is_hov ? 0.18f : 0.14f;
+                    base = ColorRgba{
+                        LerpFloat(base.r, inactive_tint_col.r, mix),
+                        LerpFloat(base.g, inactive_tint_col.g, mix),
+                        LerpFloat(base.b, inactive_tint_col.b, mix),
+                        is_hov ? 0.205f : 0.165f,
+                    };
+                } else {
+                    const ColorRgba slate_target{
+                        LerpFloat(0.18f, accent_col.r, 0.30f),
+                        LerpFloat(0.18f, accent_col.g, 0.30f),
+                        LerpFloat(0.22f, accent_col.b, 0.30f),
+                        1.0f,
+                    };
+                    const float mix = is_hov ? 0.20f : 0.15f;
+                    base = ColorRgba{
+                        LerpFloat(base.r, slate_target.r, mix),
+                        LerpFloat(base.g, slate_target.g, mix),
+                        LerpFloat(base.b, slate_target.b, mix),
+                        is_hov ? 0.84f : 0.76f,
+                    };
+                }
+            }
+            return ctx.brushes->GetOrCreateSolidBrush(base);
+        }
+
+        ColorRgba base = is_dark_theme
+            ? ColorRgba::FromHex(is_hov ? "#2D2D32" : "#242428")
+            : ColorRgba::FromHex(is_hov ? "#EEF0F4" : "#F7F8FA");
+        if (is_sel) {
+            if (pane_focused) {
+                const float mix = is_dark_theme ? (is_hov ? 0.24f : 0.18f) : (is_hov ? 0.17f : 0.12f);
+                base = ColorRgba{
+                    LerpFloat(base.r, accent_col.r, mix),
+                    LerpFloat(base.g, accent_col.g, mix),
+                    LerpFloat(base.b, accent_col.b, mix),
+                    1.0f,
+                };
+            } else {
+                const ColorRgba anchor = is_dark_theme
+                    ? ColorRgba::FromHex(is_hov ? "#3E4148" : "#36383E")
+                    : ColorRgba::FromHex(is_hov ? "#D2D7DF" : "#DCE0E6");
+                const float mix = is_dark_theme ? 0.12f : 0.14f;
+                base = ColorRgba{
+                    LerpFloat(anchor.r, inactive_tint_col.r, mix),
+                    LerpFloat(anchor.g, inactive_tint_col.g, mix),
+                    LerpFloat(anchor.b, inactive_tint_col.b, mix),
+                    1.0f,
+                };
+            }
+        }
+        return ctx.brushes->GetOrCreateSolidBrush(base);
+    };
+
+    const D2D1_RECT_F card_d2d_rc = D2D1::RectF(card_rc.left, card_rc.top, card_rc.right, card_rc.bottom);
+    if (ID2D1Brush* bg_brush = resolve_card_fill_brush()) {
+        ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(card_d2d_rc, 9.0f, 9.0f), bg_brush);
+    }
+
+    if (is_sel && pane_focused) {
+        if (ID2D1Brush* border_brush = ctx.brushes->GetBrush(ThemeBrushRole::Accent)) {
+            const D2D1_ROUNDED_RECT stroke_rr = D2D1::RoundedRect(
+                D2D1::RectF(card_rc.left + 0.5f, card_rc.top + 0.5f, card_rc.right - 0.5f, card_rc.bottom - 0.5f),
+                8.5f,
+                8.5f);
+            ctx.dc->DrawRoundedRectangle(stroke_rr, border_brush, 1.5f);
+        }
+    }
+
+    // Crisp 48x48 DIP storage icon (matches ThisPcDrivesView)
+    const RectF icon_rc = RectF::FromXYWH(
+        card_rc.left + 14.0f,
+        card_rc.top + (card_rc.Height() - 48.0f) * 0.5f,
+        48.0f,
+        48.0f);
+    if (icon_bmp != nullptr && !(icon_pipeline_ && icon_pipeline_->IsPlaceholderBitmap(icon_bmp))) {
+        const D2D1_SIZE_U bmp_px = icon_bmp->GetPixelSize();
+        const D2D1_SIZE_F bmp_sz = icon_bmp->GetSize();
+        const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+        const RectF draw_rc = is_square_bmp
+                                  ? ui::LayoutEngine::SnapRectSizePreservingToPixels(icon_rc, ctx.dpi)
+                                  : ui::LayoutEngine::FitBitmapRectInSlot(
+                                        icon_rc, bmp_sz.width, bmp_sz.height, ui::AspectFitVerticalAlign::Center, ctx.dpi);
+        const uint32_t dest_w_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+        const uint32_t dest_h_px =
+            static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+        const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
+        const D2D1_RECT_F d2d_rc = D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom);
+        ctx.dc->DrawBitmap(
+            icon_bmp,
+            &d2d_rc,
+            1.0f,
+            exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                       : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            nullptr);
+    } else {
+        const FluentIconGlyph fallback = entry.is_removable_storage
+            ? FluentIconGlyph::UsbDrive
+            : FluentIconGlyph::HardDrive;
+        ctx.brushes->DrawIconGlyph(
+            ctx.dc,
+            fallback,
+            icon_rc,
+            ThemeBrushRole::AccentTextFill,
+            40.0f);
+    }
+
+    const float text_left = icon_rc.right + 13.0f;
+    const float text_w = (std::max)(0.0f, card_rc.right - 16.0f - text_left);
+    if (text_w <= 4.0f) {
+        return;
+    }
+
+    const bool show_capacity_bar = entry.storage_total_bytes > 0;
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    std::wstring secondary_text;
+    float used_ratio = 0.0f;
+    bool is_low_space_danger = false;
+    if (show_capacity_bar) {
+        const uint64_t clamped_free = (std::min)(entry.storage_free_bytes, entry.storage_total_bytes);
+        const double free_ratio =
+            static_cast<double>(clamped_free) / static_cast<double>(entry.storage_total_bytes);
+        used_ratio = static_cast<float>(std::clamp(1.0 - free_ratio, 0.0, 1.0));
+        is_low_space_danger = (free_ratio < 0.10);
+        const std::wstring free_s = FormatStorageTileBytesUnit(clamped_free);
+        const std::wstring total_s = FormatStorageTileBytesUnit(entry.storage_total_bytes);
+        secondary_text = is_en
+            ? (free_s + L" free of " + total_s)
+            : (free_s + std::wstring(ZhUiC(L" 可用，共 ")) + total_s);
+    } else if (!entry.type_name.empty()) {
+        secondary_text = std::wstring(entry.type_name);
+    }
+
+    const bool has_secondary_text = !secondary_text.empty();
+    const float title_y = show_capacity_bar
+                              ? (card_rc.top + 13.0f)
+                              : (has_secondary_text
+                                     ? (card_rc.top + 22.0f)
+                                     : (card_rc.top + (card_rc.Height() - 20.0f) * 0.5f));
+
+    if (auto title_layout = ctx.brushes->GetOrCreateTextLayout(
+            entry.display_name,
+            TextFormatRole::Body,
+            text_w,
+            20.0f,
+            true)) {
+        ctx.dc->DrawTextLayout(
+            D2D1::Point2F(text_left, title_y),
+            title_layout.Get(),
+            ctx.brushes->GetBrush(ThemeBrushRole::TextPrimary),
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+
+    if (show_capacity_bar) {
+        const RectF bar_track_rc = RectF::FromXYWH(
+            text_left,
+            card_rc.top + 40.0f,
+            text_w,
+            5.0f);
+        const ColorRgba track_col = is_dark_theme
+            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.13f}
+            : ColorRgba{0.0f, 0.0f, 0.0f, 0.105f};
+        if (auto* track_b = ctx.brushes->GetOrCreateSolidBrush(track_col)) {
+            const D2D1_RECT_F track_d2d =
+                D2D1::RectF(bar_track_rc.left, bar_track_rc.top, bar_track_rc.right, bar_track_rc.bottom);
+            ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(track_d2d, 2.5f, 2.5f), track_b);
+        }
+
+        if (used_ratio > 0.0f) {
+            const float fill_w = (std::max)(5.0f, bar_track_rc.Width() * used_ratio);
+            const ThemeBrushRole fill_role = is_low_space_danger
+                                                 ? ThemeBrushRole::Danger
+                                                 : ThemeBrushRole::Accent;
+            if (auto* fill_b = ctx.brushes->GetBrush(fill_role)) {
+                const D2D1_RECT_F fill_d2d = D2D1::RectF(
+                    bar_track_rc.left,
+                    bar_track_rc.top,
+                    (std::min)(bar_track_rc.right, bar_track_rc.left + fill_w),
+                    bar_track_rc.bottom);
+                ctx.dc->FillRoundedRectangle(D2D1::RoundedRect(fill_d2d, 2.5f, 2.5f), fill_b);
+            }
+        }
+    }
+
+    if (has_secondary_text) {
+        const float secondary_y = show_capacity_bar ? (card_rc.top + 52.0f) : (card_rc.top + 44.0f);
+        if (auto cap_layout = ctx.brushes->GetOrCreateTextLayout(
+                secondary_text,
+                TextFormatRole::Caption,
+                text_w,
+                18.0f,
+                true)) {
+            ctx.dc->DrawTextLayout(
+                D2D1::Point2F(text_left, secondary_y),
+                cap_layout.Get(),
+                ctx.brushes->GetBrush(ThemeBrushRole::TextSecondary),
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+    }
+}
+
 void FileListViewport::PaintListOrGridItem(
     const ui::PaintContext& ctx,
     size_t display_index,
@@ -2661,6 +3041,14 @@ void FileListViewport::PaintListOrGridItem(
         shell_view::ArePathsEqualCaseAware(
             rename_controller_.GetActiveTarget().full_path_or_id,
             entry.full_path);
+
+    // ------------------------------------------------------------------------
+    // Portable Device Root: Unified Win11 Storage Capacity Cards (matches This PC)
+    // ------------------------------------------------------------------------
+    if (IsStorageTilesView()) {
+        PaintStorageTileItem(ctx, entry, icon_bmp, item_local_rect_dip, item_state);
+        return;
+    }
 
     // ------------------------------------------------------------------------
     // Grid Modes (Medium / Large / ExtraLarge Icons)
@@ -2991,7 +3379,7 @@ bool FileListViewport::ShouldStartOleDragOnItem(
     const DirectoryEntry& entry = snapshot_->GetSortedEntry(display_index);
     const bool already_selected = selected_id_hashes_.contains(entry.id_hash);
 
-    if (show_item_checkboxes_ && viewport_) {
+    if (show_item_checkboxes_ && !IsStorageTilesView() && viewport_) {
         const RectF item_rc = viewport_->GetItemViewportLocalRect(display_index);
         if (!item_rc.IsEmpty()) {
             const PointF vp_pt{item_rc.left + local_item_pos_dip.x, item_rc.top + local_item_pos_dip.y};
@@ -3001,7 +3389,7 @@ bool FileListViewport::ShouldStartOleDragOnItem(
         }
     }
 
-    if (view_mode_ != FileExplorerViewMode::Details) {
+    if (!IsEffectiveDetailsView()) {
         return true;
     }
 
@@ -3064,7 +3452,7 @@ ui::Widget* FileListViewport::HitTest(PointF window_pos_dip) {
     if (!ContainsLocalPoint(local_pt)) {
         return nullptr;
     }
-    if (view_mode_ == FileExplorerViewMode::Details &&
+    if (IsEffectiveDetailsView() &&
         local_pt.y >= 0.0f &&
         local_pt.y <= kDetailsHeaderHeightDip) {
         return this;
@@ -3103,7 +3491,7 @@ RectF FileListViewport::GetHeaderSelectAllCheckboxRectDip() const noexcept {
 
 bool FileListViewport::HitTestHeaderSelectAllCheckbox(PointF local_pos_dip) const noexcept {
     if (!show_item_checkboxes_ ||
-        view_mode_ != FileExplorerViewMode::Details ||
+        !IsEffectiveDetailsView() ||
         local_pos_dip.y < 0.0f ||
         local_pos_dip.y > kDetailsHeaderHeightDip) {
         return false;
@@ -3155,7 +3543,7 @@ RectF FileListViewport::GetItemCheckboxHitRectDip(const RectF& item_local_rect_d
 
 std::optional<size_t> FileListViewport::HitTestItemCheckboxAtViewportPoint(
     PointF viewport_local_pos_dip) const noexcept {
-    if (!show_item_checkboxes_ || !viewport_ || !snapshot_) {
+    if (!show_item_checkboxes_ || IsStorageTilesView() || !viewport_ || !snapshot_) {
         return std::nullopt;
     }
     if (viewport_local_pos_dip.y < viewport_->GetHeaderHeight()) {
@@ -3228,7 +3616,7 @@ void FileListViewport::HandleItemCheckboxClick(size_t display_index, const ui::M
     NotifySelectionChanged();
     const size_t new_sel_count = selected_id_hashes_.size();
     const bool sole_border_changed =
-        (view_mode_ == FileExplorerViewMode::Details) &&
+        IsEffectiveDetailsView() &&
         ((prev_sel_count == 1 && new_sel_count > 1) ||
          (prev_sel_count > 1 && new_sel_count == 1));
     if (is_shift_range || sole_border_changed) {
@@ -3274,7 +3662,7 @@ void FileListViewport::InvalidateHeaderCheckboxIfStateChanged(
     size_t prev_selected_count,
     size_t new_selected_count,
     size_t total_visible) {
-    if (view_mode_ != FileExplorerViewMode::Details || !show_item_checkboxes_) {
+    if (!IsEffectiveDetailsView() || !show_item_checkboxes_) {
         return;
     }
     const bool prev_empty = (prev_selected_count == 0);
@@ -3308,7 +3696,7 @@ void FileListViewport::UpdateHoveredItemCheckbox(PointF viewport_local_pos_dip) 
 
 std::optional<size_t> FileListViewport::HitTestHeaderDividerIndex(
     PointF local_pos_dip) const noexcept {
-    if (view_mode_ != FileExplorerViewMode::Details ||
+    if (!IsEffectiveDetailsView() ||
         local_pos_dip.y < 0.0f ||
         local_pos_dip.y > kDetailsHeaderHeightDip) {
         return std::nullopt;
@@ -3327,7 +3715,7 @@ std::optional<size_t> FileListViewport::HitTestHeaderDividerIndex(
 
 std::optional<size_t> FileListViewport::HitTestHeaderColumnIndex(
     PointF local_pos_dip) const noexcept {
-    if (view_mode_ != FileExplorerViewMode::Details ||
+    if (!IsEffectiveDetailsView() ||
         local_pos_dip.y < 0.0f ||
         local_pos_dip.y > kDetailsHeaderHeightDip) {
         return std::nullopt;
@@ -3354,7 +3742,7 @@ void FileListViewport::OnMouseMove(ui::MouseEvent& event) {
         return;
     }
 
-    if (view_mode_ == FileExplorerViewMode::Details && pt.y <= kDetailsHeaderHeightDip) {
+    if (IsEffectiveDetailsView() && pt.y <= kDetailsHeaderHeightDip) {
         const auto div_idx = HitTestHeaderDividerIndex(pt);
         if (div_idx != hovered_divider_col_) {
             hovered_divider_col_ = div_idx;
@@ -3441,7 +3829,7 @@ void FileListViewport::OnMouseDown(ui::MouseEvent& event) {
     }
 
     const PointF pt = event.local_pos_dip;
-    if (view_mode_ == FileExplorerViewMode::Details &&
+    if (IsEffectiveDetailsView() &&
         pt.y <= kDetailsHeaderHeightDip &&
         event.button == ui::MouseButton::Left) {
         const auto div_idx = HitTestHeaderDividerIndex(pt);
@@ -3510,7 +3898,7 @@ void FileListViewport::OnMouseUp(ui::MouseEvent& event) {
 void FileListViewport::OnMouseDoubleClick(ui::MouseEvent& event) {
     CancelSlowRenameTimer();
     const PointF pt = event.local_pos_dip;
-    if (view_mode_ == FileExplorerViewMode::Details &&
+    if (IsEffectiveDetailsView() &&
         pt.y <= kDetailsHeaderHeightDip &&
         event.button == ui::MouseButton::Left) {
         const auto div_idx = HitTestHeaderDividerIndex(pt);
@@ -3542,6 +3930,11 @@ void FileListViewport::OnMouseWheel(ui::MouseEvent& event) {
     // Ctrl+MouseWheel smoothly steps view modes:
     // Details <-> SmallIcons <-> MediumIcons <-> LargeIcons <-> ExtraLargeIcons!
     if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Ctrl)) {
+        if (IsStorageTilesView()) {
+            ctrl_wheel_accum_ = 0.0f;
+            event.handled = true;
+            return;
+        }
         ctrl_wheel_accum_ += event.wheel_delta;
         int steps = 0;
         if (ctrl_wheel_accum_ >= 1.0f) {
@@ -3727,7 +4120,7 @@ void FileListViewport::HandleItemClick(size_t display_index, const ui::MouseEven
     NotifySelectionChanged();
     const size_t new_sel_count = selected_id_hashes_.size();
     const bool sole_border_changed =
-        (view_mode_ == FileExplorerViewMode::Details) &&
+        IsEffectiveDetailsView() &&
         ((prev_sel_count == 1 && new_sel_count > 1) ||
          (prev_sel_count > 1 && new_sel_count == 1));
     if (can_narrow_invalidate && !sole_border_changed) {
@@ -3791,6 +4184,31 @@ void FileListViewport::ActivateEntryAtIndex(
         }
         if (on_navigate_folder_) {
             on_navigate_folder_(std::wstring(entry.full_path), disposition);
+        }
+        return;
+    }
+
+    if (snapshot_->is_portable_device_view) {
+        const auto sort_field = ToLauncherSortField(snapshot_->sort_field);
+        const bool sort_asc = snapshot_->sort_ascending;
+        std::wstring wpd_path(entry.full_path);
+        auto open_task = [wpd_path = std::move(wpd_path), sort_field, sort_asc]() {
+            const std::wstring extracted =
+                shell_view::PortableDeviceManager::ExtractVirtualFileToTemp(wpd_path);
+            if (!extracted.empty()) {
+                os::LaunchRequest req{};
+                req.target = extracted;
+                req.working_dir = std::filesystem::path(extracted).parent_path().wstring();
+                req.kind = os::LaunchTargetKind::Win32App;
+                req.folder_sort_field = sort_field;
+                req.folder_sort_ascending = sort_asc;
+                os::ProcessLauncher::LaunchAsync(std::move(req));
+            }
+        };
+        if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+            thread_pool_->SubmitMta(std::move(open_task));
+        } else {
+            std::thread(std::move(open_task)).detach();
         }
         return;
     }
@@ -3891,7 +4309,7 @@ void FileListViewport::HandleMarqueeSelection(
     }
 
     std::vector<size_t> hit_indices;
-    if (view_mode_ == FileExplorerViewMode::Details && !document_rect_dip.IsEmpty()) {
+    if (IsEffectiveDetailsView() && !document_rect_dip.IsEmpty()) {
         const float max_item_doc_x = GetDetailsContentRightEdgeDip();
         if (document_rect_dip.left < max_item_doc_x && document_rect_dip.right > 0.0f) {
             RectF clamped_doc_rect = document_rect_dip;
@@ -4025,6 +4443,10 @@ void FileListViewport::StartOutboundOleDrag(size_t anchor_display_index) {
         }
         if (custom_cb) {
             custom_cb(drag_paths);
+        } else if (snapshot_ && snapshot_->is_portable_device_view) {
+            // Do not perform synchronous WPD USB extraction on the UI STA thread (would stall the
+            // entire shell/taskbar for large files/folders). Use async Ctrl+C / Ctrl+V for WPD copy.
+            return;
         } else if (snapshot_ && snapshot_->is_zip_archive_view) {
             const std::vector<std::wstring> staged =
                 ZipArchiveReader::ExtractVirtualPathsToTempStage(drag_paths);
@@ -4181,6 +4603,155 @@ void FileListViewport::HandleItemContextMenu(
     }
 
     shell_view::ContextMenuCallbacks cbs = BuildViewportContextMenuCallbacks();
+
+    if (snapshot_->is_portable_device_view) {
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+        const bool is_writable = !snapshot_->is_read_only_volume && !snapshot_->is_portable_device_root;
+        std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+        std::vector<ui::PopupMenuItem> items;
+
+        if (display_index.has_value() && *display_index < snapshot_->GetVisibleCount()) {
+            const DirectoryEntry& clicked = snapshot_->GetSortedEntry(*display_index);
+            if (!selected_id_hashes_.contains(clicked.id_hash)) {
+                selected_id_hashes_.clear();
+                selected_id_hashes_.insert(clicked.id_hash);
+                focused_display_index_ = *display_index;
+                selection_anchor_index_ = *display_index;
+                NotifySelectionChanged();
+                Invalidate();
+            }
+            const size_t target_idx = *display_index;
+            const bool clicked_is_dir = clicked.is_directory;
+
+            ui::PopupMenuItem open_it{};
+            open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+            open_it.is_default = true;
+            open_it.icon = clicked_is_dir ? core::FluentIconGlyph::Folder : core::FluentIconGlyph::OpenInNewWindow;
+            open_it.on_invoke = [weak_self, target_idx]() {
+                if (auto locked = weak_self.lock()) {
+                    static_cast<FileListViewport*>(locked.get())->ActivateEntryAtIndex(
+                        target_idx, SidebarOpenDisposition::CurrentTab);
+                }
+            };
+            items.push_back(std::move(open_it));
+
+            if (clicked_is_dir) {
+                ui::PopupMenuItem open_tab{};
+                open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
+                open_tab.icon = core::FluentIconGlyph::Add;
+                open_tab.on_invoke = [weak_self, target_idx]() {
+                    if (auto locked = weak_self.lock()) {
+                        static_cast<FileListViewport*>(locked.get())->ActivateEntryAtIndex(
+                            target_idx, SidebarOpenDisposition::NewForegroundTab);
+                    }
+                };
+                items.push_back(std::move(open_tab));
+
+                ui::PopupMenuItem open_win{};
+                open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
+                open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
+                open_win.on_invoke = [weak_self, target_idx]() {
+                    if (auto locked = weak_self.lock()) {
+                        static_cast<FileListViewport*>(locked.get())->ActivateEntryAtIndex(
+                            target_idx, SidebarOpenDisposition::NewWindow);
+                    }
+                };
+                items.push_back(std::move(open_win));
+            }
+
+            if (!snapshot_->is_portable_device_root) {
+                items.push_back(ui::PopupMenuItem::Separator());
+
+                ui::PopupMenuItem copy_it{};
+                copy_it.label = is_en ? L"Copy" : ZhUiC(L"复制");
+                copy_it.shortcut_hint = L"Ctrl+C";
+                copy_it.icon = core::FluentIconGlyph::Copy;
+                copy_it.on_invoke = [weak_self]() {
+                    if (auto locked = weak_self.lock()) {
+                        static_cast<FileListViewport*>(locked.get())->CopySelectedToClipboard(false);
+                    }
+                };
+                items.push_back(std::move(copy_it));
+
+                if (is_writable) {
+                    if (selected_id_hashes_.size() == 1) {
+                        ui::PopupMenuItem ren_it{};
+                        ren_it.label = is_en ? L"Rename" : ZhUiC(L"重命名");
+                        ren_it.shortcut_hint = L"F2";
+                        ren_it.icon = core::FluentIconGlyph::Rename;
+                        ren_it.on_invoke = [weak_self]() {
+                            if (auto locked = weak_self.lock()) {
+                                (void)static_cast<FileListViewport*>(locked.get())->BeginInlineRenameFocusedItem();
+                            }
+                        };
+                        items.push_back(std::move(ren_it));
+                    }
+                    ui::PopupMenuItem del_it{};
+                    del_it.label = is_en ? L"Delete" : ZhUiC(L"删除");
+                    del_it.shortcut_hint = L"Del";
+                    del_it.icon = core::FluentIconGlyph::Delete;
+                    del_it.on_invoke = [weak_self]() {
+                        if (auto locked = weak_self.lock()) {
+                            static_cast<FileListViewport*>(locked.get())->DeleteSelectedItems(true);
+                        }
+                    };
+                    items.push_back(std::move(del_it));
+                }
+            }
+        } else {
+            if (custom_placement == nullptr) {
+                ClearSelection();
+            }
+            if (is_writable) {
+                if (shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+                    ui::PopupMenuItem paste_it{};
+                    paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+                    paste_it.shortcut_hint = L"Ctrl+V";
+                    paste_it.icon = core::FluentIconGlyph::Paste;
+                    paste_it.on_invoke = [weak_self]() {
+                        if (auto locked = weak_self.lock()) {
+                            static_cast<FileListViewport*>(locked.get())->PasteFromClipboardIntoCurrentDirectory();
+                        }
+                    };
+                    items.push_back(std::move(paste_it));
+                }
+                ui::PopupMenuItem new_dir_it{};
+                new_dir_it.label = is_en ? L"New folder" : ZhUiC(L"新建文件夹");
+                new_dir_it.shortcut_hint = L"Ctrl+Shift+N";
+                new_dir_it.icon = core::FluentIconGlyph::Folder;
+                new_dir_it.on_invoke = [weak_self]() {
+                    if (auto locked = weak_self.lock()) {
+                        static_cast<FileListViewport*>(locked.get())->CreateNewFolderInCurrentDirectory();
+                    }
+                };
+                items.push_back(std::move(new_dir_it));
+                items.push_back(ui::PopupMenuItem::Separator());
+            }
+            ui::PopupMenuItem ref_it{};
+            ref_it.label = is_en ? L"Refresh" : ZhUiC(L"刷新");
+            ref_it.icon = core::FluentIconGlyph::Refresh;
+            ref_it.on_invoke = [weak_self]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<FileListViewport*>(locked.get());
+                    if (self->on_refresh_requested_) {
+                        self->on_refresh_requested_();
+                    }
+                }
+            };
+            items.push_back(std::move(ref_it));
+        }
+
+        auto& wpd_popup = ui::PopupMenuWindow::Shared();
+        wpd_popup.BindServicesFromHostIfUnset(GetHost());
+        if (custom_placement != nullptr) {
+            ui::PopupMenuPlacement place = *custom_placement;
+            place.min_width_dip = (std::max)(place.min_width_dip, 220.0f);
+            (void)wpd_popup.ShowWithPlacement(hwnd, place, std::move(items));
+        } else {
+            (void)wpd_popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(items));
+        }
+        return;
+    }
 
     if (snapshot_->is_zip_archive_view) {
         const auto zip_split = ZipArchiveReader::SplitZipVirtualPath(snapshot_->folder_path);
@@ -4634,8 +5205,52 @@ bool FileListViewport::BeginInlineRenameFocusedItem() {
 }
 
 void FileListViewport::CreateNewFolderInCurrentDirectory() {
-    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
-        file_op_engine_ == nullptr) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume) {
+        return;
+    }
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    const std::wstring default_name = is_en ? L"New folder" : ZhUiC(L"新建文件夹");
+
+    if (snapshot_->is_portable_device_view) {
+        if (snapshot_->is_portable_device_root) {
+            return;
+        }
+        const std::wstring dir = snapshot_->folder_path;
+        const auto alive = alive_token_;
+        auto ev_bus = event_bus_;
+        auto create_task = [this, alive, ev_bus, dir, default_name]() {
+            const auto res = shell_view::PortableDeviceManager::CreateFolder(dir, default_name);
+            if (!res.succeeded || !alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            const std::wstring created = res.created_or_renamed_path;
+            auto post_fn = [this, alive, dir, created]() {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (!snapshot_ || !shell_view::ArePathsEqualCaseAware(snapshot_->folder_path, dir)) {
+                    return;
+                }
+                if (!created.empty()) {
+                    pending_auto_rename_created_path_ = created;
+                }
+                if (on_refresh_requested_) {
+                    on_refresh_requested_();
+                }
+            };
+            if (ev_bus != nullptr) {
+                ev_bus->PostCallbackToMainThread(std::move(post_fn));
+            }
+        };
+        if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+            thread_pool_->SubmitMta(std::move(create_task));
+        } else {
+            std::thread(std::move(create_task)).detach();
+        }
+        return;
+    }
+
+    if (file_op_engine_ == nullptr) {
         return;
     }
     std::wstring dir = snapshot_->folder_path;
@@ -4647,8 +5262,6 @@ void FileListViewport::CreateNewFolderInCurrentDirectory() {
         return;
     }
 
-    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    const std::wstring default_name = is_en ? L"New folder" : ZhUiC(L"新建文件夹");
     HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
 
     const auto alive = alive_token_;
@@ -4671,7 +5284,8 @@ void FileListViewport::CreateNewFolderInCurrentDirectory() {
 }
 
 void FileListViewport::CreateNewFileInCurrentDirectory(std::wstring default_file_name) {
-    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_portable_device_view ||
+        snapshot_->is_read_only_volume ||
         file_op_engine_ == nullptr || default_file_name.empty()) {
         return;
     }
@@ -4705,7 +5319,8 @@ void FileListViewport::CreateNewFileInCurrentDirectory(std::wstring default_file
 }
 
 void FileListViewport::LaunchNewShortcutWizardInCurrentDirectory() {
-    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_portable_device_view ||
+        snapshot_->is_read_only_volume) {
         return;
     }
     std::wstring dir = os::FileSystemUtils::StripExtendedLengthPrefix(snapshot_->folder_path);
@@ -4729,8 +5344,27 @@ void FileListViewport::LaunchNewShortcutWizardInCurrentDirectory() {
 }
 
 std::vector<ui::PopupMenuItem> FileListViewport::BuildNewItemMenuItems() {
-    if (context_menu_host_ == nullptr || !snapshot_ || snapshot_->is_zip_archive_view ||
+    if (!snapshot_ || snapshot_->is_zip_archive_view ||
         snapshot_->is_read_only_volume || snapshot_->is_search_result) {
+        return {};
+    }
+    if (snapshot_->is_portable_device_view) {
+        if (snapshot_->is_portable_device_root) {
+            return {};
+        }
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+        std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+        ui::PopupMenuItem folder_it{};
+        folder_it.label = is_en ? L"Folder" : ZhUiC(L"文件夹");
+        folder_it.icon = core::FluentIconGlyph::Folder;
+        folder_it.on_invoke = [weak_self]() {
+            if (auto locked = weak_self.lock()) {
+                static_cast<FileListViewport*>(locked.get())->CreateNewFolderInCurrentDirectory();
+            }
+        };
+        return {std::move(folder_it)};
+    }
+    if (context_menu_host_ == nullptr) {
         return {};
     }
     std::wstring dir = os::FileSystemUtils::StripExtendedLengthPrefix(snapshot_->folder_path);
@@ -4775,6 +5409,38 @@ void FileListViewport::CopySelectedToClipboard(bool is_cut) {
                shell_view::IsUncShareRootPath(p);
     });
     if (!paths.empty()) {
+        if (snapshot_ && snapshot_->is_portable_device_view) {
+            if (is_cut || snapshot_->is_portable_device_root) {
+                return;
+            }
+            const auto alive = alive_token_;
+            auto ev_bus = event_bus_;
+            HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+            auto copy_task = [this, alive, ev_bus, hwnd, paths = std::move(paths)]() {
+                const std::vector<std::wstring> staged =
+                    shell_view::PortableDeviceManager::ExtractVirtualPathsToTempStage(paths);
+                if (staged.empty() || !alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                auto post_fn = [this, alive, hwnd, staged]() {
+                    if (!alive || !alive->load(std::memory_order_acquire) || file_op_engine_ == nullptr) {
+                        return;
+                    }
+                    const HWND valid_hwnd = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                    (void)file_op_engine_->WriteFilesToClipboard(staged, false, valid_hwnd);
+                    Invalidate();
+                };
+                if (ev_bus != nullptr) {
+                    ev_bus->PostCallbackToMainThread(std::move(post_fn));
+                }
+            };
+            if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+                thread_pool_->SubmitMta(std::move(copy_task));
+            } else {
+                std::thread(std::move(copy_task)).detach();
+            }
+            return;
+        }
         if (snapshot_ && snapshot_->is_zip_archive_view) {
             const std::vector<std::wstring> staged =
                 ZipArchiveReader::ExtractVirtualPathsToTempStage(paths);
@@ -4797,6 +5463,61 @@ void FileListViewport::CopySelectedToClipboard(bool is_cut) {
 void FileListViewport::PasteFromClipboardIntoCurrentDirectory() {
     if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
         file_op_engine_ == nullptr) {
+        return;
+    }
+    if (snapshot_->is_portable_device_view) {
+        if (snapshot_->is_portable_device_root) {
+            return;
+        }
+        std::vector<std::wstring> local_paths;
+        HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+        if (::OpenClipboard(hwnd) != FALSE) {
+            if (HANDLE hDrop = ::GetClipboardData(CF_HDROP); hDrop != nullptr) {
+                const HDROP drop = static_cast<HDROP>(hDrop);
+                const UINT file_count = ::DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+                local_paths.reserve(file_count);
+                for (UINT i = 0; i < file_count; ++i) {
+                    const UINT len = ::DragQueryFileW(drop, i, nullptr, 0);
+                    if (len == 0) continue;
+                    std::wstring p(len + 1, L'\0');
+                    const UINT copied = ::DragQueryFileW(drop, i, p.data(), len + 1);
+                    if (copied > 0) {
+                        p.resize(copied);
+                        if (!shell_view::PortableDeviceManager::IsPortableDevicePath(p)) {
+                            local_paths.push_back(std::move(p));
+                        }
+                    }
+                }
+            }
+            ::CloseClipboard();
+        }
+        if (local_paths.empty()) {
+            return;
+        }
+        const std::wstring dest_dir = snapshot_->folder_path;
+        const auto alive = alive_token_;
+        auto ev_bus = event_bus_;
+        auto upload_task = [this, alive, ev_bus, local_paths = std::move(local_paths), dest_dir]() {
+            const auto res =
+                shell_view::PortableDeviceManager::UploadLocalPathsToDirectory(local_paths, dest_dir);
+            if (!alive || !alive->load(std::memory_order_acquire)) {
+                return;
+            }
+            if (res.items_processed > 0 && ev_bus != nullptr) {
+                ev_bus->PostCallbackToMainThread([this, alive, dest_dir]() {
+                    if (alive && alive->load(std::memory_order_acquire) &&
+                        snapshot_ && shell_view::ArePathsEqualCaseAware(snapshot_->folder_path, dest_dir) &&
+                        on_refresh_requested_) {
+                        on_refresh_requested_();
+                    }
+                });
+            }
+        };
+        if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+            thread_pool_->SubmitMta(std::move(upload_task));
+        } else {
+            std::thread(std::move(upload_task)).detach();
+        }
         return;
     }
     std::wstring dir = snapshot_->folder_path;
@@ -4850,12 +5571,53 @@ void FileListViewport::CopyCurrentFolderPathAsQuotedText() {
 }
 
 void FileListViewport::DeleteSelectedItems(bool permanent) {
-    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
-        file_op_engine_ == nullptr) {
+    if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume) {
         return;
     }
     const auto paths = GetSelectedPaths();
     if (paths.empty()) {
+        return;
+    }
+    if (snapshot_->is_portable_device_view) {
+        if (snapshot_->is_portable_device_root) {
+            return;
+        }
+        const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+        HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
+        const std::wstring title = is_en ? L"Delete from portable device" : ZhUiC(L"从便携设备删除");
+        const std::wstring prompt = is_en
+            ? (paths.size() == 1
+                   ? L"Are you sure you want to permanently delete this item from the device?"
+                   : (L"Are you sure you want to permanently delete these " + std::to_wstring(paths.size()) + L" items from the device?"))
+            : (paths.size() == 1
+                   ? std::wstring(ZhUiC(L"确定要从便携设备永久删除此项吗？此操作无法撤消。"))
+                   : (std::wstring(ZhUiC(L"确定要从便携设备永久删除这 ")) + std::to_wstring(paths.size()) + std::wstring(ZhUiC(L" 项吗？此操作无法撤消。"))));
+        if (::MessageBoxW(hwnd, prompt.c_str(), title.c_str(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+        const std::wstring origin_dir = snapshot_->folder_path;
+        const auto alive = alive_token_;
+        auto ev_bus = event_bus_;
+        auto del_task = [this, alive, ev_bus, origin_dir, paths]() {
+            const auto res = shell_view::PortableDeviceManager::DeleteObjects(paths);
+            if (res.items_processed > 0 && alive && alive->load(std::memory_order_acquire) && ev_bus != nullptr) {
+                ev_bus->PostCallbackToMainThread([this, alive, origin_dir]() {
+                    if (alive && alive->load(std::memory_order_acquire) &&
+                        snapshot_ && shell_view::ArePathsEqualCaseAware(snapshot_->folder_path, origin_dir) &&
+                        on_refresh_requested_) {
+                        on_refresh_requested_();
+                    }
+                });
+            }
+        };
+        if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+            thread_pool_->SubmitMta(std::move(del_task));
+        } else {
+            std::thread(std::move(del_task)).detach();
+        }
+        return;
+    }
+    if (file_op_engine_ == nullptr) {
         return;
     }
     // Synchronously unload IPreviewHandler file lock BEFORE deleting!
@@ -4892,6 +5654,8 @@ void FileListViewport::DeleteSelectedItems(bool permanent) {
                     next_snap->is_search_result = true;
                     next_snap->is_downloads_root = snapshot_->is_downloads_root;
                     next_snap->is_zip_archive_view = snapshot_->is_zip_archive_view;
+                    next_snap->is_portable_device_view = snapshot_->is_portable_device_view;
+                    next_snap->is_portable_device_root = snapshot_->is_portable_device_root;
                     next_snap->is_read_only_volume = snapshot_->is_read_only_volume;
                     next_snap->is_cloud_sync_scope = snapshot_->is_cloud_sync_scope;
                     next_snap->cloud_sync_provider_name = snapshot_->cloud_sync_provider_name;
@@ -4924,7 +5688,7 @@ void FileListViewport::DeleteSelectedItems(bool permanent) {
 }
 
 void FileListViewport::ShowPropertiesForSelectedOrFolder() {
-    if (file_op_engine_ == nullptr || !snapshot_) {
+    if (file_op_engine_ == nullptr || !snapshot_ || snapshot_->is_portable_device_view) {
         return;
     }
     HWND hwnd = GetHost() ? GetHost()->GetHwnd() : nullptr;
@@ -4934,12 +5698,14 @@ void FileListViewport::ShowPropertiesForSelectedOrFolder() {
         if (dir == shell_view::kVirtualPathDesktop && desktop_model_ != nullptr) {
             dir = desktop_model_->GetPersonalDesktopPath().wstring();
         }
-        if (!dir.empty() && !shell_view::IsUncHostRootPath(dir)) {
+        if (!dir.empty() && !shell_view::IsUncHostRootPath(dir) &&
+            !shell_view::PortableDeviceManager::IsPortableDevicePath(dir)) {
             paths.push_back(std::move(dir));
         }
     }
     std::erase_if(paths, [](const std::wstring& p) {
-        return shell_view::IsUncHostRootPath(p);
+        return shell_view::IsUncHostRootPath(p) ||
+               shell_view::PortableDeviceManager::IsPortableDevicePath(p);
     });
     if (!paths.empty()) {
         file_op_engine_->ShowNativePropertiesDialogAsync(std::move(paths), hwnd);
@@ -5072,7 +5838,7 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         if (GetHost() != nullptr && GetHost()->GetHwnd() != nullptr && snapshot_) {
             const uint32_t dpi = GetHost()->GetDpi();
             std::optional<size_t> target_idx;
-            PointF target_local_pt{24.0f, (view_mode_ == FileExplorerViewMode::Details) ? (kDetailsHeaderHeightDip + 16.0f) : 24.0f};
+            PointF target_local_pt{24.0f, IsEffectiveDetailsView() ? (kDetailsHeaderHeightDip + 16.0f) : 24.0f};
             if (!selected_id_hashes_.empty()) {
                 if (focused_display_index_.has_value() &&
                     *focused_display_index_ < snapshot_->GetVisibleCount() &&
@@ -5149,6 +5915,28 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
                                 item.path, dir_disp == SidebarOpenDisposition::NewWindow);
                         } else if (on_navigate_folder_) {
                             on_navigate_folder_(item.path, dir_disp);
+                        }
+                    } else if (snapshot_ && snapshot_->is_portable_device_view) {
+                        const auto sort_field = ToLauncherSortField(snapshot_->sort_field);
+                        const bool sort_asc = snapshot_->sort_ascending;
+                        std::wstring wpd_path = item.path;
+                        auto open_task = [wpd_path = std::move(wpd_path), sort_field, sort_asc]() {
+                            const std::wstring extracted =
+                                shell_view::PortableDeviceManager::ExtractVirtualFileToTemp(wpd_path);
+                            if (!extracted.empty()) {
+                                os::LaunchRequest req{};
+                                req.target = extracted;
+                                req.working_dir = std::filesystem::path(extracted).parent_path().wstring();
+                                req.kind = os::LaunchTargetKind::Win32App;
+                                req.folder_sort_field = sort_field;
+                                req.folder_sort_ascending = sort_asc;
+                                os::ProcessLauncher::LaunchAsync(std::move(req));
+                            }
+                        };
+                        if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
+                            thread_pool_->SubmitMta(std::move(open_task));
+                        } else {
+                            std::thread(std::move(open_task)).detach();
                         }
                     } else if (snapshot_ && snapshot_->is_zip_archive_view) {
                         if (const auto sp = ZipArchiveReader::SplitZipVirtualPath(item.path);
@@ -5305,7 +6093,7 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         NotifySelectionChanged();
         const size_t new_sel_count = selected_id_hashes_.size();
         const bool sole_border_changed =
-            (view_mode_ == FileExplorerViewMode::Details) &&
+            IsEffectiveDetailsView() &&
             ((prev_sel_count == 1 && new_sel_count > 1) ||
              (prev_sel_count > 1 && new_sel_count == 1));
         const bool scroll_changed =
@@ -5322,7 +6110,7 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
     }
 
     // Details mode horizontal scroll with Left/Right when columns overflow horizontally
-    if (!alt && !ctrl && !shift && view_mode_ == FileExplorerViewMode::Details &&
+    if (!alt && !ctrl && !shift && IsEffectiveDetailsView() &&
         (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT) &&
         h_scrollbar_ && h_scrollbar_->IsVisible()) {
         const float max_h = h_scrollbar_->GetMaxScrollOffset();
@@ -5337,8 +6125,8 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
         }
     }
 
-    // Arrow key navigation within list/grid (supports 2D Left/Right/Up/Down in Icon Grid views!)
-    const bool is_grid = (view_mode_ != FileExplorerViewMode::Details);
+    // Arrow key navigation within list/grid (supports 2D Left/Right/Up/Down in Icon Grid & Storage Tile views!)
+    const bool is_grid = !IsEffectiveDetailsView();
     if (!alt && snapshot_ && snapshot_->GetVisibleCount() > 0 &&
         (event.virtual_key == VK_UP || event.virtual_key == VK_DOWN ||
          (is_grid && (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT)) ||
@@ -5360,7 +6148,7 @@ void FileListViewport::OnKeyDown(ui::KeyEvent& event) {
 
         size_t row_step = 1;
         if (is_grid && viewport_) {
-            const ui::GridParams gp = MakeGridParamsForMode(view_mode_);
+            const ui::GridParams gp = GetActiveGridParams();
             const float avail_w =
                 (std::max)(gp.cell_width_dip, viewport_->GetViewportContentLocalRect().Width() - 8.0f);
             const float stride = (std::max)(1.0f, gp.cell_width_dip + gp.column_gap_dip);
@@ -5565,6 +6353,7 @@ shell_view::DropTargetHitResult FileListViewport::HitTestOleDropTarget(
         shell_view::IsLinuxWslRootPath(snapshot_->folder_path) ||
         shell_view::IsUncHostRootPath(snapshot_->folder_path);
     if (snapshot_->is_zip_archive_view ||
+        snapshot_->is_portable_device_view ||
         (snapshot_->is_read_only_volume && !is_virtual_share_container)) {
         SetDropHighlightedIndex(std::nullopt);
         return res;

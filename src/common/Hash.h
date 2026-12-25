@@ -152,7 +152,159 @@ struct WslPathSplitView {
     return true;
 }
 
+struct WpdPathSplitView {
+    std::wstring_view device_token;
+    std::wstring_view subpath;
+    size_t token_end_offset = 0;
+    size_t subpath_start_offset = 0;
+};
+
+// Zero-allocation constexpr parser for WPD portable device virtual paths:
+//   wpd:\<device_token>  or  wpd:\<device_token>\<storage>\<subpath>
+[[nodiscard]] constexpr bool TrySplitWpdPathView(
+    std::wstring_view path,
+    WpdPathSplitView& out) noexcept {
+    out = {};
+    if (path.size() < 6 ||
+        (path[0] != L'w' && path[0] != L'W') ||
+        !EqualsAsciiIgnoreCaseW(path.substr(0, 4), L"wpd:") ||
+        !IsPathSepW(path[4])) {
+        return false;
+    }
+
+    size_t pos = 5;
+    while (pos < path.size() && IsPathSepW(path[pos])) {
+        ++pos;
+    }
+    if (pos >= path.size()) {
+        return false;
+    }
+
+    const size_t token_start = pos;
+    while (pos < path.size() && !IsPathSepW(path[pos])) {
+        ++pos;
+    }
+    out.device_token = path.substr(token_start, pos - token_start);
+    out.token_end_offset = pos;
+    if (out.device_token.empty()) {
+        return false;
+    }
+
+    while (pos < path.size() && IsPathSepW(path[pos])) {
+        ++pos;
+    }
+    size_t sub_end = path.size();
+    while (sub_end > pos && IsPathSepW(path[sub_end - 1])) {
+        --sub_end;
+    }
+    out.subpath_start_offset = pos;
+    if (sub_end > pos) {
+        out.subpath = path.substr(pos, sub_end - pos);
+    }
+    return true;
+}
+
 } // namespace detail
+
+// Checks whether a path is a WPD portable device virtual path ("wpd:\<token>...").
+[[nodiscard]] constexpr bool IsWpdPathView(std::wstring_view path) noexcept {
+    detail::WpdPathSplitView split{};
+    return detail::TrySplitWpdPathView(path, split);
+}
+
+// WPD-aware equality for portable device virtual paths:
+// - Scheme ("wpd:\") and device token are ASCII case-insensitive.
+// - Storage & subpath components are strictly case-sensitive (Android/Linux MTP/PTP semantics).
+[[nodiscard]] constexpr bool AreWpdNormalizedPathsEqual(
+    std::wstring_view a,
+    std::wstring_view b) noexcept {
+    detail::WpdPathSplitView sa{};
+    detail::WpdPathSplitView sb{};
+    if (!detail::TrySplitWpdPathView(a, sa) || !detail::TrySplitWpdPathView(b, sb)) {
+        return false;
+    }
+    if (!detail::EqualsAsciiIgnoreCaseW(sa.device_token, sb.device_token)) {
+        return false;
+    }
+    size_t ia = 0;
+    size_t ib = 0;
+    while (ia < sa.subpath.size() && ib < sb.subpath.size()) {
+        const bool sep_a = detail::IsPathSepW(sa.subpath[ia]);
+        const bool sep_b = detail::IsPathSepW(sb.subpath[ib]);
+        if (sep_a != sep_b) {
+            return false;
+        }
+        if (sep_a) {
+            while (ia < sa.subpath.size() && detail::IsPathSepW(sa.subpath[ia])) {
+                ++ia;
+            }
+            while (ib < sb.subpath.size() && detail::IsPathSepW(sb.subpath[ib])) {
+                ++ib;
+            }
+        } else {
+            if (sa.subpath[ia] != sb.subpath[ib]) {
+                return false;
+            }
+            ++ia;
+            ++ib;
+        }
+    }
+    return ia == sa.subpath.size() && ib == sb.subpath.size();
+}
+
+// WPD-aware equal-or-descendant check for portable device virtual paths.
+[[nodiscard]] constexpr bool IsWpdPathEqualOrDescendant(
+    std::wstring_view candidate,
+    std::wstring_view ancestor,
+    size_t* out_matched_prefix_len = nullptr) noexcept {
+    detail::WpdPathSplitView sc{};
+    detail::WpdPathSplitView sa{};
+    if (!detail::TrySplitWpdPathView(candidate, sc) || !detail::TrySplitWpdPathView(ancestor, sa)) {
+        return false;
+    }
+    if (!detail::EqualsAsciiIgnoreCaseW(sc.device_token, sa.device_token)) {
+        return false;
+    }
+    if (sa.subpath.empty()) {
+        if (out_matched_prefix_len != nullptr) {
+            *out_matched_prefix_len = sc.token_end_offset;
+        }
+        return true;
+    }
+    size_t ic = 0;
+    size_t ia = 0;
+    while (ia < sa.subpath.size()) {
+        if (ic >= sc.subpath.size()) {
+            return false;
+        }
+        const bool sep_a = detail::IsPathSepW(sa.subpath[ia]);
+        const bool sep_c = detail::IsPathSepW(sc.subpath[ic]);
+        if (sep_a != sep_c) {
+            return false;
+        }
+        if (sep_a) {
+            while (ia < sa.subpath.size() && detail::IsPathSepW(sa.subpath[ia])) {
+                ++ia;
+            }
+            while (ic < sc.subpath.size() && detail::IsPathSepW(sc.subpath[ic])) {
+                ++ic;
+            }
+        } else {
+            if (sc.subpath[ic] != sa.subpath[ia]) {
+                return false;
+            }
+            ++ic;
+            ++ia;
+        }
+    }
+    if (ic < sc.subpath.size() && !detail::IsPathSepW(sc.subpath[ic])) {
+        return false;
+    }
+    if (out_matched_prefix_len != nullptr) {
+        *out_matched_prefix_len = sc.subpath_start_offset + ic;
+    }
+    return true;
+}
 
 // Checks whether a path is a WSL Plan 9 UNC path ("\\wsl.localhost\..." / "\\wsl$\..." / "\\?\UNC\wsl...").
 [[nodiscard]] constexpr bool IsWslUncPathView(std::wstring_view path) noexcept {
@@ -286,6 +438,34 @@ struct WslPathSplitView {
             detail::FeedFnv1aWChar(hash, L'\\');
             bool prev_sep = false;
             for (const wchar_t wch : wsl.subpath) {
+                if (detail::IsPathSepW(wch)) {
+                    if (!prev_sep) {
+                        detail::FeedFnv1aWChar(hash, L'\\');
+                        prev_sep = true;
+                    }
+                } else {
+                    detail::FeedFnv1aWChar(hash, wch);
+                    prev_sep = false;
+                }
+            }
+        }
+        return hash;
+    }
+
+    detail::WpdPathSplitView wpd{};
+    if (detail::TrySplitWpdPathView(path, wpd)) {
+        uint64_t hash = seed;
+        constexpr std::wstring_view kCanonWpdPrefix = L"wpd:\\";
+        for (const wchar_t wch : kCanonWpdPrefix) {
+            detail::FeedFnv1aWChar(hash, wch);
+        }
+        for (const wchar_t wch : wpd.device_token) {
+            detail::FeedFnv1aWChar(hash, detail::ToLowerAsciiCharW(wch));
+        }
+        if (!wpd.subpath.empty()) {
+            detail::FeedFnv1aWChar(hash, L'\\');
+            bool prev_sep = false;
+            for (const wchar_t wch : wpd.subpath) {
                 if (detail::IsPathSepW(wch)) {
                     if (!prev_sep) {
                         detail::FeedFnv1aWChar(hash, L'\\');

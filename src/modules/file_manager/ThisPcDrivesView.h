@@ -14,6 +14,7 @@
 #include "shell_view/NativeContextMenuHost.h"
 #include "shell_view/OleDragDropEngine.h"
 #include "shell_view/ThisPcNamespaceManager.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "modules/file_manager/FileListViewport.h"
 #include "modules/file_manager/NavigationSidebarView.h"
 
@@ -68,6 +69,11 @@ struct DriveTileEntry {
     std::wstring open_exe_path;
     std::wstring open_arguments;
 
+    // Standard WPD (MTP / PTP) portable device entry metadata
+    bool is_portable_device = false;
+    std::wstring portable_device_token;
+    uint32_t portable_device_type = 0;
+
     RectF card_rect_local{};
     RectF eject_btn_rect_local{};
 };
@@ -119,6 +125,7 @@ public:
     // capacity/BitLocker queries with independent timeout protection on the MTA pool.
     void RefreshDrivesAsync();
     void RefreshNamespaceEntriesFromCache();
+    void RefreshPortableDevicesFromCache();
     void RefreshQuickFolders();
     void SetShowQuickAccessSection(bool show);
 
@@ -276,6 +283,7 @@ private:
     core::EventBus::ScopedSubscription drive_label_sub_;
     core::EventBus::ScopedSubscription pinned_changed_sub_;
     core::EventBus::ScopedSubscription namespace_changed_sub_;
+    core::EventBus::ScopedSubscription portable_devices_changed_sub_;
 
     std::atomic<uint64_t> refresh_generation_{0};
     std::vector<QuickFolderTileEntry> quick_folders_;

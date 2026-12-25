@@ -14,6 +14,7 @@
 #include "shell_view/FileOperationEngine.h"
 #include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/NativeContextMenuHost.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include <cwctype>
 #include <dbt.h>
@@ -1128,6 +1129,37 @@ bool FileExplorerWindow::InitializeAndShow(
                 RenderFrame();
             });
 
+        portable_devices_changed_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ShellPortableDevicesChangedEvent>(
+            [this, alive](const events::ShellPortableDevicesChangedEvent& ev) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (tab_bar_) {
+                    for (const auto& tok : ev.changed_device_tokens) {
+                        if (!shell_view::PortableDeviceManager::FindCachedByToken(tok).has_value()) {
+                            (void)tab_bar_->EvacuateTabsOnPortableDevice(tok);
+                        }
+                    }
+                    if (const ExplorerTabState* active_tab = tab_bar_->GetActiveTab()) {
+                        shell_view::PortableDeviceParsedPath parsed{};
+                        if (shell_view::PortableDeviceManager::TryParsePath(active_tab->current_path, parsed)) {
+                            if (!shell_view::PortableDeviceManager::FindCachedByToken(parsed.device_token).has_value()) {
+                                (void)tab_bar_->EvacuateTabsOnPortableDevice(parsed.device_token);
+                            } else if (parsed.is_device_root) {
+                                // Device may have just switched from charge-only to MTP file transfer: refresh storages.
+                                RefreshActiveView();
+                            }
+                        }
+                    }
+                    tab_bar_->RefreshTabTitles();
+                }
+                if (nav_sidebar_) {
+                    nav_sidebar_->RefreshSidebarEntries();
+                }
+                SyncCommandBarState();
+                RenderFrame();
+            });
+
         drive_label_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ShellDriveLabelChangedEvent>(
             [this, alive](const events::ShellDriveLabelChangedEvent& ev) {
                 if (!alive || !alive->load(std::memory_order_acquire)) {
@@ -1221,6 +1253,7 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
     drive_topology_sub_.Reset();
     drive_label_sub_.Reset();
     namespace_changed_sub_.Reset();
+    portable_devices_changed_sub_.Reset();
 
     if (state_store_ != nullptr && state_dirty_listener_id_ != 0) {
         state_store_->RemoveDirtyListener(state_dirty_listener_id_);
@@ -1851,6 +1884,15 @@ void FileExplorerWindow::BuildUiTree() {
         }
 
         if (st.location_kind == ExplorerLocationKind::ThisPc) {
+            if (shell_view::PortableDeviceManager::IsPortableDeviceRootPath(st.current_path)) {
+                ui::PopupMenuItem ref_it{};
+                ref_it.label = en ? L"Refresh" : ZhUiC(L"刷新");
+                ref_it.shortcut_hint = L"F5";
+                ref_it.icon = FluentIconGlyph::Refresh;
+                ref_it.on_invoke = [this]() { RefreshActiveView(); };
+                items.push_back(std::move(ref_it));
+                return items;
+            }
             const bool is_unc_host = shell_view::IsUncHostRootPath(st.current_path);
             if (is_unc_host) {
                 std::vector<std::wstring> selected_paths;
@@ -2005,7 +2047,9 @@ void FileExplorerWindow::BuildUiTree() {
         }
 
         const bool is_normal_physical =
-            (st.location_kind == ExplorerLocationKind::NormalFolder) && !st.is_zip_archive;
+            (st.location_kind == ExplorerLocationKind::NormalFolder) &&
+            !st.is_zip_archive &&
+            !shell_view::PortableDeviceManager::IsPortableDevicePath(st.current_path);
         const std::vector<std::wstring> selected_paths =
             (file_list_viewport_ && file_list_viewport_->IsVisible() && st.selected_count > 0)
                 ? file_list_viewport_->GetSelectedPaths()
@@ -2047,7 +2091,8 @@ void FileExplorerWindow::BuildUiTree() {
                     items.push_back(std::move(*ext_all));
                 }
             }
-        } else if (!selected_paths.empty()) {
+        } else if (!selected_paths.empty() &&
+                   !shell_view::PortableDeviceManager::IsPortableDevicePath(st.current_path)) {
             std::vector<ui::PopupMenuItem> archive_items;
             if (selected_paths.size() == 1) {
                 if (auto ext_all = shell_view::NativeContextMenuHost::BuildExtractAllMenuItem(
@@ -2102,6 +2147,7 @@ void FileExplorerWindow::BuildUiTree() {
                         pin_target_dir = std::move(canonical_share);
                     } else if (!clean_sel.empty() && !clean_sel.starts_with(L"shell:") &&
                                !clean_sel.starts_with(L"::{") &&
+                               !shell_view::PortableDeviceManager::IsPortableDevicePath(clean_sel) &&
                                !shell_view::IsLinuxWslRootPath(clean_sel)) {
                         const DWORD attrs = ::GetFileAttributesW(
                             os::FileSystemUtils::ToExtendedLengthPath(clean_sel).c_str());
@@ -2174,14 +2220,16 @@ void FileExplorerWindow::BuildUiTree() {
             }
         }
 
-        push_sep_if_needed();
-        {
-            ui::PopupMenuItem prop_it{};
-            prop_it.label = en ? L"Properties" : ZhUiC(L"属性");
-            prop_it.shortcut_hint = L"Alt+Enter";
-            prop_it.icon = FluentIconGlyph::Properties;
-            prop_it.on_invoke = [this]() { ShowPropertiesForActiveView(); };
-            items.push_back(std::move(prop_it));
+        if (!st.is_portable_device) {
+            push_sep_if_needed();
+            {
+                ui::PopupMenuItem prop_it{};
+                prop_it.label = en ? L"Properties" : ZhUiC(L"属性");
+                prop_it.shortcut_hint = L"Alt+Enter";
+                prop_it.icon = FluentIconGlyph::Properties;
+                prop_it.on_invoke = [this]() { ShowPropertiesForActiveView(); };
+                items.push_back(std::move(prop_it));
+            }
         }
 
         return items;
@@ -2736,6 +2784,10 @@ void FileExplorerWindow::HandleAddressBarSubmit(const std::wstring& target_path)
         post_navigate(shell_view::CanonicalizeUncHostRootPath(target_path));
         return;
     }
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(target_path)) {
+        post_navigate(shell_view::PortableDeviceManager::CanonicalizePath(target_path));
+        return;
+    }
 
     auto work = [alive,
                  path = target_path,
@@ -3209,19 +3261,32 @@ void FileExplorerWindow::SyncCommandBarState() {
         (snap && snap->is_search_result) && !(custom_center_view_ && custom_center_view_->IsVisible());
     const bool is_zip =
         (snap && snap->is_zip_archive_view) && !(custom_center_view_ && custom_center_view_->IsVisible());
+    const bool is_wpd =
+        (snap && snap->is_portable_device_view) && !(custom_center_view_ && custom_center_view_->IsVisible());
     const ExplorerLocationKind loc =
         ExplorerCommandBar::ClassifyLocationPath(current_path, is_search);
+
+    const bool show_status_view_btns =
+        (loc == ExplorerLocationKind::NormalFolder ||
+         loc == ExplorerLocationKind::SearchResults);
+    if (btn_status_details_view_ && btn_status_details_view_->IsVisible() != show_status_view_btns) {
+        btn_status_details_view_->SetVisible(show_status_view_btns);
+    }
+    if (btn_status_grid_view_ && btn_status_grid_view_->IsVisible() != show_status_view_btns) {
+        btn_status_grid_view_->SetVisible(show_status_view_btns);
+    }
 
     ExplorerCommandBarState st{};
     const bool is_read_only =
         (loc == ExplorerLocationKind::NormalFolder && !is_zip &&
          ((snap && snap->is_read_only_volume) ||
-          os::DriveStorageUtils::IsPathOnReadOnlyVolume(current_path)));
+          (!is_wpd && os::DriveStorageUtils::IsPathOnReadOnlyVolume(current_path))));
     st.location_kind = loc;
     st.current_path = current_path;
     st.total_items = latest_selection_summary_.total_items;
     st.selected_count = latest_selection_summary_.selected_count;
     st.is_zip_archive = is_zip;
+    st.is_portable_device = is_wpd;
     st.is_read_only_volume = is_read_only;
     st.is_cloud_sync_scope = (snap && snap->is_cloud_sync_scope && !is_zip);
     st.show_command_bar = show_command_bar_;
@@ -3272,7 +3337,7 @@ void FileExplorerWindow::SyncCommandBarState() {
         st.can_rename = (st.selected_count == 1) && !is_zip && !is_read_only;
         st.can_paste = (loc == ExplorerLocationKind::NormalFolder) && !is_zip && !is_read_only &&
                        shell_view::FileOperationEngine::CanPasteFilesFromClipboard();
-        if (!is_zip &&
+        if (!is_zip && !is_wpd &&
             st.selected_count == 1 &&
             !latest_selection_summary_.single_selected_is_directory &&
             !latest_selection_summary_.single_selected_path.empty() &&
@@ -4306,6 +4371,10 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
             }
 
             if (wparam == 0x8000 || wparam == 0x8004 || wparam == 0x0007) {
+                if (host_ctx_.threadPool && host_ctx_.eventBus) {
+                    shell_view::PortableDeviceManager::RefreshAsync(
+                        host_ctx_.threadPool, host_ctx_.eventBus, nullptr, true);
+                }
                 if (wparam == 0x8004 && tab_bar_) {
                     const DWORD present_mask = ::GetLogicalDrives();
                     for (int i = 0; i < 26; ++i) {

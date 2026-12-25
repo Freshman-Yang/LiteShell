@@ -156,6 +156,9 @@ public:
     // and drops its cached snapshot so directory handles on that drive can be released.
     bool EvacuateTabsOnDrive(wchar_t drive_letter);
 
+    // Retreats any tab currently located on the specified disconnected WPD portable device back to "This PC".
+    bool EvacuateTabsOnPortableDevice(std::wstring_view device_token);
+
     // Refreshes tab titles (e.g., after background drive volume label cache finishes updating).
     void RefreshTabTitles();
 

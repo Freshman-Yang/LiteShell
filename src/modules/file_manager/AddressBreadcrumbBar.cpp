@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/AddressBreadcrumbBar.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "modules/file_manager/TabBarController.h"
 #include "modules/file_manager/ZipArchiveReader.h"
@@ -60,6 +61,7 @@ namespace {
 
     std::wstring work_dir = os::FileSystemUtils::StripExtendedLengthPrefix(current_path);
     if (work_dir.empty() || work_dir.starts_with(L"shell:") || work_dir.starts_with(L"::{") ||
+        shell_view::PortableDeviceManager::IsPortableDevicePath(work_dir) ||
         shell_view::IsLinuxWslRootPath(work_dir) ||
         shell_view::IsUncHostRootPath(work_dir)) {
         return os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%");
@@ -194,7 +196,8 @@ namespace {
         }
     }
     if (EqualsCaseInsensitiveAsciiW(scheme, L"shell") ||
-        EqualsCaseInsensitiveAsciiW(scheme, L"file")) {
+        EqualsCaseInsensitiveAsciiW(scheme, L"file") ||
+        EqualsCaseInsensitiveAsciiW(scheme, L"wpd")) {
         return false;
     }
     if (colon + 2 < path.size() && path[colon + 1] == L'/' && path[colon + 2] == L'/') {
@@ -221,7 +224,8 @@ namespace {
         return os::ProcessLauncher::ExpandEnvStrings(L"%USERPROFILE%\\Desktop");
     }
     std::wstring base = os::FileSystemUtils::StripExtendedLengthPrefix(current_path);
-    if (base.empty() || base.starts_with(L"shell:") || base.starts_with(L"::{")) {
+    if (base.empty() || base.starts_with(L"shell:") || base.starts_with(L"::{") ||
+        shell_view::PortableDeviceManager::IsPortableDevicePath(base)) {
         return {};
     }
     return base;
@@ -1264,6 +1268,36 @@ std::vector<BreadcrumbSegment> AddressBreadcrumbBar::BuildBreadcrumbSegments(
         return out;
     }
 
+    // Standard WPD (MTP / PTP) portable device path:
+    // "wpd:\<token>\Internal Storage\DCIM" -> "This PC > vivo X200 Ultra > Internal Storage > DCIM"
+    if (shell_view::PortableDeviceParsedPath wpd_parsed{};
+        shell_view::PortableDeviceManager::TryParsePath(stripped, wpd_parsed)) {
+        out.push_back(root_seg);
+
+        const std::wstring dev_root =
+            shell_view::PortableDeviceManager::BuildDeviceRootPath(wpd_parsed.device_token);
+        BreadcrumbSegment dev_seg{};
+        dev_seg.label = shell_view::PortableDeviceManager::GetLeafDisplayName(dev_root);
+        dev_seg.target_path = dev_root;
+        dev_seg.has_chevron = true;
+        out.push_back(std::move(dev_seg));
+
+        std::wstring accum = dev_root;
+        for (const auto& part : wpd_parsed.segments) {
+            if (!part.empty()) {
+                accum.push_back(L'\\');
+                accum.append(part);
+
+                BreadcrumbSegment folder_seg{};
+                folder_seg.label = part;
+                folder_seg.target_path = accum;
+                folder_seg.has_chevron = true;
+                out.push_back(std::move(folder_seg));
+            }
+        }
+        return out;
+    }
+
     // Physical drive path (e.g. "C:\Users\Downloads")
     if (stripped.size() >= 2 && stripped[1] == L':') {
         out.push_back(root_seg);
@@ -1458,6 +1492,7 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
                                     QuoteWin32CommandLineArg(wsl_posix, true);
                 } else if (!shell_view::IsLinuxWslRootPath(current_path_) &&
                            !shell_view::IsUncHostRootPath(current_path_) &&
+                           !shell_view::PortableDeviceManager::IsPortableDevicePath(current_path_) &&
                            !work_dir.empty() && !work_dir.starts_with(L"\\\\")) {
                     req.arguments = L"wsl.exe --cd \"" + EscapeForWindowsTerminalArg(work_dir) + L"\"";
                 } else {
@@ -1471,6 +1506,7 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
                                     QuoteWin32CommandLineArg(wsl_posix, false);
                 } else if (!shell_view::IsLinuxWslRootPath(current_path_) &&
                            !shell_view::IsUncHostRootPath(current_path_) &&
+                           !shell_view::PortableDeviceManager::IsPortableDevicePath(current_path_) &&
                            !work_dir.empty() && !work_dir.starts_with(L"\\\\")) {
                     std::wstring cd_dir = work_dir;
                     if (cd_dir.ends_with(L'\\')) {
@@ -1673,7 +1709,9 @@ void AddressBreadcrumbBar::CommitAddressInput(const std::wstring& raw_input) {
     }
 
     // 6. Normalize separators, resolve relative paths against current folder, and collapse '.'/'..'
-    if (!expanded.starts_with(L"shell:") && !expanded.starts_with(L"::{")) {
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(expanded)) {
+        expanded = shell_view::PortableDeviceManager::CanonicalizePath(expanded);
+    } else if (!expanded.starts_with(L"shell:") && !expanded.starts_with(L"::{")) {
         // Inside WSL, collapse repeated leading POSIX slashes (e.g. "//etc" -> "/etc")
         // unless the user explicitly typed a WSL UNC prefix ("//wsl.localhost/..." or "//wsl$/...").
         if (shell_view::IsLinuxWslPath(current_path_) &&
@@ -1816,6 +1854,7 @@ std::optional<std::wstring> AddressBreadcrumbBar::HitTestBreadcrumbDropTarget(
                 seg.target_path != shell_view::kVirtualPathRecycleBin &&
                 !shell_view::IsLinuxWslRootPath(seg.target_path) &&
                 !shell_view::IsUncHostRootPath(seg.target_path) &&
+                !shell_view::PortableDeviceManager::IsPortableDevicePath(seg.target_path) &&
                 !ZipArchiveReader::SplitZipVirtualPath(seg.target_path).has_value()) {
                 return seg.target_path;
             }

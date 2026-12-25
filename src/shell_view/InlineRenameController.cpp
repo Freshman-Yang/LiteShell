@@ -1,4 +1,5 @@
 #include "shell_view/InlineRenameController.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "common/I18n.h"
 #include "ui/controls/MessageDialogWindow.h"
 
@@ -203,7 +204,12 @@ bool InlineRenameController::BeginRename(
          IsLinuxWslRootPath(target.full_path_or_id) ||
          IsLinuxWslDistroRootPath(target.full_path_or_id) ||
          IsUncHostRootPath(target.full_path_or_id) ||
-         IsUncShareRootPath(target.full_path_or_id))) {
+         IsUncShareRootPath(target.full_path_or_id) ||
+         [&]() {
+             PortableDeviceParsedPath wp{};
+             return PortableDeviceManager::TryParsePath(target.full_path_or_id, wp) &&
+                    (wp.is_device_root || wp.is_storage_root);
+         }())) {
         return false;
     }
 

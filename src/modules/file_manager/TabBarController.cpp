@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "modules/file_manager/TabBarController.h"
 #include "shell_view/ThisPcNamespaceManager.h"
+#include "shell_view/PortableDeviceManager.h"
 #include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
@@ -30,6 +31,9 @@ namespace {
     }
     if (shell_view::IsUncHostRootPath(s)) {
         return shell_view::CanonicalizeUncHostRootPath(s);
+    }
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(s)) {
+        return shell_view::PortableDeviceManager::CanonicalizePath(s);
     }
     if (s.starts_with(L"::{")) {
         return s;
@@ -127,13 +131,26 @@ bool TabBarController::TryDrawSystemPathIcon(
     const bool is_this_pc_ns =
         !is_linux_root &&
         shell_view::ThisPcNamespaceManager::TryParseIconRequestPath(target_path, ns_clsid);
+    std::wstring wpd_icon_req;
+    if (!is_linux_root && !is_this_pc_ns) {
+        std::wstring dev_tok;
+        if (shell_view::PortableDeviceManager::TryParseDeviceIconRequestPath(target_path, dev_tok)) {
+            wpd_icon_req = std::wstring(target_path);
+        } else if (shell_view::PortableDeviceParsedPath parsed{};
+                   shell_view::PortableDeviceManager::TryParsePath(target_path, parsed) &&
+                   parsed.is_device_root) {
+            wpd_icon_req = shell_view::PortableDeviceManager::BuildDeviceIconRequestPath(parsed.device_token);
+        }
+    }
+    const bool is_wpd_dev = !wpd_icon_req.empty();
     shell_view::CloudSyncRootInfo sync_root{};
     const bool is_cloud_root =
         !is_linux_root &&
         !is_this_pc_ns &&
+        !is_wpd_dev &&
         shell_view::CloudSyncRootManager::IsExactSyncRootPath(target_path, &sync_root) &&
         !sync_root.icon_resource.empty();
-    if (!is_linux_root && !is_this_pc_ns && !is_cloud_root) {
+    if (!is_linux_root && !is_this_pc_ns && !is_wpd_dev && !is_cloud_root) {
         return false;
     }
 
@@ -145,6 +162,9 @@ bool TabBarController::TryDrawSystemPathIcon(
         req.item_kind = shell_view::ShellItemKind::VirtualLinux;
     } else if (is_this_pc_ns) {
         req.path_or_aumid = std::wstring(target_path);
+        req.item_kind = shell_view::ShellItemKind::Directory;
+    } else if (is_wpd_dev) {
+        req.path_or_aumid = std::move(wpd_icon_req);
         req.item_kind = shell_view::ShellItemKind::Directory;
     } else {
         req.path_or_aumid = sync_root.root_path;
@@ -226,6 +246,9 @@ std::wstring TabBarController::ResolvePathDisplayTitle(std::wstring_view path) {
     if (shell_view::IsUncHostRootPath(stripped)) {
         return shell_view::CanonicalizeUncHostRootPath(stripped);
     }
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(stripped)) {
+        return shell_view::PortableDeviceManager::GetLeafDisplayName(stripped);
+    }
 
     shell_view::CloudSyncRootInfo sync_root{};
     if (shell_view::CloudSyncRootManager::IsExactSyncRootPath(stripped, &sync_root) &&
@@ -276,6 +299,16 @@ FluentIconGlyph TabBarController::ResolvePathIconGlyph(std::wstring_view path) {
     if (shell_view::IsUncShareRootPath(path)) {
         return FluentIconGlyph::Folder;
     }
+    if (shell_view::PortableDeviceParsedPath wpd_p{};
+        shell_view::PortableDeviceManager::TryParsePath(path, wpd_p)) {
+        if (wpd_p.is_device_root) {
+            return FluentIconGlyph::UsbDrive;
+        }
+        if (wpd_p.is_storage_root) {
+            return FluentIconGlyph::HardDrive;
+        }
+        return FluentIconGlyph::Folder;
+    }
     if (shell_view::CloudSyncRootManager::IsExactSyncRootPath(path)) {
         return FluentIconGlyph::Cloud;
     }
@@ -315,6 +348,9 @@ std::wstring TabBarController::ResolveParentPath(std::wstring_view path) {
     }
     if (std::wstring unc_host; shell_view::TryParseUncShareRootPath(stripped, &unc_host)) {
         return L"\\\\" + unc_host;
+    }
+    if (shell_view::PortableDeviceManager::IsPortableDevicePath(stripped)) {
+        return shell_view::PortableDeviceManager::GetParentPath(stripped);
     }
 
     std::wstring trimmed = stripped;
@@ -919,6 +955,59 @@ bool TabBarController::EvacuateTabsOnDrive(wchar_t drive_letter) {
         });
 
         if (is_on_drive(tab.current_path)) {
+            tab.current_path = std::wstring(shell_view::kVirtualPathThisPc);
+            tab.title = ResolvePathDisplayTitle(tab.current_path);
+            tab.icon_glyph = ResolvePathIconGlyph(tab.current_path);
+            tab.scroll_offset_y_dip = 0.0f;
+            tab.selected_item_paths.clear();
+            tab.focused_item_path.clear();
+            tab.search_query.clear();
+            tab.cached_snapshot.reset();
+            any_evacuated = true;
+            if (i == active_index_) {
+                active_evacuated = true;
+            }
+        }
+    }
+
+    if (active_evacuated) {
+        NotifyActiveTabChanged(false);
+    }
+    if (any_evacuated) {
+        Invalidate();
+    }
+    return any_evacuated;
+}
+
+bool TabBarController::EvacuateTabsOnPortableDevice(std::wstring_view device_token) {
+    if (device_token.empty()) {
+        return false;
+    }
+    std::wstring target_lower;
+    target_lower.reserve(device_token.size());
+    for (wchar_t ch : device_token) {
+        target_lower.push_back(static_cast<wchar_t>(std::towlower(ch)));
+    }
+
+    auto is_on_device = [&target_lower](std::wstring_view path) -> bool {
+        shell_view::PortableDeviceParsedPath parsed{};
+        return shell_view::PortableDeviceManager::TryParsePath(path, parsed) &&
+               parsed.device_token == target_lower;
+    };
+
+    bool active_evacuated = false;
+    bool any_evacuated = false;
+
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        auto& tab = tabs_[i];
+        std::erase_if(tab.back_stack, [&](const NavigationHistoryEntry& e) {
+            return is_on_device(e.path);
+        });
+        std::erase_if(tab.forward_stack, [&](const NavigationHistoryEntry& e) {
+            return is_on_device(e.path);
+        });
+
+        if (is_on_device(tab.current_path)) {
             tab.current_path = std::wstring(shell_view::kVirtualPathThisPc);
             tab.title = ResolvePathDisplayTitle(tab.current_path);
             tab.icon_glyph = ResolvePathIconGlyph(tab.current_path);

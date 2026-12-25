@@ -31,6 +31,7 @@ struct ExplorerCommandBarState {
     bool can_paste = false;
     bool can_rename = false;
     bool is_zip_archive = false;
+    bool is_portable_device = false;
     bool is_read_only_volume = false;
     bool is_cloud_sync_scope = false;
     wchar_t ejectable_drive_letter = 0;
