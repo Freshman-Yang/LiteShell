@@ -137,15 +137,24 @@ struct CloudNavVisibilityOverride {
     bool operator==(const CloudNavVisibilityOverride&) const noexcept = default;
 };
 
+struct ThisPcDriveVisibilityOverride {
+    std::wstring normalized_path; // e.g. L"G:\\"
+    bool visible = true;
+
+    bool operator==(const ThisPcDriveVisibilityOverride&) const noexcept = default;
+};
+
 struct FileManagerPersistentState {
     inline static constexpr size_t kMaxFolderSortOverrides = 64;
     inline static constexpr size_t kMaxCloudNavOverrides = 32;
+    inline static constexpr size_t kMaxThisPcDriveOverrides = 26;
 
     FileManagerWindowState window;
     FileManagerLayoutState layout;
     FileManagerColumnsState columns;
     std::vector<FolderSortOverrideEntry> folder_sorts; // MRU-ordered per-folder sort overrides
     std::vector<CloudNavVisibilityOverride> cloud_nav_overrides; // Explicit per-sync-root nav visibility
+    std::vector<ThisPcDriveVisibilityOverride> this_pc_drive_overrides; // Explicit per-virtual-FS drive visibility
 
     bool operator==(const FileManagerPersistentState&) const noexcept = default;
 };
@@ -191,6 +200,9 @@ public:
     [[nodiscard]] bool IsCloudRootVisibleInNavPane(
         std::wstring_view root_path,
         bool system_default_visible) const;
+    [[nodiscard]] std::optional<bool> GetVirtualDriveThisPcVisibilityOverride(
+        wchar_t drive_letter) const;
+    [[nodiscard]] bool IsVirtualDriveVisibleInThisPc(wchar_t drive_letter) const;
 
     void UpdateWindowState(const FileManagerWindowState& window_state);
     void UpdateLayoutState(const FileManagerLayoutState& layout_state);
@@ -212,6 +224,7 @@ public:
         shell_view::ShellSortField sort_by,
         bool ascending);
     void SetCloudRootNavVisibility(std::wstring_view root_path, bool visible);
+    void SetVirtualDriveThisPcVisibility(wchar_t drive_letter, bool visible);
     void SetDetailsColumnWidths(
         float name_dip,
         float date_dip,

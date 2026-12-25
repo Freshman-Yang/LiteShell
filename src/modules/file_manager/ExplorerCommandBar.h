@@ -119,6 +119,9 @@ public:
     void SetNavPaneDisplayMenuItemsBuilder(MenuItemsBuilderCallback cb) {
         nav_pane_display_menu_builder_ = std::move(cb);
     }
+    void SetThisPcDisplayMenuItemsBuilder(MenuItemsBuilderCallback cb) {
+        this_pc_display_menu_builder_ = std::move(cb);
+    }
     void SetOnNewItemRequested(NewItemCallback cb) { on_new_item_ = std::move(cb); }
     void SetOnCutClicked(SimpleCommandCallback cb) { on_cut_ = std::move(cb); }
     void SetOnCopyClicked(SimpleCommandCallback cb) { on_copy_ = std::move(cb); }
@@ -212,6 +215,7 @@ private:
     MenuItemsBuilderCallback new_menu_builder_;
     MenuItemsBuilderCallback more_menu_builder_;
     MenuItemsBuilderCallback nav_pane_display_menu_builder_;
+    MenuItemsBuilderCallback this_pc_display_menu_builder_;
     NewItemCallback on_new_item_;
     SimpleCommandCallback on_cut_;
     SimpleCommandCallback on_copy_;

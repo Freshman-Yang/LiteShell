@@ -1127,6 +1127,7 @@ void IconExtractionPipeline::InvalidatePath(std::wstring_view path) noexcept {
         }
 
         std::vector<uint64_t> keys_to_evict;
+        const uint64_t inval_seq = path_invalidation_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
         {
             std::lock_guard lock(path_keys_mutex_);
             if (auto it = path_cached_keys_.find(path_hash); it != path_cached_keys_.end()) {
@@ -1134,6 +1135,10 @@ void IconExtractionPipeline::InvalidatePath(std::wstring_view path) noexcept {
                 path_cached_keys_.erase(it);
             }
             path_fresh_folder_stamp_.erase(path_hash);
+            if (path_invalidated_seq_.size() >= kMaxTrackedPaths) {
+                path_invalidated_seq_.clear();
+            }
+            path_invalidated_seq_[path_hash] = inval_seq;
             if (path_force_fresh_.size() >= kMaxTrackedPaths) {
                 path_force_fresh_.clear();
             }
@@ -1383,6 +1388,9 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
                             }
                         }
                         if (is_global) {
+                            pipe->global_invalidation_seq_.store(
+                                pipe->path_invalidation_seq_.fetch_add(1, std::memory_order_acq_rel) + 1,
+                                std::memory_order_release);
                             std::vector<uint64_t> all_keys;
                             {
                                 std::lock_guard lock(pipe->path_keys_mutex_);
@@ -1452,12 +1460,241 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
             &entry);
     }
 
-    if (notify_id != 0) {
+    // Zero-polling event-driven watch for standard Windows drive custom icon/label registry keys
+    // (e.g. virtual drives like Google Drive / Dokan / WinFsp writing DefaultIcon shortly after mount).
+    struct DriveIconRegWatch {
+        HKEY root = nullptr;
+        std::vector<const wchar_t*> chain; // Most specific (index 0) -> coarsest safe ancestor
+        HKEY key = nullptr;
+        size_t active_depth = 0;
+        HANDLE event = nullptr;
+        bool armed = false;
+    };
+
+    std::vector<DriveIconRegWatch> drive_reg_watches;
+    drive_reg_watches.push_back(DriveIconRegWatch{
+        HKEY_CURRENT_USER,
+        {
+            L"Software\\Classes\\Applications\\Explorer.exe\\Drives",
+            L"Software\\Classes\\Applications\\Explorer.exe",
+            L"Software\\Classes\\Applications",
+            L"Software\\Classes",
+        },
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false});
+    drive_reg_watches.push_back(DriveIconRegWatch{
+        HKEY_LOCAL_MACHINE,
+        {
+            L"SOFTWARE\\Classes\\Applications\\Explorer.exe\\Drives",
+            L"SOFTWARE\\Classes\\Applications\\Explorer.exe",
+            L"SOFTWARE\\Classes\\Applications",
+        },
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false});
+    drive_reg_watches.push_back(DriveIconRegWatch{
+        HKEY_CURRENT_USER,
+        {
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons",
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
+        },
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false});
+    drive_reg_watches.push_back(DriveIconRegWatch{
+        HKEY_LOCAL_MACHINE,
+        {
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons",
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer",
+        },
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false});
+
+    auto arm_drive_reg_watch = [](DriveIconRegWatch& w) noexcept {
+        if (w.event == nullptr) {
+            return;
+        }
+        // Always try upgrading to the most specific existing key in the chain.
+        if (w.key != nullptr && w.active_depth > 0) {
+            for (size_t i = 0; i < w.active_depth; ++i) {
+                HKEY tighter = nullptr;
+                if (::RegOpenKeyExW(w.root, w.chain[i], 0, KEY_NOTIFY | KEY_READ, &tighter) == ERROR_SUCCESS) {
+                    ::RegCloseKey(w.key);
+                    w.key = tighter;
+                    w.active_depth = i;
+                    w.armed = false;
+                    break;
+                }
+            }
+        }
+        if (w.key == nullptr) {
+            for (size_t i = 0; i < w.chain.size(); ++i) {
+                HKEY opened = nullptr;
+                if (::RegOpenKeyExW(w.root, w.chain[i], 0, KEY_NOTIFY | KEY_READ, &opened) == ERROR_SUCCESS) {
+                    w.key = opened;
+                    w.active_depth = i;
+                    w.armed = false;
+                    break;
+                }
+            }
+        }
+        if (w.key == nullptr) {
+            w.armed = false;
+            return;
+        }
+        const bool is_target_key = (w.active_depth == 0);
+        const DWORD filter = is_target_key
+            ? (REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET)
+            : REG_NOTIFY_CHANGE_NAME;
+        const BOOL watch_subtree = is_target_key ? TRUE : FALSE;
+        LONG rc = ::RegNotifyChangeKeyValue(w.key, watch_subtree, filter, w.event, TRUE);
+        if (rc == ERROR_KEY_DELETED) {
+            ::RegCloseKey(w.key);
+            w.key = nullptr;
+            w.armed = false;
+            for (size_t i = 0; i < w.chain.size(); ++i) {
+                HKEY opened = nullptr;
+                if (::RegOpenKeyExW(w.root, w.chain[i], 0, KEY_NOTIFY | KEY_READ, &opened) == ERROR_SUCCESS) {
+                    w.key = opened;
+                    w.active_depth = i;
+                    const bool is_tgt = (w.active_depth == 0);
+                    rc = ::RegNotifyChangeKeyValue(
+                        w.key,
+                        is_tgt ? TRUE : FALSE,
+                        is_tgt ? (REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET) : REG_NOTIFY_CHANGE_NAME,
+                        w.event,
+                        TRUE);
+                    break;
+                }
+            }
+        }
+        w.armed = (w.key != nullptr && rc == ERROR_SUCCESS);
+    };
+
+    auto read_reg_default_str = [](HKEY parent, const wchar_t* subkey) -> std::wstring {
+        HKEY hk = nullptr;
+        if (::RegOpenKeyExW(parent, subkey, 0, KEY_QUERY_VALUE, &hk) != ERROR_SUCCESS) {
+            return {};
+        }
+        DWORD type = 0;
+        DWORD cb = 0;
+        std::wstring out;
+        if (::RegQueryValueExW(hk, nullptr, nullptr, &type, nullptr, &cb) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ) && cb > 0 && cb <= 2048) {
+            out.resize((cb + sizeof(wchar_t) - 1) / sizeof(wchar_t));
+            DWORD buf_bytes = static_cast<DWORD>(out.size() * sizeof(wchar_t));
+            if (::RegQueryValueExW(
+                    hk, nullptr, nullptr, &type,
+                    reinterpret_cast<LPBYTE>(out.data()), &buf_bytes) == ERROR_SUCCESS) {
+                out.resize(buf_bytes / sizeof(wchar_t));
+                while (!out.empty() && out.back() == L'\0') {
+                    out.pop_back();
+                }
+            } else {
+                out.clear();
+            }
+        }
+        ::RegCloseKey(hk);
+        return out;
+    };
+
+    auto snapshot_drive_icon_regs = [&read_reg_default_str]() -> std::vector<std::wstring> {
+        std::vector<std::wstring> sigs(26);
+        struct SourceKey {
+            HKEY root;
+            const wchar_t* path;
+            wchar_t tag;
+        };
+        const SourceKey kSources[] = {
+            {HKEY_CURRENT_USER,  L"Software\\Classes\\Applications\\Explorer.exe\\Drives", L'1'},
+            {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\Applications\\Explorer.exe\\Drives", L'2'},
+            {HKEY_CURRENT_USER,  L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons", L'3'},
+            {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons", L'4'},
+        };
+        for (const auto& src : kSources) {
+            HKEY parent = nullptr;
+            if (::RegOpenKeyExW(src.root, src.path, 0, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, &parent) != ERROR_SUCCESS) {
+                continue;
+            }
+            for (DWORD idx = 0;; ++idx) {
+                wchar_t name_buf[260]{};
+                DWORD name_len = static_cast<DWORD>(std::size(name_buf));
+                const LONG enum_rc = ::RegEnumKeyExW(
+                    parent, idx, name_buf, &name_len, nullptr, nullptr, nullptr, nullptr);
+                if (enum_rc == ERROR_MORE_DATA) {
+                    continue;
+                }
+                if (enum_rc != ERROR_SUCCESS) {
+                    break;
+                }
+                if (name_len != 1) {
+                    continue;
+                }
+                const wchar_t upper = static_cast<wchar_t>(::towupper(name_buf[0]));
+                if (upper < L'A' || upper > L'Z') {
+                    continue;
+                }
+                HKEY drv_key = nullptr;
+                if (::RegOpenKeyExW(parent, name_buf, 0, KEY_QUERY_VALUE, &drv_key) != ERROR_SUCCESS) {
+                    continue;
+                }
+                const std::wstring icon_val = read_reg_default_str(drv_key, L"DefaultIcon");
+                const std::wstring label_val = read_reg_default_str(drv_key, L"DefaultLabel");
+                ::RegCloseKey(drv_key);
+                if (!icon_val.empty() || !label_val.empty()) {
+                    auto& dst = sigs[static_cast<size_t>(upper - L'A')];
+                    dst.push_back(src.tag);
+                    dst.push_back(L'=');
+                    dst.append(icon_val);
+                    dst.push_back(L'|');
+                    dst.append(label_val);
+                    dst.push_back(L';');
+                }
+            }
+            ::RegCloseKey(parent);
+        }
+        return sigs;
+    };
+
+    for (auto& w : drive_reg_watches) {
+        arm_drive_reg_watch(w);
+    }
+    std::vector<std::wstring> last_drive_icon_sigs = snapshot_drive_icon_regs();
+
+    if (notify_id != 0 || msg_hwnd != nullptr) {
         while (!shell_notify_stop_.load(std::memory_order_acquire)) {
+            HANDLE wait_handles[5]{};
+            size_t watch_map[5]{};
+            DWORD handle_count = 0;
+            wait_handles[handle_count++] = shell_notify_stop_event_;
+            for (size_t i = 0; i < drive_reg_watches.size(); ++i) {
+                if (drive_reg_watches[i].armed && drive_reg_watches[i].event != nullptr) {
+                    watch_map[handle_count] = i;
+                    wait_handles[handle_count++] = drive_reg_watches[i].event;
+                }
+            }
+
             const DWORD wait_res = ::MsgWaitForMultipleObjects(
-                1, &shell_notify_stop_event_, FALSE, INFINITE, QS_ALLINPUT);
-            if (wait_res == WAIT_OBJECT_0) {
+                handle_count, wait_handles, FALSE, INFINITE, QS_ALLINPUT);
+            if (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_FAILED) {
                 break;
+            }
+            if (wait_res > WAIT_OBJECT_0 && wait_res < WAIT_OBJECT_0 + handle_count) {
+                const size_t fired_idx = watch_map[wait_res - WAIT_OBJECT_0];
+                // Re-arm BEFORE reading the snapshot so consecutive key/value writes are never missed.
+                arm_drive_reg_watch(drive_reg_watches[fired_idx]);
+                std::vector<std::wstring> new_sigs = snapshot_drive_icon_regs();
+                bool any_changed = false;
+                for (size_t i = 0; i < 26; ++i) {
+                    if (new_sigs[i] != last_drive_icon_sigs[i]) {
+                        last_drive_icon_sigs[i] = std::move(new_sigs[i]);
+                        std::wstring root_path{static_cast<wchar_t>(L'A' + i), L':', L'\\'};
+                        const uint64_t h = HashNormalizedPathFnv1a64(root_path);
+                        if (h != 0 && wctx.pending_hashes.insert(h).second &&
+                            wctx.pending_paths.size() < 64u) {
+                            wctx.pending_paths.push_back(std::move(root_path));
+                            any_changed = true;
+                        }
+                    }
+                }
+                if (any_changed && msg_hwnd != nullptr && !wctx.timer_armed) {
+                    wctx.timer_armed = true;
+                    ::SetTimer(msg_hwnd, kTimerDebounce, 80, nullptr);
+                }
             }
             MSG msg{};
             while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -1468,7 +1705,18 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
                 ::DispatchMessageW(&msg);
             }
         }
-        ::SHChangeNotifyDeregister(notify_id);
+        if (notify_id != 0) {
+            ::SHChangeNotifyDeregister(notify_id);
+        }
+    }
+
+    for (auto& w : drive_reg_watches) {
+        if (w.key != nullptr) {
+            ::RegCloseKey(w.key);
+        }
+        if (w.event != nullptr) {
+            ::CloseHandle(w.event);
+        }
     }
 
     if (root_pidl != nullptr) {
@@ -1958,6 +2206,7 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
 
     const auto cancel_token = req.cancel_token;
     const uint64_t cancel_generation = req.cancel_generation;
+    const uint64_t start_inval_seq = path_invalidation_seq_.load(std::memory_order_acquire);
 
     auto deliver_result = [this,
                            lifetime,
@@ -1966,6 +2215,7 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
                            cache_tier,
                            tracked_ext_lower,
                            tracked_path_hash,
+                           start_inval_seq,
                            cancel_token,
                            cancel_generation](Result<core::CpuBitmapData>&& extracted) {
         if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
@@ -1977,6 +2227,7 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
             cache_tier,
             tracked_ext_lower,
             tracked_path_hash,
+            start_inval_seq,
             std::move(extracted),
             cancel_token,
             cancel_generation);
@@ -2037,6 +2288,7 @@ void IconExtractionPipeline::EnqueueCompletedUpload(
     core::TextureCacheTier cache_tier,
     std::wstring tracked_ext_lower,
     uint64_t tracked_path_hash,
+    uint64_t start_inval_seq,
     Result<core::CpuBitmapData>&& extracted,
     std::shared_ptr<const std::atomic<uint64_t>> cancel_token,
     uint64_t cancel_generation) {
@@ -2046,6 +2298,7 @@ void IconExtractionPipeline::EnqueueCompletedUpload(
         .cache_tier = cache_tier,
         .tracked_ext_lower = std::move(tracked_ext_lower),
         .tracked_path_hash = tracked_path_hash,
+        .start_inval_seq = start_inval_seq,
         .extracted = std::move(extracted),
         .cancel_token = std::move(cancel_token),
         .cancel_generation = cancel_generation,
@@ -2122,6 +2375,33 @@ void IconExtractionPipeline::DrainCompletedUploadsOnMainThread() {
                 }
             }
             if (skip_cancelled_upload) {
+                continue;
+            }
+
+            bool stale_after_invalidation =
+                (global_invalidation_seq_.load(std::memory_order_acquire) > item.start_inval_seq);
+            if (!stale_after_invalidation && item.tracked_path_hash != 0) {
+                std::lock_guard lock(path_keys_mutex_);
+                if (auto seq_it = path_invalidated_seq_.find(item.tracked_path_hash);
+                    seq_it != path_invalidated_seq_.end() &&
+                    seq_it->second > item.start_inval_seq) {
+                    stale_after_invalidation = true;
+                }
+            }
+
+            if (stale_after_invalidation) {
+                {
+                    std::lock_guard lock(in_flight_mutex_);
+                    if (auto it = in_flight_callbacks_.find(item.key_hash); it != in_flight_callbacks_.end()) {
+                        callbacks = std::move(it->second);
+                        in_flight_callbacks_.erase(it);
+                    }
+                }
+                for (auto& pending : callbacks) {
+                    if (pending.callback && !IsPendingCallbackCancelled(pending)) {
+                        pending.callback(item.key_hash, nullptr);
+                    }
+                }
                 continue;
             }
 
@@ -5404,6 +5684,11 @@ std::optional<core::CpuBitmapData> IconExtractionPipeline::TryExtractSpecialized
 
     os::ScopedThreadErrorMode err_guard{};
 
+    const auto media_kind = os::DriveStorageUtils::GetDriveMediaKindCached(upper);
+    if (media_kind == os::DriveMediaKind::VirtualFileSystem) {
+        return std::nullopt;
+    }
+
     // 1. Resolve BitLocker state for fixed/removable volumes (uses cached state when populated,
     //    or queries Windows Shell System.Volume.BitLockerProtection on the worker thread).
     os::DriveBitLockerStatus bl_status = os::DriveBitLockerStatus::Unencrypted;
@@ -5445,7 +5730,6 @@ std::optional<core::CpuBitmapData> IconExtractionPipeline::TryExtractSpecialized
     }
 
     // 5. Bootable USB & optical/ISO autorun.inf icons (e.g., Windows 11 ESD-USB / Rufus / WinPE / Ventoy).
-    const auto media_kind = os::DriveStorageUtils::GetDriveMediaKindCached(upper);
     const bool is_usb_removable = is_removable_type || (media_kind == os::DriveMediaKind::RemovableUsb);
 
     if (is_usb_removable || dtype == DRIVE_CDROM) {

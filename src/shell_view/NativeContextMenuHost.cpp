@@ -3890,7 +3890,6 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
     if (IsDriveRootPath(clean_primary, &drive_letter)) {
         const std::wstring drive_root{drive_letter, L':', L'\\'};
         const UINT drive_type = ::GetDriveTypeW(drive_root.c_str());
-        const bool is_system_drive = IsSystemDriveLetter(drive_letter);
 
         ui::PopupMenuItem open_it{};
         open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
@@ -4001,7 +4000,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         }
 
         // Maintenance group: Format...
-        const bool has_format = (drive_type != DRIVE_REMOTE && !drive_read_only && !is_system_drive);
+        const bool has_format = os::DriveStorageUtils::IsDriveFormattableCached(drive_letter);
         if (has_format) {
             append_separator_if_needed(menu_items);
             ui::PopupMenuItem fmt_it{};

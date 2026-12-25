@@ -3,6 +3,7 @@
 
 #include <objbase.h>
 #include <ole2.h>
+#include <dbt.h>
 #include <shellapi.h>
 #include <exdisp.h>
 #include <objidl.h>
@@ -2172,7 +2173,62 @@ void CALLBACK OnCaptureWinEvent(
     }
 }
 
+void ForwardDriveTopologyToHost(
+    const BridgeThreadContext* ctx,
+    DWORD unit_mask,
+    bool is_removal,
+    bool is_media) noexcept {
+    if (unit_mask == 0) {
+        return;
+    }
+    static const UINT s_bridge_msg =
+        ::RegisterWindowMessageW(drop_bridge::kDriveTopologyBridgeMsgName);
+    if (s_bridge_msg == 0) {
+        return;
+    }
+    const DWORD expected_host_pid =
+        (ctx && ctx->host_pid) ? ctx->host_pid->load(std::memory_order_acquire) : 0;
+    HWND host_hwnd = nullptr;
+    HWND probe = nullptr;
+    while ((probe = ::FindWindowExW(
+                nullptr, probe, drop_bridge::kHostControlWindowClassName, nullptr)) != nullptr) {
+        if (expected_host_pid == 0) {
+            host_hwnd = probe;
+            break;
+        }
+        DWORD wnd_pid = 0;
+        ::GetWindowThreadProcessId(probe, &wnd_pid);
+        if (wnd_pid == expected_host_pid) {
+            host_hwnd = probe;
+            break;
+        }
+    }
+    if (host_hwnd != nullptr) {
+        const LPARAM flags =
+            (is_removal ? drop_bridge::kDriveTopologyFlagRemoval : drop_bridge::kDriveTopologyFlagArrival) |
+            (is_media ? drop_bridge::kDriveTopologyFlagMedia : 0);
+        (void)::PostMessageW(host_hwnd, s_bridge_msg, static_cast<WPARAM>(unit_mask), flags);
+    }
+}
+
 LRESULT CALLBACK ProxyWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) noexcept {
+    if (msg == WM_DEVICECHANGE) {
+        if ((wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVICEREMOVECOMPLETE) && lparam != 0) {
+            const auto* hdr = reinterpret_cast<const DEV_BROADCAST_HDR*>(lparam);
+            if (hdr->dbch_devicetype == DBT_DEVTYP_VOLUME &&
+                hdr->dbch_size >= sizeof(DEV_BROADCAST_VOLUME)) {
+                const auto* vol = reinterpret_cast<const DEV_BROADCAST_VOLUME*>(lparam);
+                if (vol->dbcv_unitmask != 0) {
+                    ForwardDriveTopologyToHost(
+                        g_tls_ctx,
+                        vol->dbcv_unitmask,
+                        wparam == DBT_DEVICEREMOVECOMPLETE,
+                        (vol->dbcv_flags & DBTF_MEDIA) != 0);
+                }
+            }
+        }
+        return TRUE;
+    }
     if (msg == WM_TIMER && wparam == kTrackTimerId) {
         BridgeThreadContext* ctx = g_tls_ctx;
         if (!ctx) return 0;

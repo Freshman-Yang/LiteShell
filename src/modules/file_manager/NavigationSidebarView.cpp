@@ -53,7 +53,11 @@ enum class ProbeResult : uint8_t {
            norm_dir[2] == L'\\';
 }
 
-[[nodiscard]] bool ShouldAutoProbeDriveRoot(UINT dtype) noexcept {
+[[nodiscard]] bool ShouldAutoProbeDriveRoot(UINT dtype, wchar_t drive_letter) noexcept {
+    if (drive_letter != 0 &&
+        os::DriveStorageUtils::IsDriveVirtualFileSystemCached(drive_letter)) {
+        return false;
+    }
     return dtype == DRIVE_FIXED ||
            dtype == DRIVE_REMOVABLE ||
            dtype == DRIVE_RAMDISK ||
@@ -75,6 +79,9 @@ enum class ProbeResult : uint8_t {
         if (dtype == DRIVE_REMOTE) {
             return false;
         }
+        if (os::DriveStorageUtils::IsDriveVirtualFileSystemCached(upper)) {
+            return false;
+        }
         if (dtype == DRIVE_CDROM) {
             return os::DriveStorageUtils::GetDriveMediaKindCached(upper) ==
                    os::DriveMediaKind::OpticalVirtual;
@@ -86,12 +93,9 @@ enum class ProbeResult : uint8_t {
 
 [[nodiscard]] bool ShouldAutoProbeNode(std::wstring_view norm_dir) noexcept {
     if (IsDriveRootPath(norm_dir)) {
-        const wchar_t root[4] = {
-            static_cast<wchar_t>(std::towupper(norm_dir[0])),
-            L':',
-            L'\\',
-            L'\0'};
-        return ShouldAutoProbeDriveRoot(::GetDriveTypeW(root));
+        const wchar_t upper = static_cast<wchar_t>(std::towupper(norm_dir[0]));
+        const wchar_t root[4] = {upper, L':', L'\\', L'\0'};
+        return ShouldAutoProbeDriveRoot(::GetDriveTypeW(root), upper);
     }
     // Never auto-probe a collapsed WSL distro root (would cold-boot a stopped WSL2 VM).
     if (shell_view::IsLinuxWslDistroRootPath(norm_dir)) {
@@ -1026,6 +1030,11 @@ void NavigationSidebarView::RebuildVisibleEntries() {
                 if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) {
                     continue;
                 }
+                if (state_store_ != nullptr &&
+                    os::DriveStorageUtils::IsDriveVirtualFileSystemCached(letter) &&
+                    !state_store_->IsVirtualDriveVisibleInThisPc(letter)) {
+                    continue;
+                }
 
                 std::wstring label = DirectoryEnumerator::GetCachedDriveDisplayLabel(letter, dtype);
                 const uint64_t drive_key = ComputeTreeNodeKey(root_path);
@@ -1332,7 +1341,7 @@ void NavigationSidebarView::RequestDriveRootProbesAsync(bool force_reprobe) {
         const wchar_t letter = static_cast<wchar_t>(L'A' + i);
         const wchar_t root_path[4] = {letter, L':', L'\\', L'\0'};
         const UINT dtype = ::GetDriveTypeW(root_path);
-        if (!ShouldAutoProbeDriveRoot(dtype)) {
+        if (!ShouldAutoProbeDriveRoot(dtype, letter)) {
             continue;
         }
         if (os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter) ==
@@ -2299,6 +2308,8 @@ bool NavigationSidebarView::BeginInlineRenameForEntry(const SidebarEntry& entry)
 
     if (entry.kind == SidebarItemKind::DriveVolume &&
         (entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOVABLE) &&
+        !(entry.drive_letter != 0 &&
+          os::DriveStorageUtils::IsDriveVirtualFileSystemCached(entry.drive_letter)) &&
         !(entry.drive_letter != 0 && os::DriveStorageUtils::IsDriveReadOnlyCached(entry.drive_letter)) &&
         !(entry.drive_letter != 0 &&
           os::DriveStorageUtils::GetDriveBitLockerStatusCached(entry.drive_letter) ==
@@ -3846,6 +3857,9 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             items.push_back(std::move(prop_it));
         }
     } else if (entry.kind == SidebarItemKind::DriveVolume) {
+        const bool is_drive_virtual_fs =
+            (entry.drive_letter != 0) &&
+            os::DriveStorageUtils::IsDriveVirtualFileSystemCached(entry.drive_letter);
         const bool is_drive_ejectable =
             (entry.drive_letter != 0) &&
             os::DriveStorageUtils::IsDriveEjectableCached(entry.drive_letter);
@@ -3897,6 +3911,22 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
             }
         }
 
+        if (is_drive_virtual_fs && state_store_ != nullptr) {
+            ui::PopupMenuItem hide_it{};
+            hide_it.label = is_en ? L"Hide from This PC" : ZhUiC(L"从此电脑隐藏");
+            hide_it.icon = core::FluentIconGlyph::Hide;
+            hide_it.on_invoke = [weak_self, store = state_store_, letter = entry.drive_letter,
+                                 on_changed = on_this_pc_drive_visibility_changed_]() {
+                store->SetVirtualDriveThisPcVisibility(letter, false);
+                if (on_changed) {
+                    on_changed();
+                } else if (auto locked = weak_self.lock()) {
+                    static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                }
+            };
+            items.push_back(std::move(hide_it));
+        }
+
         {
             ui::PopupMenuItem term_it{};
             term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
@@ -3926,6 +3956,7 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
              shell_view::FileOperationEngine::CanPasteFilesFromClipboard());
         const bool show_rename =
             ((entry.drive_type == DRIVE_FIXED || entry.drive_type == DRIVE_REMOVABLE) &&
+             !is_drive_virtual_fs &&
              !is_drive_read_only &&
              !(entry.drive_letter != 0 &&
                os::DriveStorageUtils::GetDriveBitLockerStatusCached(entry.drive_letter) ==
@@ -3951,6 +3982,8 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         // Group 4: Maintenance (Format...)
         if (entry.drive_letter >= L'A' && entry.drive_letter <= L'Z' &&
             entry.drive_type != DRIVE_REMOTE &&
+            entry.drive_type != DRIVE_RAMDISK &&
+            !is_drive_virtual_fs &&
             !is_drive_read_only &&
             !IsSystemDriveLetter(entry.drive_letter)) {
             items.push_back(ui::PopupMenuItem::Separator());

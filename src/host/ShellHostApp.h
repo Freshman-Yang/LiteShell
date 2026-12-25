@@ -92,11 +92,13 @@ private:
     static inline constexpr UINT_PTR kDwmBackdropReapplyTimerId = 0x4C5305u;
     static inline constexpr UINT_PTR kGpuHardwareUpgradeTimerId = 0x4C5306u;
     static inline constexpr UINT_PTR kDelayedResourceTrimTimerId = 0x4C5307u;
+    static inline constexpr UINT_PTR kDriveTopologyRescanTimerId = 0x4C5308u;
     static inline constexpr UINT kTouchPostureDebounceMs = 450u;
     static inline constexpr UINT kDwmBackdropReapplyDebounceMs = 250u;
     static inline constexpr UINT kGpuHardwareUpgradeInitialMs = 3000u;
     static inline constexpr UINT kGpuHardwareUpgradeRetryMs = 5000u;
     static inline constexpr UINT kDelayedResourceTrimDebounceMs = 2500u;
+    static inline constexpr UINT kDriveTopologyRescanDelayMs = 200u;
     static inline constexpr uint32_t kGpuHardwareUpgradeMaxRetries = 12u;
     static inline constexpr UINT kMsgHostRequestExit = WM_APP + 0x50u;
     static inline constexpr UINT kMsgStartupPipelineFinished = WM_APP + 0x51u;
@@ -111,6 +113,11 @@ private:
     void StopTabletPostureWatcher() noexcept;
     void ScheduleTabletPostureCheck() noexcept;
     void EvaluateTabletPosture(bool force) noexcept;
+    void ReconcileLogicalDriveTopology(
+        DWORD hint_arrival_mask,
+        DWORD hint_removal_mask,
+        bool is_media_change,
+        bool schedule_followup_rescan) noexcept;
     static void CALLBACK OnSlateModeRegChanged(
         PVOID context,
         BOOLEAN timer_or_wait_fired) noexcept;
@@ -205,8 +212,11 @@ private:
     HPOWERNOTIFY battery_pct_notify_{nullptr};
     HPOWERNOTIFY acdc_power_notify_{nullptr};
 
-    // Tablet posture / physical keyboard hotplug monitoring
+    // Tablet posture / physical keyboard & volume hotplug monitoring
     HDEVNOTIFY kbd_dev_notify_{nullptr};
+    HDEVNOTIFY vol_dev_notify_{nullptr};
+    UINT drive_topology_bridge_msg_{0};
+    DWORD last_logical_drives_mask_{0};
     HKEY slate_mode_reg_key_{nullptr};
     HANDLE slate_mode_reg_event_{nullptr};
     HANDLE slate_mode_wait_handle_{nullptr};

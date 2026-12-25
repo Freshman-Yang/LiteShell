@@ -2,6 +2,7 @@
 #include "modules/file_manager/ThisPcDrivesView.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
+#include "modules/file_manager/FileManagerStateStore.h"
 #include "common/I18n.h"
 #include "os/system/DriveStorageUtils.h"
 #include "os/system/ProcessLauncher.h"
@@ -159,6 +160,9 @@ void InvalidateCachedDriveMetricsSlot(wchar_t letter) {
         media_kind == os::DriveMediaKind::OpticalPhysical ||
         media_kind == os::DriveMediaKind::OpticalVirtual) {
         return FluentIconGlyph::OpticalDisc;
+    }
+    if (media_kind == os::DriveMediaKind::VirtualFileSystem) {
+        return FluentIconGlyph::HardDrive;
     }
     if (drive_type == DRIVE_REMOVABLE || media_kind == os::DriveMediaKind::RemovableUsb) {
         return FluentIconGlyph::UsbDrive;
@@ -830,7 +834,10 @@ void ThisPcDrivesView::WarmUpLocalDrivesCacheAsync(core::ThreadPool* thread_pool
             cached.is_read_only_volume = cached.is_read_only_volume || sinfo.is_read_only_volume;
             cached.media_kind = sinfo.media_kind;
 
-            const auto bl_status = os::DriveStorageUtils::QueryVolumeBitLockerStatus(letter, dtype);
+            const auto bl_status =
+                (cached.media_kind == os::DriveMediaKind::VirtualFileSystem)
+                    ? os::DriveBitLockerStatus::Unencrypted
+                    : os::DriveStorageUtils::QueryVolumeBitLockerStatus(letter, dtype);
             if (bl_status == os::DriveBitLockerStatus::Locked) {
                 cached.is_locked_bitlocker = true;
             }
@@ -843,7 +850,9 @@ void ThisPcDrivesView::WarmUpLocalDrivesCacheAsync(core::ThreadPool* thread_pool
                 cached.is_removable_ejectable,
                 cached.is_read_only_volume);
             DirectoryEnumerator::UpdateCachedDriveLabel(letter, cached.volume_label);
-            if (!cached.is_removable_ejectable && !cached.is_virtual_disk &&
+            if (!cached.is_removable_ejectable &&
+                !cached.is_virtual_disk &&
+                cached.media_kind != os::DriveMediaKind::VirtualFileSystem &&
                 (cached.space_ok || cached.is_locked_bitlocker)) {
                 UpdateCachedDriveMetricsSlot(letter, cached);
             }
@@ -958,6 +967,7 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
 
     std::vector<DriveTileEntry> initial_drives;
     initial_drives.reserve(8);
+    std::vector<wchar_t> hidden_virtual_letters;
 
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
 
@@ -972,6 +982,14 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
             continue;
         }
 
+        const auto cached_media_kind = os::DriveStorageUtils::GetDriveMediaKindCached(letter);
+        if (cached_media_kind == os::DriveMediaKind::VirtualFileSystem &&
+            state_store_ != nullptr &&
+            !state_store_->IsVirtualDriveVisibleInThisPc(letter)) {
+            hidden_virtual_letters.push_back(letter);
+            continue;
+        }
+
         DriveTileEntry tile;
         tile.drive_letter = letter;
         tile.root_path = root;
@@ -981,9 +999,12 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
         tile.capacity_text = (dtype == DRIVE_CDROM)
                                  ? std::wstring{}
                                  : (is_en ? L"Querying capacity..." : ZhUiC(L"正在读取容量..."));
-        tile.is_removable_ejectable = (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM);
+        tile.is_removable_ejectable =
+            (dtype == DRIVE_CDROM) ||
+            (dtype == DRIVE_REMOVABLE &&
+             cached_media_kind != os::DriveMediaKind::VirtualFileSystem);
         tile.is_read_only_volume = (dtype == DRIVE_CDROM);
-        tile.media_kind = os::DriveStorageUtils::GetDriveMediaKindCached(letter);
+        tile.media_kind = cached_media_kind;
         tile.bitlocker_state = MapBitLockerStatusToState(
             os::DriveStorageUtils::GetDriveBitLockerStatusCached(letter));
         // Preserve already-known capacity/label on subsequent refreshes (or process-wide cache on
@@ -1051,6 +1072,22 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
     if (!thread_pool_ || !event_bus_) {
         PrefetchVisibleIcons();
         return;
+    }
+
+    // Keep cached volume labels warm for hidden virtual filesystem drives so the
+    // "This PC display" menu always displays their real label (e.g. "Google Drive (G:)").
+    if (!hidden_virtual_letters.empty()) {
+        thread_pool_->SubmitMta([letters = std::move(hidden_virtual_letters)]() {
+            os::ScopedThreadErrorMode err_guard{};
+            for (wchar_t letter : letters) {
+                const wchar_t root[4]{letter, L':', L'\\', L'\0'};
+                wchar_t vol_name[MAX_PATH + 1]{};
+                if (::GetVolumeInformationW(
+                        root, vol_name, MAX_PATH, nullptr, nullptr, nullptr, nullptr, 0)) {
+                    DirectoryEnumerator::UpdateCachedDriveLabel(letter, vol_name);
+                }
+            }
+        });
     }
 
     // Dispatch independent asynchronous capacity + BitLocker queries per drive with timeout guard
@@ -1231,7 +1268,8 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                     res.media_kind = sinfo.media_kind;
                 }
 
-                if (dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE) {
+                if ((dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE) &&
+                    res.media_kind != os::DriveMediaKind::VirtualFileSystem) {
                     res.bitlocker_status = os::DriveStorageUtils::QueryVolumeBitLockerStatus(letter, dtype);
                     if (res.bitlocker_status == os::DriveBitLockerStatus::Locked) {
                         res.is_locked_bitlocker = true;
@@ -1253,7 +1291,10 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                 if (dtype != DRIVE_REMOTE) {
                     DirectoryEnumerator::UpdateCachedDriveLabel(letter, res.volume_label);
                 }
-                if (dtype == DRIVE_FIXED && !res.is_usb_ejectable && !res.is_virtual_disk &&
+                if (dtype == DRIVE_FIXED &&
+                    !res.is_usb_ejectable &&
+                    !res.is_virtual_disk &&
+                    res.media_kind != os::DriveMediaKind::VirtualFileSystem &&
                     (res.space_ok || res.is_locked_bitlocker)) {
                     CachedDriveMetrics cached{};
                     cached.valid = true;
@@ -1315,7 +1356,7 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
             }
 
             ev_bus->PostCallbackToMainThread(
-                [weak_self, alive, gen_token, gen, idx, letter, dtype, final_res, timed_out, is_subsequent_refresh]() {
+                [weak_self, alive, gen_token, gen, letter, dtype, final_res, timed_out, is_subsequent_refresh]() {
                     auto locked = weak_self.lock();
                     if (!locked || !alive || !gen_token ||
                         !alive->load(std::memory_order_acquire) ||
@@ -1323,12 +1364,42 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                         return;
                     }
                     auto* self = static_cast<ThisPcDrivesView*>(locked.get());
-                    if (idx >= self->drives_.size() || self->drives_[idx].drive_letter != letter) {
+                    size_t cur_idx = self->drives_.size();
+                    for (size_t di = 0; di < self->drives_.size(); ++di) {
+                        if (self->drives_[di].drive_letter == letter) {
+                            cur_idx = di;
+                            break;
+                        }
+                    }
+                    if (cur_idx >= self->drives_.size()) {
                         return;
                     }
 
                     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-                    auto& entry = self->drives_[idx];
+                    if (final_res.media_kind == os::DriveMediaKind::VirtualFileSystem &&
+                        self->state_store_ != nullptr &&
+                        !self->state_store_->IsVirtualDriveVisibleInThisPc(letter)) {
+                        self->drives_.erase(self->drives_.begin() + static_cast<ptrdiff_t>(cur_idx));
+                        auto adjust_idx = [cur_idx](std::optional<size_t>& slot) noexcept {
+                            if (!slot.has_value()) {
+                                return;
+                            }
+                            if (*slot == cur_idx) {
+                                slot.reset();
+                            } else if (*slot > cur_idx) {
+                                --(*slot);
+                            }
+                        };
+                        adjust_idx(self->selected_index_);
+                        adjust_idx(self->hovered_index_);
+                        adjust_idx(self->right_pressed_card_index_);
+                        adjust_idx(self->hovered_eject_index_);
+                        self->LayoutDriveCards();
+                        self->NotifySelectionSummary();
+                        self->Invalidate();
+                        return;
+                    }
+                    auto& entry = self->drives_[cur_idx];
                     const bool ejectable_changed = (entry.is_removable_ejectable != final_res.is_usb_ejectable);
                     entry.is_removable_ejectable = final_res.is_usb_ejectable;
                     entry.is_virtual_disk = final_res.is_virtual_disk;
@@ -1385,10 +1456,11 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
                     }
 
                     if (self->icon_pipeline_ != nullptr) {
-                        const bool is_removable_or_optical =
+                        const bool is_removable_optical_or_virtual =
                             (dtype == DRIVE_REMOVABLE || dtype == DRIVE_CDROM ||
-                             final_res.media_kind == os::DriveMediaKind::RemovableUsb);
-                        if (final_res.bitlocker_changed || (is_subsequent_refresh && is_removable_or_optical)) {
+                             final_res.media_kind == os::DriveMediaKind::RemovableUsb ||
+                             final_res.media_kind == os::DriveMediaKind::VirtualFileSystem);
+                        if (final_res.bitlocker_changed || (is_subsequent_refresh && is_removable_optical_or_virtual)) {
                             self->icon_pipeline_->InvalidatePath(entry.root_path);
                         }
                     }
@@ -1449,6 +1521,7 @@ namespace {
 
 [[nodiscard]] bool IsDriveTileRenameable(const DriveTileEntry& drv) noexcept {
     return (drv.drive_type == DRIVE_FIXED || drv.drive_type == DRIVE_REMOVABLE) &&
+           drv.media_kind != os::DriveMediaKind::VirtualFileSystem &&
            !drv.is_read_only_volume &&
            drv.bitlocker_state != DriveBitLockerState::Locked &&
            !drv.is_offline_or_timeout;
@@ -1481,6 +1554,8 @@ wchar_t ThisPcDrivesView::GetSelectedFormattableDriveLetter() const noexcept {
     const auto& drv = drives_[*selected_index_];
     if (drv.drive_type != DRIVE_REMOTE &&
         drv.drive_type != DRIVE_CDROM &&
+        drv.drive_type != DRIVE_RAMDISK &&
+        drv.media_kind != os::DriveMediaKind::VirtualFileSystem &&
         !drv.is_read_only_volume &&
         !IsSystemDriveLetter(drv.drive_letter)) {
         return drv.drive_letter;
@@ -3645,6 +3720,22 @@ void ThisPcDrivesView::ShowDriveContextMenu(
         }
     }
 
+    if (drv.media_kind == os::DriveMediaKind::VirtualFileSystem && state_store_ != nullptr) {
+        ui::PopupMenuItem hide_it{};
+        hide_it.label = is_en ? L"Hide from This PC" : ZhUiC(L"从此电脑隐藏");
+        hide_it.icon = core::FluentIconGlyph::Hide;
+        hide_it.on_invoke = [weak_self, store = state_store_, letter = drv.drive_letter,
+                             on_changed = on_this_pc_drive_visibility_changed_]() {
+            store->SetVirtualDriveThisPcVisibility(letter, false);
+            if (on_changed) {
+                on_changed();
+            } else if (auto locked = weak_self.lock()) {
+                static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+            }
+        };
+        items.push_back(std::move(hide_it));
+    }
+
     if (drv.bitlocker_state != DriveBitLockerState::Locked && !drv.is_offline_or_timeout) {
         ui::PopupMenuItem term_it{};
         term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
@@ -3716,6 +3807,8 @@ void ThisPcDrivesView::ShowDriveContextMenu(
     // Group 4: Maintenance (Format...)
     if (drv.drive_type != DRIVE_REMOTE &&
         drv.drive_type != DRIVE_CDROM &&
+        drv.drive_type != DRIVE_RAMDISK &&
+        drv.media_kind != os::DriveMediaKind::VirtualFileSystem &&
         !drv.is_read_only_volume &&
         !IsSystemDriveLetter(drv.drive_letter)) {
         items.push_back(ui::PopupMenuItem::Separator());
@@ -3760,6 +3853,80 @@ void ThisPcDrivesView::ShowDriveContextMenu(
     }
 }
 
+std::vector<ui::PopupMenuItem> ThisPcDrivesView::BuildThisPcDisplayMenuItems(
+    FileManagerStateStore* state_store,
+    std::function<void(bool)> on_toggle_quick_access,
+    std::function<void()> on_drive_visibility_changed) {
+    std::vector<ui::PopupMenuItem> items;
+    if (state_store == nullptr) {
+        return items;
+    }
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+    // Group 1: Built-in This PC sections
+    {
+        const bool cur_qa = state_store->GetLayoutState().show_this_pc_quick_access;
+        const bool next_qa = !cur_qa;
+        ui::PopupMenuItem qa_it{};
+        qa_it.label = is_en ? L"Quick access" : ZhUiC(L"快速访问");
+        qa_it.is_checked = cur_qa;
+        qa_it.on_invoke = [state_store, next_qa, on_toggle_quick_access]() {
+            if (on_toggle_quick_access) {
+                on_toggle_quick_access(next_qa);
+            } else {
+                state_store->SetShowThisPcQuickAccess(next_qa);
+            }
+        };
+        items.push_back(std::move(qa_it));
+    }
+
+    // Group 2: Currently mounted virtual filesystem drives (Dokan/WinFsp/CBFS/Google Drive/subst)
+    struct MountedVirtualDrive {
+        wchar_t letter = 0;
+        std::wstring label;
+    };
+    std::vector<MountedVirtualDrive> virtual_drives;
+    const DWORD mask = ::GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if ((mask & (1u << i)) == 0) {
+            continue;
+        }
+        const wchar_t letter = static_cast<wchar_t>(L'A' + i);
+        const wchar_t root[4]{letter, L':', L'\\', L'\0'};
+        const UINT dtype = ::GetDriveTypeW(root);
+        if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR ||
+            dtype == DRIVE_REMOTE || dtype == DRIVE_CDROM || dtype == DRIVE_RAMDISK) {
+            continue;
+        }
+        if (os::DriveStorageUtils::IsDriveVirtualFileSystemCached(letter)) {
+            virtual_drives.push_back(MountedVirtualDrive{
+                letter,
+                DirectoryEnumerator::GetCachedDriveDisplayLabel(letter, dtype)});
+        }
+    }
+
+    if (!virtual_drives.empty()) {
+        items.push_back(ui::PopupMenuItem::Separator());
+        for (const auto& vd : virtual_drives) {
+            const bool is_visible = state_store->IsVirtualDriveVisibleInThisPc(vd.letter);
+            const bool next_visible = !is_visible;
+            ui::PopupMenuItem it{};
+            it.label = vd.label;
+            it.is_checked = is_visible;
+            it.on_invoke = [state_store, letter = vd.letter, next_visible, on_drive_visibility_changed]() {
+                state_store->SetVirtualDriveThisPcVisibility(letter, next_visible);
+                if (on_drive_visibility_changed) {
+                    on_drive_visibility_changed();
+                }
+            };
+            items.push_back(std::move(it));
+        }
+    }
+
+    return items;
+}
+
 void ThisPcDrivesView::ShowBackgroundContextMenu(
     PointI screen_pt,
     const ui::PopupMenuPlacement* custom_placement) {
@@ -3783,23 +3950,47 @@ void ThisPcDrivesView::ShowBackgroundContextMenu(
         this_pc_sub.label = is_en ? L"This PC display" : ZhUiC(L"此电脑显示");
         this_pc_sub.icon = core::FluentIconGlyph::ThisPC;
 
-        const bool cur_qa = is_quick_access_section_visible_
-                                ? is_quick_access_section_visible_()
-                                : show_quick_access_section_;
-        ui::PopupMenuItem qa_it{};
-        qa_it.label = is_en ? L"Quick access" : ZhUiC(L"快速访问");
-        qa_it.is_checked = cur_qa;
-        qa_it.on_invoke = [weak_self, next = !cur_qa]() {
-            if (auto locked = weak_self.lock()) {
-                auto* self = static_cast<ThisPcDrivesView*>(locked.get());
-                if (self->on_toggle_quick_access_section_) {
-                    self->on_toggle_quick_access_section_(next);
-                } else {
-                    self->SetShowQuickAccessSection(next);
+        if (state_store_ != nullptr) {
+            auto on_toggle_qa = [weak_self](bool next) {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                    if (self->on_toggle_quick_access_section_) {
+                        self->on_toggle_quick_access_section_(next);
+                    } else {
+                        self->SetShowQuickAccessSection(next);
+                    }
                 }
-            }
-        };
-        this_pc_sub.submenu_items.push_back(std::move(qa_it));
+            };
+            auto on_drive_vis = [weak_self, on_changed = on_this_pc_drive_visibility_changed_]() {
+                if (on_changed) {
+                    on_changed();
+                } else if (auto locked = weak_self.lock()) {
+                    static_cast<ThisPcDrivesView*>(locked.get())->RefreshDrivesAsync();
+                }
+            };
+            this_pc_sub.submenu_items = BuildThisPcDisplayMenuItems(
+                state_store_,
+                std::move(on_toggle_qa),
+                std::move(on_drive_vis));
+        } else {
+            const bool cur_qa = is_quick_access_section_visible_
+                                    ? is_quick_access_section_visible_()
+                                    : show_quick_access_section_;
+            ui::PopupMenuItem qa_it{};
+            qa_it.label = is_en ? L"Quick access" : ZhUiC(L"快速访问");
+            qa_it.is_checked = cur_qa;
+            qa_it.on_invoke = [weak_self, next = !cur_qa]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                    if (self->on_toggle_quick_access_section_) {
+                        self->on_toggle_quick_access_section_(next);
+                    } else {
+                        self->SetShowQuickAccessSection(next);
+                    }
+                }
+            };
+            this_pc_sub.submenu_items.push_back(std::move(qa_it));
+        }
 
         items.push_back(std::move(this_pc_sub));
     }

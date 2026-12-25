@@ -693,13 +693,18 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
 
     // Symmetric container display submenus (sibling of 'Show'):
     //   - Navigation pane display (only shown when the navigation pane itself is visible)
-    //   - This PC display (Quick access, and future mounted virtual cloud drives)
+    //   - This PC display (Quick access + mounted virtual filesystem drives)
     std::vector<ui::PopupMenuItem> nav_display_items;
     if (state_.show_nav_pane && nav_pane_display_menu_builder_) {
         nav_display_items = nav_pane_display_menu_builder_();
     }
+    std::vector<ui::PopupMenuItem> this_pc_display_items;
+    if (this_pc_display_menu_builder_) {
+        this_pc_display_items = this_pc_display_menu_builder_();
+    }
     const bool has_nav_display = !nav_display_items.empty();
-    const bool has_this_pc_display = static_cast<bool>(on_toggle_this_pc_quick_access_);
+    const bool has_this_pc_display =
+        !this_pc_display_items.empty() || static_cast<bool>(on_toggle_this_pc_quick_access_);
 
     if (has_nav_display || has_this_pc_display) {
         items.push_back(ui::PopupMenuItem::Separator());
@@ -718,19 +723,23 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
         this_pc_sub.label = is_en ? L"This PC display" : ZhUiC(L"此电脑显示");
         this_pc_sub.icon = FluentIconGlyph::ThisPC;
 
-        ui::PopupMenuItem qa_item{};
-        qa_item.label = is_en ? L"Quick access" : ZhUiC(L"快速访问");
-        qa_item.is_checked = state_.show_this_pc_quick_access;
-        const bool next_qa = !state_.show_this_pc_quick_access;
-        qa_item.on_invoke = [weak_self, next_qa]() {
-            if (auto locked = weak_self.lock()) {
-                auto* self = static_cast<ExplorerCommandBar*>(locked.get());
-                if (self->on_toggle_this_pc_quick_access_) {
-                    self->on_toggle_this_pc_quick_access_(next_qa);
+        if (!this_pc_display_items.empty()) {
+            this_pc_sub.submenu_items = std::move(this_pc_display_items);
+        } else {
+            ui::PopupMenuItem qa_item{};
+            qa_item.label = is_en ? L"Quick access" : ZhUiC(L"快速访问");
+            qa_item.is_checked = state_.show_this_pc_quick_access;
+            const bool next_qa = !state_.show_this_pc_quick_access;
+            qa_item.on_invoke = [weak_self, next_qa]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<ExplorerCommandBar*>(locked.get());
+                    if (self->on_toggle_this_pc_quick_access_) {
+                        self->on_toggle_this_pc_quick_access_(next_qa);
+                    }
                 }
-            }
-        };
-        this_pc_sub.submenu_items.push_back(std::move(qa_item));
+            };
+            this_pc_sub.submenu_items.push_back(std::move(qa_item));
+        }
 
         items.push_back(std::move(this_pc_sub));
     }

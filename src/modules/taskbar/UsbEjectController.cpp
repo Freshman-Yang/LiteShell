@@ -916,11 +916,13 @@ std::vector<EjectableUsbDevice> UsbEjectController::EnumerateEjectableDevices() 
         STORAGE_DEVICE_NUMBER sdn{};
         DWORD bytes = 0;
         if (::DeviceIoControl(
-                h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &sdn, sizeof(sdn), &bytes, nullptr)) {
+                h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &sdn, sizeof(sdn), &bytes, nullptr) &&
+            (sdn.DeviceType == FILE_DEVICE_DISK || sdn.DeviceType == FILE_DEVICE_CD_ROM) &&
+            sdn.DeviceNumber != MAXDWORD) {
             storage_to_drives[{sdn.DeviceType, sdn.DeviceNumber}].push_back(std::move(entry));
         } else {
             // Fallback for multi-extent / dynamic volumes on external HDDs/SSDs
-            uint8_t ext_buf[sizeof(VOLUME_DISK_EXTENTS) + sizeof(DISK_EXTENT) * 8]{};
+            alignas(VOLUME_DISK_EXTENTS) uint8_t ext_buf[sizeof(VOLUME_DISK_EXTENTS) + sizeof(DISK_EXTENT) * 8]{};
             if (::DeviceIoControl(
                     h,
                     IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
@@ -929,10 +931,16 @@ std::vector<EjectableUsbDevice> UsbEjectController::EnumerateEjectableDevices() 
                     ext_buf,
                     static_cast<DWORD>(sizeof(ext_buf)),
                     &bytes,
-                    nullptr)) {
+                    nullptr) &&
+                bytes >= offsetof(VOLUME_DISK_EXTENTS, Extents)) {
                 const auto* extents = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(ext_buf);
-                const DWORD count = (std::min)(extents->NumberOfDiskExtents, static_cast<DWORD>(8u));
+                const DWORD max_fit = static_cast<DWORD>(
+                    (bytes - offsetof(VOLUME_DISK_EXTENTS, Extents)) / sizeof(DISK_EXTENT));
+                const DWORD count = (std::min)({extents->NumberOfDiskExtents, max_fit, static_cast<DWORD>(8u)});
                 for (DWORD ei = 0; ei < count; ++ei) {
+                    if (extents->Extents[ei].ExtentLength.QuadPart <= 0) {
+                        continue;
+                    }
                     auto& dst = storage_to_drives[{FILE_DEVICE_DISK, extents->Extents[ei].DiskNumber}];
                     if (std::find(dst.begin(), dst.end(), entry) == dst.end()) {
                         dst.push_back(entry);

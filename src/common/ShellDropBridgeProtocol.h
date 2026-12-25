@@ -44,4 +44,10 @@ struct DropBridgeResponse {
     return L"\\\\.\\pipe\\LiteShell_DropBridge_S" + std::to_wstring(session_id);
 }
 
+inline constexpr wchar_t kHostControlWindowClassName[] = L"LiteShell_HostControlWnd";
+inline constexpr wchar_t kDriveTopologyBridgeMsgName[] = L"LiteShell_DriveTopologyBridgeMsg";
+inline constexpr LPARAM kDriveTopologyFlagArrival = 1;
+inline constexpr LPARAM kDriveTopologyFlagRemoval = 2;
+inline constexpr LPARAM kDriveTopologyFlagMedia = 0x10000;
+
 } // namespace liteshell::drop_bridge

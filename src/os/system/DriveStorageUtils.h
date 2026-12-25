@@ -38,12 +38,13 @@ private:
 
 enum class DriveMediaKind : uint8_t {
     FixedLocal = 0,
-    RemovableUsb,     // DRIVE_REMOVABLE or DRIVE_FIXED on USB/SD/MMC/1394 bus
-    OpticalPhysical,  // Physical DRIVE_CDROM
-    OpticalVirtual,   // Virtual DRIVE_CDROM (mounted ISO/IMG or virtual optical bus)
-    VirtualDisk,      // Mounted VHD/VHDX (DRIVE_FIXED on virtual bus)
-    NetworkRemote,    // DRIVE_REMOTE
-    RamDisk,          // DRIVE_RAMDISK
+    RemovableUsb,       // DRIVE_REMOVABLE or DRIVE_FIXED on USB/SD/MMC/1394 bus
+    OpticalPhysical,    // Physical DRIVE_CDROM
+    OpticalVirtual,     // Virtual DRIVE_CDROM (mounted ISO/IMG or virtual optical bus)
+    VirtualDisk,        // Mounted VHD/VHDX (DRIVE_FIXED on virtual bus)
+    NetworkRemote,      // DRIVE_REMOTE
+    RamDisk,            // DRIVE_RAMDISK
+    VirtualFileSystem,  // Mounted virtual FS with drive letter (Dokan/WinFsp/CBFS/Google Drive/subst)
 };
 
 enum class DriveBitLockerStatus : uint8_t {
@@ -61,9 +62,10 @@ struct StorageDriveInfo {
     uint32_t bus_type = 0; // STORAGE_BUS_TYPE
     DWORD device_number = MAXDWORD;
     bool is_removable_media = false;
-    bool is_virtual_disk = false;      // VHD/VHDX or file-backed virtual ISO
-    bool is_ejectable = false;         // Removable, optical, USB fixed, or non-system VHD/VHDX
-    bool is_read_only_volume = false;  // DRIVE_CDROM or FILE_READ_ONLY_VOLUME
+    bool is_virtual_disk = false;       // VHD/VHDX or file-backed virtual ISO
+    bool is_virtual_filesystem = false; // Dokan/WinFsp/CBFS/subst virtual filesystem drive
+    bool is_ejectable = false;          // Removable, optical, USB fixed, or non-system VHD/VHDX
+    bool is_read_only_volume = false;   // DRIVE_CDROM or FILE_READ_ONLY_VOLUME
     std::wstring backing_image_path;   // Resolved backing .vhd/.vhdx/.iso/.img when requested
 };
 
@@ -143,6 +145,8 @@ public:
     // Fast cached queries (safe to call from UI thread; never blocks on DRIVE_REMOTE).
     [[nodiscard]] static bool IsDriveEjectableCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static bool IsDriveVirtualDiskCached(wchar_t drive_letter) noexcept;
+    [[nodiscard]] static bool IsDriveVirtualFileSystemCached(wchar_t drive_letter) noexcept;
+    [[nodiscard]] static bool IsDriveFormattableCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static DriveMediaKind GetDriveMediaKindCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static bool IsDriveReadOnlyCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static bool IsPathOnReadOnlyVolume(std::wstring_view path) noexcept;

@@ -159,6 +159,9 @@ public:
     void SetOnCloudNavVisibilityChanged(std::function<void()> callback) {
         on_cloud_nav_visibility_changed_ = std::move(callback);
     }
+    void SetOnThisPcDriveVisibilityChanged(std::function<void()> callback) {
+        on_this_pc_drive_visibility_changed_ = std::move(callback);
+    }
     void RebuildForCloudVisibilityChange() { RebuildVisibleEntries(); }
 
     // Builds checkable menu items for navigation pane visibility (Quick Access +
@@ -309,6 +312,7 @@ private:
 
     NavigateCallback on_navigate_;
     std::function<void()> on_cloud_nav_visibility_changed_;
+    std::function<void()> on_this_pc_drive_visibility_changed_;
     BeforeEjectDriveCallback on_before_eject_drive_;
     BeforeEjectDriveCallback on_before_format_drive_;
 };

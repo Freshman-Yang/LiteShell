@@ -16,6 +16,7 @@
 #include "shell_view/NativeContextMenuHost.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include <cwctype>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <filesystem>
 #include <propsys.h>
@@ -964,7 +965,21 @@ bool FileExplorerWindow::InitializeAndShow(
                     tab_bar_->InvalidateInactiveTabSnapshots();
                 }
 
-                bool affects_active = ev.paths.empty();
+                bool has_drive_icon_change = ev.paths.empty();
+                if (!ev.paths.empty()) {
+                    for (const auto& changed : ev.paths) {
+                        const std::wstring clean_p = os::FileSystemUtils::StripExtendedLengthPrefix(changed);
+                        const wchar_t letter = os::DriveStorageUtils::TryExtractDriveLetter(clean_p);
+                        if (letter >= L'A' && letter <= L'Z' &&
+                            (clean_p.size() == 2 ||
+                             (clean_p.size() == 3 && (clean_p[2] == L'\\' || clean_p[2] == L'/')))) {
+                            has_drive_icon_change = true;
+                            break;
+                        }
+                    }
+                }
+
+                bool affects_active = ev.paths.empty() || has_drive_icon_change;
                 if (!affects_active && tab_bar_ != nullptr) {
                     if (const ExplorerTabState* active_tab = tab_bar_->GetActiveTab()) {
                         std::vector<std::wstring> active_roots;
@@ -1017,11 +1032,26 @@ bool FileExplorerWindow::InitializeAndShow(
                     }
                 }
 
+                if (has_drive_icon_change) {
+                    if (custom_center_view_) {
+                        custom_center_view_->Invalidate();
+                    }
+                    if (nav_sidebar_) {
+                        nav_sidebar_->Invalidate();
+                    }
+                    if (tab_bar_) {
+                        tab_bar_->Invalidate();
+                    }
+                }
+
                 if (affects_active) {
                     // Icon/attribute notifications only need a visible viewport repaint;
                     // directory structural changes are handled by DirectoryEnumerator / DesktopNamespaceModel.
                     if (file_list_viewport_) {
                         file_list_viewport_->Invalidate();
+                    }
+                    if (custom_center_view_) {
+                        custom_center_view_->Invalidate();
                     }
                     if (HWND hwnd = GetHwnd(); hwnd != nullptr && ::IsWindow(hwnd)) {
                         ::InvalidateRect(hwnd, nullptr, FALSE);
@@ -1035,12 +1065,17 @@ bool FileExplorerWindow::InitializeAndShow(
                     return;
                 }
                 const DWORD touched = ev.arrival_mask | ev.removal_mask;
+                std::vector<std::wstring> icon_inval_paths;
                 for (int i = 0; i < 26; ++i) {
                     if ((touched & (1u << i)) != 0) {
                         const wchar_t letter = static_cast<wchar_t>(L'A' + i);
                         os::DriveStorageUtils::InvalidateCachedDriveInfo(letter);
                         DirectoryEnumerator::InvalidateCachedDriveLabel(letter);
+                        icon_inval_paths.push_back(std::wstring{letter, L':', L'\\'});
                     }
+                }
+                if (!icon_inval_paths.empty() && host_ctx_.iconPipeline != nullptr) {
+                    host_ctx_.iconPipeline->InvalidatePaths(icon_inval_paths);
                 }
                 if (ev.removal_mask != 0 && tab_bar_) {
                     for (int i = 0; i < 26; ++i) {
@@ -1061,9 +1096,16 @@ bool FileExplorerWindow::InitializeAndShow(
                 }
                 if (on_device_change_) {
                     const WPARAM synthetic_wp = (ev.removal_mask != 0 && ev.arrival_mask == 0)
-                        ? static_cast<WPARAM>(0x8004) // DBT_DEVICEREMOVECOMPLETE
-                        : static_cast<WPARAM>(0x8000); // DBT_DEVICEARRIVAL
-                    on_device_change_(synthetic_wp, 0);
+                        ? static_cast<WPARAM>(DBT_DEVICEREMOVECOMPLETE)
+                        : static_cast<WPARAM>(DBT_DEVICEARRIVAL);
+                    DEV_BROADCAST_VOLUME vol{};
+                    vol.dbcv_size = sizeof(vol);
+                    vol.dbcv_devicetype = DBT_DEVTYP_VOLUME;
+                    vol.dbcv_unitmask = touched;
+                    vol.dbcv_flags = ev.is_media_change ? DBTF_MEDIA : 0;
+                    on_device_change_(
+                        synthetic_wp,
+                        (touched != 0) ? reinterpret_cast<LPARAM>(&vol) : 0);
                 }
                 if (nav_sidebar_) {
                     nav_sidebar_->RefreshSidebarEntries();
@@ -1281,6 +1323,11 @@ void FileExplorerWindow::BuildUiTree() {
     nav_sidebar_->SetOnCloudNavVisibilityChanged([this]() {
         if (on_cloud_nav_visibility_changed_) {
             on_cloud_nav_visibility_changed_();
+        }
+    });
+    nav_sidebar_->SetOnThisPcDriveVisibilityChanged([this]() {
+        if (on_this_pc_drive_visibility_changed_) {
+            on_this_pc_drive_visibility_changed_();
         }
     });
     nav_sidebar_->Initialize(
@@ -1696,6 +1743,18 @@ void FileExplorerWindow::BuildUiTree() {
                 }
                 if (on_cloud_nav_visibility_changed_) {
                     on_cloud_nav_visibility_changed_();
+                }
+            });
+    });
+    command_bar_->SetThisPcDisplayMenuItemsBuilder([this]() {
+        return ThisPcDrivesView::BuildThisPcDisplayMenuItems(
+            state_store_,
+            [this](bool show) { SetShowThisPcQuickAccess(show); },
+            [this]() {
+                if (on_this_pc_drive_visibility_changed_) {
+                    on_this_pc_drive_visibility_changed_();
+                } else if (nav_sidebar_) {
+                    nav_sidebar_->RebuildForCloudVisibilityChange();
                 }
             });
     });

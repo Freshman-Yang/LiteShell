@@ -368,7 +368,9 @@ const VirtDiskApi& GetVirtDiskApi() noexcept {
         &bytes_returned,
         nullptr);
     ::CloseHandle(hvol);
-    return (ok != FALSE) && (out_sdn.DeviceNumber != MAXDWORD);
+    const bool is_block_device =
+        (out_sdn.DeviceType == FILE_DEVICE_DISK || out_sdn.DeviceType == FILE_DEVICE_CD_ROM);
+    return (ok != FALSE) && is_block_device && (out_sdn.DeviceNumber != MAXDWORD);
 }
 
 [[nodiscard]] std::vector<wchar_t> FindDriveLettersForDevice(
@@ -1246,7 +1248,26 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
 
     ScopedThreadErrorMode err_guard{};
 
+    const bool is_sys = IsSystemDriveLetter(upper);
     bool is_usb_or_removable_bus = false;
+    bool is_subst_drive = false;
+    bool has_valid_storage_bus = false;
+    bool has_block_device_number = false;
+    bool is_fs_only_device = false;
+    bool has_valid_disk_extents = false;
+    bool has_disk_geometry = false;
+
+    if (!is_sys && (info.drive_type == DRIVE_FIXED || info.drive_type == DRIVE_REMOVABLE)) {
+        const wchar_t dos_name[3]{upper, L':', L'\0'};
+        wchar_t dos_target[MAX_PATH * 2]{};
+        if (::QueryDosDeviceW(dos_name, dos_target, static_cast<DWORD>(std::size(dos_target))) != 0) {
+            // `subst` / DefineDosDeviceW directory aliases resolve to `\??\...`
+            if (std::wstring_view(dos_target).starts_with(L"\\??\\")) {
+                is_subst_drive = true;
+            }
+        }
+    }
+
     wchar_t volume_access[16]{};
     std::swprintf(volume_access, std::size(volume_access), L"\\\\.\\%c:", upper);
 
@@ -1258,6 +1279,7 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
         OPEN_EXISTING,
         0,
         nullptr);
+    const DWORD open_vol_err = (hvol == INVALID_HANDLE_VALUE) ? ::GetLastError() : ERROR_SUCCESS;
 
     STORAGE_DEVICE_NUMBER sdn{};
     BOOL got_sdn = FALSE;
@@ -1281,6 +1303,9 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
             const auto* desc = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(prop_buf);
             info.bus_type = static_cast<uint32_t>(desc->BusType);
             info.is_removable_media = (desc->RemovableMedia != FALSE);
+            if (desc->BusType != BusTypeUnknown) {
+                has_valid_storage_bus = true;
+            }
             if (IsVirtualBusType(info.bus_type)) {
                 info.is_virtual_disk = true;
             }
@@ -1298,20 +1323,106 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
             sizeof(sdn),
             &bytes_returned,
             nullptr);
+        if (got_sdn &&
+            (sdn.DeviceType == FILE_DEVICE_DISK || sdn.DeviceType == FILE_DEVICE_CD_ROM) &&
+            sdn.DeviceNumber != MAXDWORD) {
+            has_block_device_number = true;
+        } else if (got_sdn &&
+                   (sdn.DeviceType == FILE_DEVICE_DISK_FILE_SYSTEM ||
+                    sdn.DeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM)) {
+            is_fs_only_device = true;
+        }
+
+        // Only probe disk extents / geometry when the volume lacks a real storage bus,
+        // a block device number, and an explicit file-system-only device type (e.g. Dokan/WinFsp/CBFS
+        // report FILE_DEVICE_DISK_FILE_SYSTEM; Dokany also implements IOCTL_DISK_GET_DRIVE_GEOMETRY_EX).
+        if (!is_sys && !is_subst_drive && !has_valid_storage_bus && !has_block_device_number &&
+            !is_fs_only_device &&
+            (info.drive_type == DRIVE_FIXED || info.drive_type == DRIVE_REMOVABLE)) {
+            alignas(VOLUME_DISK_EXTENTS) uint8_t ext_buf[sizeof(VOLUME_DISK_EXTENTS) + sizeof(DISK_EXTENT) * 4]{};
+            DWORD ext_bytes = 0;
+            if (::DeviceIoControl(
+                    hvol,
+                    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                    nullptr,
+                    0,
+                    ext_buf,
+                    static_cast<DWORD>(sizeof(ext_buf)),
+                    &ext_bytes,
+                    nullptr) &&
+                ext_bytes >= offsetof(VOLUME_DISK_EXTENTS, Extents)) {
+                const auto* extents = reinterpret_cast<const VOLUME_DISK_EXTENTS*>(ext_buf);
+                const DWORD max_fit = static_cast<DWORD>(
+                    (ext_bytes - offsetof(VOLUME_DISK_EXTENTS, Extents)) / sizeof(DISK_EXTENT));
+                const DWORD count = (std::min)({extents->NumberOfDiskExtents, max_fit, static_cast<DWORD>(4u)});
+                for (DWORD ei = 0; ei < count; ++ei) {
+                    if (extents->Extents[ei].ExtentLength.QuadPart > 0) {
+                        has_valid_disk_extents = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!has_valid_disk_extents) {
+                DISK_GEOMETRY_EX geom{};
+                DWORD geom_bytes = 0;
+                if (::DeviceIoControl(
+                        hvol,
+                        IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                        nullptr,
+                        0,
+                        &geom,
+                        sizeof(geom),
+                        &geom_bytes,
+                        nullptr) &&
+                    geom.DiskSize.QuadPart > 0) {
+                    has_disk_geometry = true;
+                }
+            }
+        }
+
         ::CloseHandle(hvol);
     }
 
-    if (got_sdn && sdn.DeviceNumber != MAXDWORD) {
+    if (has_block_device_number) {
         info.device_number = sdn.DeviceNumber;
     }
 
-    const bool is_sys = IsSystemDriveLetter(upper);
+    DWORD fs_flags = 0;
+    const bool got_vol_info =
+        (info.drive_type != DRIVE_CDROM && !is_subst_drive) &&
+        (::GetVolumeInformationW(
+             root, nullptr, 0, nullptr, nullptr, &fs_flags, nullptr, 0) != FALSE);
+    if (got_vol_info && (fs_flags & FILE_READ_ONLY_VOLUME) != 0) {
+        info.is_read_only_volume = true;
+    }
+
+    bool is_virtual_fs = false;
+    if (!is_sys && (info.drive_type == DRIVE_FIXED || info.drive_type == DRIVE_REMOVABLE)) {
+        if (is_subst_drive) {
+            is_virtual_fs = true;
+        } else if (hvol != INVALID_HANDLE_VALUE) {
+            if (!has_valid_storage_bus && !has_block_device_number &&
+                (is_fs_only_device || (!has_valid_disk_extents && !has_disk_geometry))) {
+                is_virtual_fs = true;
+            }
+        } else if (got_vol_info && open_vol_err != ERROR_ACCESS_DENIED) {
+            // Live mounted volume that exposes no block device path under \\.\X: (e.g. non-volume WinFsp/redirectors).
+            is_virtual_fs = true;
+        }
+    }
+
     if (info.drive_type == DRIVE_CDROM) {
         info.media_kind = info.is_virtual_disk
             ? DriveMediaKind::OpticalVirtual
             : DriveMediaKind::OpticalPhysical;
         info.is_ejectable = true;
         info.is_read_only_volume = true;
+    } else if (is_virtual_fs) {
+        info.media_kind = DriveMediaKind::VirtualFileSystem;
+        info.is_virtual_filesystem = true;
+        info.is_virtual_disk = false;
+        info.is_ejectable = false;
     } else if (info.drive_type == DRIVE_REMOVABLE) {
         info.media_kind = DriveMediaKind::RemovableUsb;
         info.is_ejectable = !is_sys;
@@ -1327,20 +1438,12 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
         info.is_ejectable = false;
     }
 
-    if (!info.is_read_only_volume) {
-        DWORD fs_flags = 0;
-        if (::GetVolumeInformationW(
-                root, nullptr, 0, nullptr, nullptr, &fs_flags, nullptr, 0) != FALSE) {
-            info.is_read_only_volume = ((fs_flags & FILE_READ_ONLY_VOLUME) != 0);
-        }
-    }
-
     if (resolve_backing_image && info.is_virtual_disk) {
         (void)TryResolveVirtualDiskBackingPathForDrive(
             upper, info.device_number, info.drive_type, info.backing_image_path);
     }
 
-    if (out_devinst != nullptr && got_sdn && sdn.DeviceNumber != MAXDWORD) {
+    if (out_devinst != nullptr && has_block_device_number) {
         const GUID* iface_guid = (sdn.DeviceType == FILE_DEVICE_CD_ROM)
             ? &GUID_DEVINTERFACE_CDROM
             : &GUID_DEVINTERFACE_DISK;
@@ -1426,6 +1529,9 @@ DriveBitLockerStatus DriveStorageUtils::QueryVolumeBitLockerStatus(
         drive_type = ::GetDriveTypeW(root);
     }
     if (drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE) {
+        return DriveBitLockerStatus::Unencrypted;
+    }
+    if (GetDriveMediaKindCached(upper) == DriveMediaKind::VirtualFileSystem) {
         return DriveBitLockerStatus::Unencrypted;
     }
 
@@ -1591,7 +1697,10 @@ bool DriveStorageUtils::IsDriveEjectableCached(wchar_t drive_letter) noexcept {
         return true;
     }
     if (dtype == DRIVE_REMOVABLE) {
-        return !IsSystemDriveLetter(upper);
+        if (IsSystemDriveLetter(upper)) {
+            return false;
+        }
+        return QueryStorageDriveInfo(upper, nullptr, false).is_ejectable;
     }
     if (dtype == DRIVE_FIXED && IsSystemDriveLetter(upper)) {
         return false;
@@ -1622,6 +1731,32 @@ bool DriveStorageUtils::IsDriveVirtualDiskCached(wchar_t drive_letter) noexcept 
     return QueryStorageDriveInfo(upper, nullptr, false).is_virtual_disk;
 }
 
+bool DriveStorageUtils::IsDriveVirtualFileSystemCached(wchar_t drive_letter) noexcept {
+    return GetDriveMediaKindCached(drive_letter) == DriveMediaKind::VirtualFileSystem;
+}
+
+bool DriveStorageUtils::IsDriveFormattableCached(wchar_t drive_letter) noexcept {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper < L'A' || upper > L'Z' || IsSystemDriveLetter(upper)) {
+        return false;
+    }
+    const wchar_t root[4]{upper, L':', L'\\', L'\0'};
+    const UINT dtype = ::GetDriveTypeW(root);
+    if (dtype == DRIVE_REMOTE || dtype == DRIVE_CDROM || dtype == DRIVE_RAMDISK ||
+        dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) {
+        return false;
+    }
+    const DriveMediaKind media = GetDriveMediaKindCached(upper);
+    if (media == DriveMediaKind::VirtualFileSystem ||
+        media == DriveMediaKind::OpticalPhysical ||
+        media == DriveMediaKind::OpticalVirtual ||
+        media == DriveMediaKind::NetworkRemote ||
+        media == DriveMediaKind::RamDisk) {
+        return false;
+    }
+    return !IsDriveReadOnlyCached(upper);
+}
+
 DriveMediaKind DriveStorageUtils::GetDriveMediaKindCached(wchar_t drive_letter) noexcept {
     const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
     if (upper < L'A' || upper > L'Z') {
@@ -1639,9 +1774,9 @@ DriveMediaKind DriveStorageUtils::GetDriveMediaKindCached(wchar_t drive_letter) 
     const UINT dtype = ::GetDriveTypeW(root);
     if (dtype == DRIVE_REMOTE) return DriveMediaKind::NetworkRemote;
     if (dtype == DRIVE_RAMDISK) return DriveMediaKind::RamDisk;
-    if (dtype == DRIVE_REMOVABLE) return DriveMediaKind::RemovableUsb;
-    if (dtype == DRIVE_CDROM) return DriveMediaKind::OpticalPhysical;
-    return DriveMediaKind::FixedLocal;
+    if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) return DriveMediaKind::FixedLocal;
+    if (dtype == DRIVE_FIXED && IsSystemDriveLetter(upper)) return DriveMediaKind::FixedLocal;
+    return QueryStorageDriveInfo(upper, nullptr, false).media_kind;
 }
 
 bool DriveStorageUtils::IsDriveReadOnlyCached(wchar_t drive_letter) noexcept {

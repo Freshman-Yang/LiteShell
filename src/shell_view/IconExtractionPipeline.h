@@ -374,6 +374,7 @@ private:
         core::TextureCacheTier cache_tier,
         std::wstring tracked_ext_lower,
         uint64_t tracked_path_hash,
+        uint64_t start_inval_seq,
         Result<core::CpuBitmapData>&& extracted,
         std::shared_ptr<const std::atomic<uint64_t>> cancel_token,
         uint64_t cancel_generation);
@@ -424,6 +425,7 @@ private:
         core::TextureCacheTier cache_tier = core::TextureCacheTier::DynamicLru;
         std::wstring tracked_ext_lower;
         uint64_t tracked_path_hash = 0;
+        uint64_t start_inval_seq = 0;
         Result<core::CpuBitmapData> extracted;
         std::shared_ptr<const std::atomic<uint64_t>> cancel_token;
         uint64_t cancel_generation = 0;
@@ -444,7 +446,10 @@ private:
     std::unordered_map<uint64_t, std::vector<uint64_t>> path_cached_keys_;
     std::unordered_map<uint64_t, uint64_t> path_last_folder_stamp_;
     std::unordered_map<uint64_t, uint64_t> path_fresh_folder_stamp_;
+    std::unordered_map<uint64_t, uint64_t> path_invalidated_seq_;
     std::unordered_set<uint64_t> path_force_fresh_;
+    std::atomic<uint64_t> path_invalidation_seq_{0};
+    std::atomic<uint64_t> global_invalidation_seq_{0};
 
     // Lightweight SHCNRF_ShellLevel watcher for folder icon / desktop.ini / SHCNE_UPDATEITEM updates
     HANDLE shell_notify_stop_event_{nullptr};

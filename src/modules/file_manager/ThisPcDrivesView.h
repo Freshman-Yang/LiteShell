@@ -18,6 +18,8 @@
 
 namespace liteshell::modules::file_manager {
 
+class FileManagerStateStore;
+
 enum class DriveBitLockerState : uint8_t {
     Unencrypted = 0,
     Unlocked = 1,  // BitLocker On / Encrypting (unlocked & protected)
@@ -191,6 +193,17 @@ public:
         is_quick_access_section_visible_ = std::move(is_quick_access_visible);
         on_toggle_quick_access_section_ = std::move(on_toggle_quick_access);
     }
+    void SetStateStore(FileManagerStateStore* state_store) noexcept { state_store_ = state_store; }
+    void SetOnThisPcDriveVisibilityChanged(std::function<void()> cb) {
+        on_this_pc_drive_visibility_changed_ = std::move(cb);
+    }
+
+    // Builds checkable menu items for This PC visibility (Quick access + mounted virtual
+    // filesystem drives) shared by This PC background context menu & Command Bar -> View.
+    [[nodiscard]] static std::vector<ui::PopupMenuItem> BuildThisPcDisplayMenuItems(
+        FileManagerStateStore* state_store,
+        std::function<void(bool)> on_toggle_quick_access,
+        std::function<void()> on_drive_visibility_changed);
 
     // Widget overrides
     void Arrange(const RectF& final_rect_dip) override;
@@ -249,6 +262,7 @@ private:
     shell_view::FileOperationEngine* file_op_engine_ = nullptr;
     shell_view::PinnedItemsManager* pinned_mgr_ = nullptr;
     shell_view::DesktopNamespaceModel* desktop_model_ = nullptr;
+    FileManagerStateStore* state_store_ = nullptr;
     shell_view::InlineRenameController rename_controller_;
     core::EventBus::ScopedSubscription drive_label_sub_;
     core::EventBus::ScopedSubscription pinned_changed_sub_;
@@ -292,6 +306,7 @@ private:
     std::function<void(bool)> on_toggle_nav_pane_;
     std::function<bool()> is_quick_access_section_visible_;
     std::function<void(bool)> on_toggle_quick_access_section_;
+    std::function<void()> on_this_pc_drive_visibility_changed_;
 };
 
 } // namespace liteshell::modules::file_manager

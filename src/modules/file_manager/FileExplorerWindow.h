@@ -206,6 +206,9 @@ public:
     void SetOnCloudNavVisibilityChanged(std::function<void()> cb) {
         on_cloud_nav_visibility_changed_ = std::move(cb);
     }
+    void SetOnThisPcDriveVisibilityChanged(std::function<void()> cb) {
+        on_this_pc_drive_visibility_changed_ = std::move(cb);
+    }
     void UpdateStatusSummaryFromCustomView(const ViewportSelectionSummary& summary) {
         UpdateStatusBarSummary(summary);
     }
@@ -357,6 +360,7 @@ private:
     BlurBudgetStateChangedCallback on_blur_budget_state_changed_;
     std::function<void(bool)> on_show_this_pc_quick_access_changed_;
     std::function<void()> on_cloud_nav_visibility_changed_;
+    std::function<void()> on_this_pc_drive_visibility_changed_;
     CustomViewCommandAdapter custom_cmd_adapter_;
 };
 

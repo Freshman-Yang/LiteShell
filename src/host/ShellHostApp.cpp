@@ -27,7 +27,8 @@ namespace liteshell::host {
 
 namespace {
 
-constexpr wchar_t kHostControlWindowClass[] = L"LiteShell_HostControlWnd";
+constexpr GUID kGuidDevInterfaceVolume = {
+    0x53F5630Du, 0xB6BFu, 0x11D0u, {0x94u, 0xF2u, 0x00u, 0xA0u, 0xC9u, 0x1Eu, 0xFBu, 0x8Bu}};
 
 std::atomic<ShellHostApp::ExitDeadManSwitchCallback> g_exit_deadman_cb{nullptr};
 std::atomic<bool> g_preserve_ime_on_clean_exit{false};
@@ -1043,7 +1044,7 @@ void ShellHostApp::RequestExit(HostExitCode exit_code) noexcept {
 
 bool ShellHostApp::CreateHostControlWindow() {
     os::WindowCreateParams params{};
-    params.class_name = kHostControlWindowClass;
+    params.class_name = drop_bridge::kHostControlWindowClassName;
     params.window_name = L"LiteShell Host Control";
     params.style = WS_POPUP;
     params.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -1071,6 +1072,18 @@ bool ShellHostApp::CreateHostControlWindow() {
     dbi.dbcc_classguid = ime_compat::detail::kGuidDevInterfaceKeyboard;
     kbd_dev_notify_ = ::RegisterDeviceNotificationW(hwnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
 
+    DEV_BROADCAST_DEVICEINTERFACE_W vol_dbi{};
+    vol_dbi.dbcc_size = sizeof(vol_dbi);
+    vol_dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+    vol_dbi.dbcc_classguid = kGuidDevInterfaceVolume;
+    vol_dev_notify_ = ::RegisterDeviceNotificationW(hwnd, &vol_dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+    last_logical_drives_mask_ = ::GetLogicalDrives();
+    drive_topology_bridge_msg_ = ::RegisterWindowMessageW(drop_bridge::kDriveTopologyBridgeMsgName);
+    if (drive_topology_bridge_msg_ != 0) {
+        (void)::ChangeWindowMessageFilterEx(hwnd, drive_topology_bridge_msg_, MSGFLT_ALLOW, nullptr);
+    }
+
     battery_pct_notify_ = ::RegisterPowerSettingNotification(
         hwnd, &GUID_BATTERY_PERCENTAGE_REMAINING, DEVICE_NOTIFY_WINDOW_HANDLE);
     acdc_power_notify_ = ::RegisterPowerSettingNotification(
@@ -1093,6 +1106,10 @@ void ShellHostApp::DestroyHostControlWindow() noexcept {
         ::UnregisterDeviceNotification(kbd_dev_notify_);
         kbd_dev_notify_ = nullptr;
     }
+    if (vol_dev_notify_ != nullptr) {
+        ::UnregisterDeviceNotification(vol_dev_notify_);
+        vol_dev_notify_ = nullptr;
+    }
     const HWND hwnd = host_control_window_.GetHwnd();
     if (hwnd != nullptr && ::IsWindow(hwnd)) {
         ::KillTimer(hwnd, kHeartbeatTimerId);
@@ -1101,6 +1118,7 @@ void ShellHostApp::DestroyHostControlWindow() noexcept {
         ::KillTimer(hwnd, kDwmBackdropReapplyTimerId);
         ::KillTimer(hwnd, kGpuHardwareUpgradeTimerId);
         ::KillTimer(hwnd, kDelayedResourceTrimTimerId);
+        ::KillTimer(hwnd, kDriveTopologyRescanTimerId);
         if (wts_registered_) {
             ::WTSUnRegisterSessionNotification(hwnd);
             wts_registered_ = false;
@@ -1227,11 +1245,60 @@ void ShellHostApp::EvaluateTabletPosture(bool force) noexcept {
     }
 }
 
+void ShellHostApp::ReconcileLogicalDriveTopology(
+    DWORD hint_arrival_mask,
+    DWORD hint_removal_mask,
+    bool is_media_change,
+    bool schedule_followup_rescan) noexcept {
+    const DWORD current_mask = ::GetLogicalDrives();
+    const DWORD diff_added = current_mask & ~last_logical_drives_mask_;
+    const DWORD diff_removed = last_logical_drives_mask_ & ~current_mask;
+    last_logical_drives_mask_ = current_mask;
+
+    DWORD effective_arrival = diff_added;
+    DWORD effective_removal = diff_removed;
+    if (is_media_change) {
+        effective_arrival |= hint_arrival_mask;
+        effective_removal |= hint_removal_mask;
+    }
+
+    if (effective_arrival != 0 || effective_removal != 0) {
+        const DWORD touched = effective_arrival | effective_removal;
+        for (int i = 0; i < 26; ++i) {
+            if ((touched & (1u << i)) != 0) {
+                os::DriveStorageUtils::InvalidateCachedDriveInfo(static_cast<wchar_t>(L'A' + i));
+            }
+        }
+        event_bus_.Publish(events::ShellDriveTopologyChangedEvent{
+            effective_arrival,
+            effective_removal,
+            is_media_change});
+    }
+
+    if (schedule_followup_rescan) {
+        const HWND hwnd = host_control_window_.GetHwnd();
+        if (hwnd != nullptr && ::IsWindow(hwnd)) {
+            ::SetTimer(hwnd, kDriveTopologyRescanTimerId, kDriveTopologyRescanDelayMs, nullptr);
+        }
+    }
+}
+
 std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
     HWND hwnd,
     UINT msg,
     WPARAM wparam,
     LPARAM lparam) {
+    if (drive_topology_bridge_msg_ != 0 && msg == drive_topology_bridge_msg_) {
+        const DWORD unit_mask = static_cast<DWORD>(wparam) & 0x03FFFFFFu;
+        const bool is_removal = ((lparam & 0xFFFF) == drop_bridge::kDriveTopologyFlagRemoval);
+        const bool is_media = ((lparam & drop_bridge::kDriveTopologyFlagMedia) != 0);
+        ReconcileLogicalDriveTopology(
+            is_removal ? 0u : unit_mask,
+            is_removal ? unit_mask : 0u,
+            is_media,
+            /*schedule_followup_rescan=*/true);
+        return 0;
+    }
     switch (msg) {
         case WM_TIMER:
             if (wparam == kHeartbeatTimerId) {
@@ -1278,6 +1345,11 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
             if (wparam == kDelayedResourceTrimTimerId) {
                 ::KillTimer(hwnd, kDelayedResourceTrimTimerId);
                 PerformDelayedResourceTrim();
+                return 0;
+            }
+            if (wparam == kDriveTopologyRescanTimerId) {
+                ::KillTimer(hwnd, kDriveTopologyRescanTimerId);
+                ReconcileLogicalDriveTopology(0u, 0u, false, false);
                 return 0;
             }
             break;
@@ -1402,6 +1474,19 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
             if (wparam == DBT_DEVICEARRIVAL ||
                 wparam == DBT_DEVICEREMOVECOMPLETE ||
                 wparam == DBT_DEVNODES_CHANGED) {
+                DWORD vol_mask = 0;
+                bool is_media = false;
+                const bool has_vol = os::DriveStorageUtils::TryParseDeviceChangeVolumeBroadcast(
+                    lparam, vol_mask, is_media);
+                const DWORD hint_arrival =
+                    (has_vol && wparam == DBT_DEVICEARRIVAL) ? vol_mask : 0u;
+                const DWORD hint_removal =
+                    (has_vol && wparam == DBT_DEVICEREMOVECOMPLETE) ? vol_mask : 0u;
+                ReconcileLogicalDriveTopology(
+                    hint_arrival,
+                    hint_removal,
+                    is_media,
+                    /*schedule_followup_rescan=*/true);
                 ScheduleTabletPostureCheck();
                 if (render_engine_.IsUsingSoftwareRendering()) {
                     ScheduleGpuHardwareUpgradeCheck(/*reset_retry_budget=*/true, 2000u);
@@ -1435,6 +1520,7 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
                 ::KillTimer(hwnd, kDwmBackdropReapplyTimerId);
                 ::KillTimer(hwnd, kGpuHardwareUpgradeTimerId);
                 ::KillTimer(hwnd, kDelayedResourceTrimTimerId);
+                ::KillTimer(hwnd, kDriveTopologyRescanTimerId);
                 startup_pipeline_.Stop();
                 (void)ime_compat::RestoreManagedImeAtRoot(HKEY_CURRENT_USER, false);
                 SetPreserveImeOnCleanExit(true);

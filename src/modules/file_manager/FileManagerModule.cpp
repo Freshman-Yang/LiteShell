@@ -2511,6 +2511,7 @@ private:
             ctx_.fileOpEngine,
             ctx_.pinnedMgr,
             ctx_.desktopModel);
+        bundle->this_pc_view->SetStateStore(&state_store_);
         bundle->this_pc_view->SetShowQuickAccessSection(
             state_store_.GetLayoutState().show_this_pc_quick_access);
 
@@ -2666,11 +2667,14 @@ private:
             });
 
         bundle->window->SetOnDeviceChange([raw_bundle](WPARAM wparam, LPARAM lparam) {
-            if (wparam == 0x8004 /* DBT_DEVICEREMOVECOMPLETE */ && raw_bundle->preview_pane) {
+            if ((wparam == 0x8004 /* DBT_DEVICEREMOVECOMPLETE */ ||
+                 wparam == 0x8000 /* DBT_DEVICEARRIVAL */) &&
+                raw_bundle->preview_pane) {
                 DWORD unit_mask = 0;
                 bool is_media = false;
-                const bool has_vol = os::DriveStorageUtils::TryParseDeviceChangeVolumeBroadcast(
-                    lparam, unit_mask, is_media);
+                const bool has_vol = (wparam == 0x8004) &&
+                    os::DriveStorageUtils::TryParseDeviceChangeVolumeBroadcast(
+                        lparam, unit_mask, is_media);
                 const DWORD present_mask = ::GetLogicalDrives();
                 for (int i = 0; i < 26; ++i) {
                     const DWORD bit = (1u << i);
@@ -2889,6 +2893,21 @@ private:
                     b->window->RefreshNavSidebarCloudVisibility();
                 }
             });
+            auto sync_this_pc_drive_visibility = [this]() {
+                for (const auto& b : windows_) {
+                    if (!b) {
+                        continue;
+                    }
+                    if (b->this_pc_view) {
+                        b->this_pc_view->RefreshDrivesAsync();
+                    }
+                    if (b->window) {
+                        b->window->RefreshNavSidebarCloudVisibility();
+                    }
+                }
+            };
+            bundle->this_pc_view->SetOnThisPcDriveVisibilityChanged(sync_this_pc_drive_visibility);
+            bundle->window->SetOnThisPcDriveVisibilityChanged(std::move(sync_this_pc_drive_visibility));
         }
         if (bundle->recycle_bin_view) {
             bundle->recycle_bin_view->SetChromeVisibilityHooks(
