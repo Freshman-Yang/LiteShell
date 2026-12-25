@@ -14,6 +14,7 @@
 #include "shell_view/NativeContextMenuHost.h"
 #include "shell_view/OleDragDropEngine.h"
 #include "shell_view/PinnedItemsManager.h"
+#include "shell_view/ThisPcNamespaceManager.h"
 
 namespace liteshell::modules::file_manager {
 
@@ -29,6 +30,7 @@ enum class SidebarItemKind : uint8_t {
     LinuxRoot = 6,
     LinuxDistro = 7,
     CloudSyncRoot = 8,
+    ThisPcNamespace = 9,
 };
 
 struct SidebarEntry {
@@ -49,6 +51,11 @@ struct SidebarEntry {
     wchar_t drive_letter = 0;        // e.g. L'C' for DriveVolume
     UINT drive_type = DRIVE_UNKNOWN; // DRIVE_FIXED / DRIVE_REMOVABLE / DRIVE_REMOTE
     size_t quick_access_index = 0;
+    std::wstring namespace_clsid;    // Canonical "{...}" for ThisPcNamespace
+    shell_view::ThisPcNamespaceKind namespace_kind = shell_view::ThisPcNamespaceKind::CommandLaunch;
+    std::wstring subtitle_text;      // Tooltip subtitle for ThisPcNamespace
+    std::wstring open_exe_path;      // Executable path for CommandLaunch
+    std::wstring open_arguments;     // Command-line args for CommandLaunch
     RectF row_rect_local{};
     RectF chevron_rect_local{};
     float text_left_local = 0.0f;

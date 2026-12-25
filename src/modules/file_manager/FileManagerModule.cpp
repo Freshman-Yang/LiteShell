@@ -28,6 +28,7 @@
 #include "modules/file_manager/PreviewPaneHost.h"
 #include "modules/file_manager/RecycleBinView.h"
 #include "modules/file_manager/ThisPcDrivesView.h"
+#include "shell_view/ThisPcNamespaceManager.h"
 
 #include <cwctype>
 #include <dwmapi.h>
@@ -2199,6 +2200,7 @@ public:
             RegisterShellWindowsOnSta();
             RegisterDirectoryAndDriveShellVerbs();
             ThisPcDrivesView::WarmUpLocalDrivesCacheAsync(ctx_.threadPool);
+            shell_view::ThisPcNamespaceManager::RefreshAsync(ctx_.threadPool, ctx_.eventBus, nullptr, true);
             verbs_registered_ = true;
         }
     }

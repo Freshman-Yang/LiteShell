@@ -1117,6 +1117,17 @@ bool FileExplorerWindow::InitializeAndShow(
                 RenderFrame();
             });
 
+        namespace_changed_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ShellThisPcNamespaceChangedEvent>(
+            [this, alive](const events::ShellThisPcNamespaceChangedEvent&) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (nav_sidebar_) {
+                    nav_sidebar_->RefreshDriveLabelsFromCache();
+                }
+                RenderFrame();
+            });
+
         drive_label_sub_ = host_ctx_.eventBus->SubscribeScoped<events::ShellDriveLabelChangedEvent>(
             [this, alive](const events::ShellDriveLabelChangedEvent& ev) {
                 if (!alive || !alive->load(std::memory_order_acquire)) {
@@ -1209,6 +1220,7 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
     icon_changed_sub_.Reset();
     drive_topology_sub_.Reset();
     drive_label_sub_.Reset();
+    namespace_changed_sub_.Reset();
 
     if (state_store_ != nullptr && state_dirty_listener_id_ != 0) {
         state_store_->RemoveDirtyListener(state_dirty_listener_id_);

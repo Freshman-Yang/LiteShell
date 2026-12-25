@@ -528,6 +528,7 @@ void ThisPcDrivesView::Initialize(
 
     drive_label_sub_.Reset();
     pinned_changed_sub_.Reset();
+    namespace_changed_sub_.Reset();
     if (event_bus_ != nullptr) {
         const auto alive = alive_token_;
         std::weak_ptr<ui::Widget> weak_self = weak_from_this();
@@ -544,7 +545,7 @@ void ThisPcDrivesView::Initialize(
                 const wchar_t upper = static_cast<wchar_t>(std::towupper(ev.drive_letter));
                 UpdateCachedDriveLabelSlot(upper, ev.new_label);
                 for (auto& drv : self->drives_) {
-                    if (drv.drive_letter == upper) {
+                    if (!drv.is_namespace_entry && drv.drive_letter == upper) {
                         drv.volume_label = ev.new_label.empty()
                                                ? DefaultVolumeTypeLabel(drv.drive_type)
                                                : ev.new_label;
@@ -567,6 +568,15 @@ void ThisPcDrivesView::Initialize(
                     static_cast<ThisPcDrivesView*>(locked.get())->RefreshQuickFolders();
                 }
             });
+        namespace_changed_sub_ = event_bus_->SubscribeScoped<events::ShellThisPcNamespaceChangedEvent>(
+            [weak_self, alive](const events::ShellThisPcNamespaceChangedEvent&) {
+                if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (auto locked = weak_self.lock()) {
+                    static_cast<ThisPcDrivesView*>(locked.get())->RefreshNamespaceEntriesFromCache();
+                }
+            });
     }
     PopulateQuickFolders();
 }
@@ -574,6 +584,7 @@ void ThisPcDrivesView::Initialize(
 void ThisPcDrivesView::Shutdown() noexcept {
     drive_label_sub_.Reset();
     pinned_changed_sub_.Reset();
+    namespace_changed_sub_.Reset();
     if (alive_token_) {
         alive_token_->store(false, std::memory_order_release);
     }
@@ -895,8 +906,14 @@ void ThisPcDrivesView::PrefetchVisibleIcons() {
             if (drv.is_offline_or_timeout && drv.drive_type == DRIVE_REMOTE) {
                 continue;
             }
+            std::wstring icon_req_path = drv.is_namespace_entry
+                ? shell_view::ThisPcNamespaceManager::BuildIconRequestPath(drv.namespace_clsid)
+                : drv.root_path;
+            if (icon_req_path.empty()) {
+                continue;
+            }
             shell_view::IconExtractionRequest req{};
-            req.path_or_aumid = drv.root_path;
+            req.path_or_aumid = std::move(icon_req_path);
             req.item_kind = shell_view::ShellItemKind::Directory;
             req.target_size_px = drive_icon_px;
             req.allow_content_thumbnail = false;
@@ -1011,7 +1028,8 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
         // first open / new windows) instead of flashing "Querying capacity..." while probing.
         bool seeded_from_prev = false;
         for (const auto& prev_drive : drives_) {
-            if (prev_drive.drive_letter == letter && prev_drive.drive_type == dtype) {
+            if (!prev_drive.is_namespace_entry &&
+                prev_drive.drive_letter == letter && prev_drive.drive_type == dtype) {
                 tile.volume_label = prev_drive.volume_label;
                 tile.display_title = prev_drive.display_title;
                 tile.file_system_name = prev_drive.file_system_name;
@@ -1061,6 +1079,30 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
         initial_drives.push_back(std::move(tile));
     }
 
+    // Append visible drive-letterless MyComputer\NameSpace virtual entries from cache.
+    for (const auto& ns : shell_view::ThisPcNamespaceManager::GetCachedEntries()) {
+        if (state_store_ != nullptr && !state_store_->IsThisPcNamespaceVisible(ns.clsid)) {
+            continue;
+        }
+        DriveTileEntry tile{};
+        tile.drive_letter = 0;
+        tile.root_path = (ns.kind == shell_view::ThisPcNamespaceKind::FolderBacked)
+                             ? ns.target_folder_path
+                             : std::wstring{};
+        tile.display_title = ns.display_name;
+        tile.capacity_text = ns.subtitle_text;
+        tile.drive_type = DRIVE_UNKNOWN;
+        tile.capacity_ready = false;
+        tile.is_removable_ejectable = false;
+        tile.is_read_only_volume = false;
+        tile.is_namespace_entry = true;
+        tile.namespace_kind = ns.kind;
+        tile.namespace_clsid = ns.clsid;
+        tile.open_exe_path = ns.open_exe_path;
+        tile.open_arguments = ns.open_arguments;
+        initial_drives.push_back(std::move(tile));
+    }
+
     drives_ = std::move(initial_drives);
     if (selected_index_.has_value() && *selected_index_ >= drives_.size()) {
         selected_index_.reset();
@@ -1073,6 +1115,10 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
         PrefetchVisibleIcons();
         return;
     }
+
+    // Refresh MyComputer\NameSpace entries asynchronously on F5 / full refresh so any
+    // changes outside active watches are discovered cleanly off the UI thread.
+    shell_view::ThisPcNamespaceManager::RefreshAsync(thread_pool_, event_bus_, nullptr, true);
 
     // Keep cached volume labels warm for hidden virtual filesystem drives so the
     // "This PC display" menu always displays their real label (e.g. "Google Drive (G:)").
@@ -1098,6 +1144,9 @@ void ThisPcDrivesView::RefreshDrivesAsync() {
     core::EventBus* const ev_bus = event_bus_;
 
     for (size_t idx = 0; idx < drives_.size(); ++idx) {
+        if (drives_[idx].is_namespace_entry) {
+            continue;
+        }
         const wchar_t letter = drives_[idx].drive_letter;
         const std::wstring root = drives_[idx].root_path;
         const UINT dtype = drives_[idx].drive_type;
@@ -1502,6 +1551,73 @@ void ThisPcDrivesView::OnDeviceChange(WPARAM wparam, LPARAM lparam) {
     }
 }
 
+void ThisPcDrivesView::RefreshNamespaceEntriesFromCache() {
+    std::wstring prev_selected_clsid;
+    if (selected_index_.has_value() && *selected_index_ < drives_.size() &&
+        drives_[*selected_index_].is_namespace_entry) {
+        prev_selected_clsid = drives_[*selected_index_].namespace_clsid;
+    }
+
+    drives_.erase(
+        std::remove_if(
+            drives_.begin(),
+            drives_.end(),
+            [](const DriveTileEntry& e) { return e.is_namespace_entry; }),
+        drives_.end());
+
+    for (const auto& ns : shell_view::ThisPcNamespaceManager::GetCachedEntries()) {
+        if (state_store_ != nullptr && !state_store_->IsThisPcNamespaceVisible(ns.clsid)) {
+            continue;
+        }
+        DriveTileEntry tile{};
+        tile.drive_letter = 0;
+        tile.root_path = (ns.kind == shell_view::ThisPcNamespaceKind::FolderBacked)
+                             ? ns.target_folder_path
+                             : std::wstring{};
+        tile.display_title = ns.display_name;
+        tile.capacity_text = ns.subtitle_text;
+        tile.drive_type = DRIVE_UNKNOWN;
+        tile.capacity_ready = false;
+        tile.is_removable_ejectable = false;
+        tile.is_read_only_volume = false;
+        tile.is_namespace_entry = true;
+        tile.namespace_kind = ns.kind;
+        tile.namespace_clsid = ns.clsid;
+        tile.open_exe_path = ns.open_exe_path;
+        tile.open_arguments = ns.open_arguments;
+        drives_.push_back(std::move(tile));
+    }
+
+    if (!prev_selected_clsid.empty()) {
+        selected_index_.reset();
+        for (size_t i = 0; i < drives_.size(); ++i) {
+            if (drives_[i].is_namespace_entry && drives_[i].namespace_clsid == prev_selected_clsid) {
+                selected_index_ = i;
+                break;
+            }
+        }
+    } else if (selected_index_.has_value() && *selected_index_ >= drives_.size()) {
+        selected_index_.reset();
+    }
+
+    if (hovered_index_.has_value() && *hovered_index_ >= drives_.size()) {
+        hovered_index_.reset();
+    }
+    if (hovered_eject_index_.has_value() && *hovered_eject_index_ >= drives_.size()) {
+        hovered_eject_index_.reset();
+    }
+    if (right_pressed_card_index_.has_value() &&
+        (*right_pressed_card_index_ >= drives_.size() ||
+         drives_[*right_pressed_card_index_].is_namespace_entry)) {
+        right_pressed_card_index_.reset();
+    }
+
+    LayoutDriveCards();
+    PrefetchVisibleIcons();
+    NotifySelectionSummary();
+    Invalidate();
+}
+
 ViewportSelectionSummary ThisPcDrivesView::ComputeSelectionSummary() const {
     ViewportSelectionSummary summary;
     summary.total_items = (HasVisibleQuickFolders() ? quick_folders_.size() : 0) + drives_.size();
@@ -1520,6 +1636,9 @@ ViewportSelectionSummary ThisPcDrivesView::ComputeSelectionSummary() const {
 namespace {
 
 [[nodiscard]] bool IsDriveTileRenameable(const DriveTileEntry& drv) noexcept {
+    if (drv.is_namespace_entry) {
+        return false;
+    }
     return (drv.drive_type == DRIVE_FIXED || drv.drive_type == DRIVE_REMOVABLE) &&
            drv.media_kind != os::DriveMediaKind::VirtualFileSystem &&
            !drv.is_read_only_volume &&
@@ -1541,6 +1660,9 @@ wchar_t ThisPcDrivesView::GetSelectedEjectableDriveLetter() const noexcept {
         return 0;
     }
     const auto& drv = drives_[*selected_index_];
+    if (drv.is_namespace_entry) {
+        return 0;
+    }
     if (drv.is_removable_ejectable || drv.drive_type == DRIVE_CDROM) {
         return drv.drive_letter;
     }
@@ -1552,6 +1674,9 @@ wchar_t ThisPcDrivesView::GetSelectedFormattableDriveLetter() const noexcept {
         return 0;
     }
     const auto& drv = drives_[*selected_index_];
+    if (drv.is_namespace_entry) {
+        return 0;
+    }
     if (drv.drive_type != DRIVE_REMOTE &&
         drv.drive_type != DRIVE_CDROM &&
         drv.drive_type != DRIVE_RAMDISK &&
@@ -1921,10 +2046,14 @@ shell_view::DropTargetHitResult ThisPcDrivesView::HitTestOleDropTarget(PointF wi
         const auto hit_idx = HitTestCardIndex(local_pt);
         if (hit_idx.has_value() && *hit_idx < drives_.size()) {
             const auto& drv = drives_[*hit_idx];
-            if (drv.bitlocker_state != DriveBitLockerState::Locked &&
-                !drv.is_offline_or_timeout &&
-                !drv.is_read_only_volume &&
-                drv.drive_type != DRIVE_CDROM) {
+            const bool can_drop_on_tile = drv.is_namespace_entry
+                ? (drv.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked &&
+                   !drv.root_path.empty())
+                : (drv.bitlocker_state != DriveBitLockerState::Locked &&
+                   !drv.is_offline_or_timeout &&
+                   !drv.is_read_only_volume &&
+                   drv.drive_type != DRIVE_CDROM);
+            if (can_drop_on_tile) {
                 next_drv_hov = hit_idx;
                 result.kind = shell_view::DropEntityKind::SubFolderItem;
                 result.target_path = drv.root_path;
@@ -2546,10 +2675,13 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
             48.0f,
             48.0f);
         ID2D1Bitmap1* icon_bmp = nullptr;
-        const bool skip_shell_icon = (drv.is_offline_or_timeout && drv.drive_type == DRIVE_REMOTE);
-        if (icon_pipeline_ && !skip_shell_icon) {
+        const bool skip_shell_icon = (!drv.is_namespace_entry && drv.is_offline_or_timeout && drv.drive_type == DRIVE_REMOTE);
+        const std::wstring icon_req_path = drv.is_namespace_entry
+            ? shell_view::ThisPcNamespaceManager::BuildIconRequestPath(drv.namespace_clsid)
+            : drv.root_path;
+        if (icon_pipeline_ && !skip_shell_icon && !icon_req_path.empty()) {
             shell_view::IconExtractionRequest req{};
-            req.path_or_aumid = drv.root_path;
+            req.path_or_aumid = icon_req_path;
             req.item_kind = shell_view::ShellItemKind::Directory;
             req.target_size_px = icon_px;
             req.allow_content_thumbnail = false;
@@ -2595,7 +2727,11 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
                            : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                 nullptr);
         } else {
-            const FluentIconGlyph fallback = ResolveDriveFallbackGlyph(drv.drive_type, drv.media_kind);
+            const FluentIconGlyph fallback = drv.is_namespace_entry
+                ? (drv.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked
+                       ? FluentIconGlyph::Folder
+                       : FluentIconGlyph::HardDrive)
+                : ResolveDriveFallbackGlyph(drv.drive_type, drv.media_kind);
             ctx.brushes->DrawIconGlyph(
                 ctx.dc,
                 fallback,
@@ -2647,6 +2783,7 @@ void ThisPcDrivesView::OnPaint(const ui::PaintContext& ctx) {
 
         // Clean Regular Drive Title: "本地磁盘 (C:)" (suppress underneath InlineRenameController edit box when actively renaming)
         const bool is_renaming_drive =
+            !drv.is_namespace_entry &&
             rename_controller_.IsRenaming() &&
             _wcsicmp(rename_controller_.GetActiveTarget().full_path_or_id.c_str(), drv.root_path.c_str()) == 0;
         if (!is_renaming_drive && text_w > 4.0f) {
@@ -3285,8 +3422,14 @@ void ThisPcDrivesView::OnKeyDown(ui::KeyEvent& event) {
         }
         if (drives_section_expanded_ && selected_index_.has_value() && *selected_index_ < drives_.size()) {
             const auto& drv = drives_[*selected_index_];
-            if (drv.bitlocker_state != DriveBitLockerState::Locked && !drv.is_offline_or_timeout &&
-                drv.drive_type != DRIVE_CDROM && file_op_engine_ != nullptr &&
+            const bool can_paste_here = drv.is_namespace_entry
+                ? (drv.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked &&
+                   !drv.root_path.empty())
+                : (drv.bitlocker_state != DriveBitLockerState::Locked &&
+                   !drv.is_offline_or_timeout &&
+                   !drv.is_read_only_volume &&
+                   drv.drive_type != DRIVE_CDROM);
+            if (can_paste_here && file_op_engine_ != nullptr &&
                 shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
                 const HWND hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
                 const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
@@ -3435,6 +3578,16 @@ void ThisPcDrivesView::ActivateDriveAtIndex(size_t index, SidebarOpenDisposition
         return;
     }
     const auto& drv = drives_[index];
+    if (drv.is_namespace_entry) {
+        if (drv.namespace_kind == shell_view::ThisPcNamespaceKind::CommandLaunch) {
+            shell_view::ThisPcNamespaceManager::LaunchCommandAsync(
+                drv.open_exe_path,
+                drv.open_arguments);
+        } else if (!drv.root_path.empty() && on_navigate_drive_) {
+            on_navigate_drive_(drv.root_path, disposition);
+        }
+        return;
+    }
     if (drv.bitlocker_state == DriveBitLockerState::Locked) {
         LaunchBitLockerUnlockUi(drv.drive_letter);
         return;
@@ -3610,6 +3763,175 @@ void ThisPcDrivesView::ShowDriveContextMenu(
         context_menu_host_ ? context_menu_host_->GetPinnedManager() : nullptr;
     shell_view::FileOperationEngine* file_op = file_op_engine_;
     core::ThreadPool* thread_pool = thread_pool_;
+
+    if (drv.is_namespace_entry) {
+        std::vector<ui::PopupMenuItem> ns_items;
+        if (drv.namespace_kind == shell_view::ThisPcNamespaceKind::CommandLaunch) {
+            {
+                ui::PopupMenuItem open_it{};
+                open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+                open_it.shortcut_hint = L"Enter";
+                open_it.icon = core::FluentIconGlyph::OpenInNewWindow;
+                open_it.on_invoke = [exe = drv.open_exe_path, args = drv.open_arguments]() {
+                    shell_view::ThisPcNamespaceManager::LaunchCommandAsync(exe, args);
+                };
+                ns_items.push_back(std::move(open_it));
+            }
+            if (state_store_ != nullptr && !drv.namespace_clsid.empty()) {
+                ns_items.push_back(ui::PopupMenuItem::Separator());
+                ui::PopupMenuItem hide_it{};
+                hide_it.label = is_en ? L"Hide from This PC" : ZhUiC(L"从此电脑隐藏");
+                hide_it.icon = core::FluentIconGlyph::Hide;
+                hide_it.on_invoke = [weak_self, store = state_store_, clsid = drv.namespace_clsid,
+                                     on_changed = on_this_pc_drive_visibility_changed_]() {
+                    store->SetThisPcNamespaceVisibility(clsid, false);
+                    if (on_changed) {
+                        on_changed();
+                    } else if (auto locked = weak_self.lock()) {
+                        static_cast<ThisPcDrivesView*>(locked.get())->RefreshNamespaceEntriesFromCache();
+                    }
+                };
+                ns_items.push_back(std::move(hide_it));
+            }
+        } else {
+            // FolderBacked MyComputer\NameSpace entry
+            {
+                ui::PopupMenuItem open_it{};
+                open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+                open_it.shortcut_hint = L"Enter";
+                open_it.icon = core::FluentIconGlyph::Folder;
+                open_it.on_invoke = [weak_self, root = drv.root_path]() {
+                    if (auto locked = weak_self.lock()) {
+                        auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                        if (self->on_navigate_drive_ && !root.empty()) {
+                            self->on_navigate_drive_(root, SidebarOpenDisposition::CurrentTab);
+                        }
+                    }
+                };
+                ns_items.push_back(std::move(open_it));
+            }
+            {
+                ui::PopupMenuItem open_tab{};
+                open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
+                open_tab.icon = core::FluentIconGlyph::Add;
+                open_tab.on_invoke = [weak_self, root = drv.root_path]() {
+                    if (auto locked = weak_self.lock()) {
+                        auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                        if (self->on_navigate_drive_ && !root.empty()) {
+                            self->on_navigate_drive_(root, SidebarOpenDisposition::NewForegroundTab);
+                        }
+                    }
+                };
+                ns_items.push_back(std::move(open_tab));
+            }
+            {
+                ui::PopupMenuItem open_win{};
+                open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
+                open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
+                open_win.on_invoke = [weak_self, root = drv.root_path]() {
+                    if (auto locked = weak_self.lock()) {
+                        auto* self = static_cast<ThisPcDrivesView*>(locked.get());
+                        if (self->on_navigate_drive_ && !root.empty()) {
+                            self->on_navigate_drive_(root, SidebarOpenDisposition::NewWindow);
+                        }
+                    }
+                };
+                ns_items.push_back(std::move(open_win));
+            }
+
+            ns_items.push_back(ui::PopupMenuItem::Separator());
+
+            if (pinned_mgr != nullptr && !drv.root_path.empty()) {
+                const bool in_qa = pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, drv.root_path);
+                ui::PopupMenuItem qa_it{};
+                qa_it.label = in_qa ? (is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
+                                    : (is_en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
+                qa_it.icon = in_qa ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+                qa_it.on_invoke = [pinned_mgr, root = drv.root_path, title = drv.display_title]() {
+                    (void)pinned_mgr->TogglePinItem(events::PinTargetArea::QuickAccess, root, title);
+                };
+                ns_items.push_back(std::move(qa_it));
+            }
+
+            if (state_store_ != nullptr && !drv.namespace_clsid.empty()) {
+                ui::PopupMenuItem hide_it{};
+                hide_it.label = is_en ? L"Hide from This PC" : ZhUiC(L"从此电脑隐藏");
+                hide_it.icon = core::FluentIconGlyph::Hide;
+                hide_it.on_invoke = [weak_self, store = state_store_, clsid = drv.namespace_clsid,
+                                     on_changed = on_this_pc_drive_visibility_changed_]() {
+                    store->SetThisPcNamespaceVisibility(clsid, false);
+                    if (on_changed) {
+                        on_changed();
+                    } else if (auto locked = weak_self.lock()) {
+                        static_cast<ThisPcDrivesView*>(locked.get())->RefreshNamespaceEntriesFromCache();
+                    }
+                };
+                ns_items.push_back(std::move(hide_it));
+            }
+
+            if (!drv.root_path.empty()) {
+                {
+                    ui::PopupMenuItem term_it{};
+                    term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+                    term_it.icon = core::FluentIconGlyph::Terminal;
+                    term_it.on_invoke = [root = drv.root_path]() {
+                        shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(root);
+                    };
+                    ns_items.push_back(std::move(term_it));
+                }
+                {
+                    ui::PopupMenuItem copy_path{};
+                    copy_path.label = is_en ? L"Copy as path" : ZhUiC(L"复制路径");
+                    copy_path.shortcut_hint = L"Ctrl+Shift+C";
+                    copy_path.icon = core::FluentIconGlyph::ClipboardList;
+                    copy_path.on_invoke = [root = drv.root_path, hwnd]() {
+                        const std::array<std::wstring, 1> single{root};
+                        const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                        (void)shell_view::FileOperationEngine::CopyQuotedPathsToClipboard(single, valid_owner);
+                    };
+                    ns_items.push_back(std::move(copy_path));
+                }
+            }
+
+            if (!drv.root_path.empty() && file_op != nullptr &&
+                shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+                ns_items.push_back(ui::PopupMenuItem::Separator());
+                ui::PopupMenuItem paste_it{};
+                paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+                paste_it.shortcut_hint = L"Ctrl+V";
+                paste_it.icon = core::FluentIconGlyph::Paste;
+                paste_it.on_invoke = [file_op, root = drv.root_path, hwnd]() {
+                    const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                    (void)file_op->PasteFilesFromClipboardAsync(root, valid_owner);
+                };
+                ns_items.push_back(std::move(paste_it));
+            }
+
+            if (!drv.root_path.empty()) {
+                ns_items.push_back(ui::PopupMenuItem::Separator());
+                ui::PopupMenuItem prop_it{};
+                prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
+                prop_it.shortcut_hint = L"Alt+Enter";
+                prop_it.icon = core::FluentIconGlyph::Properties;
+                prop_it.on_invoke = [file_op, root = drv.root_path, hwnd]() {
+                    const HWND valid_owner = (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                    if (file_op != nullptr) {
+                        file_op->ShowNativePropertiesDialogAsync({root}, valid_owner);
+                    } else {
+                        ::SHObjectProperties(valid_owner, SHOP_FILEPATH, root.c_str(), nullptr);
+                    }
+                };
+                ns_items.push_back(std::move(prop_it));
+            }
+        }
+
+        if (custom_placement != nullptr) {
+            (void)popup.ShowWithPlacement(hwnd, *custom_placement, std::move(ns_items));
+        } else {
+            (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(ns_items));
+        }
+        return;
+    }
 
     auto find_drive_idx = [](ThisPcDrivesView* self, wchar_t letter) -> std::optional<size_t> {
         for (size_t i = 0; i < self->drives_.size(); ++i) {
@@ -3906,7 +4228,9 @@ std::vector<ui::PopupMenuItem> ThisPcDrivesView::BuildThisPcDisplayMenuItems(
         }
     }
 
-    if (!virtual_drives.empty()) {
+    const auto ns_entries = shell_view::ThisPcNamespaceManager::GetCachedEntries();
+
+    if (!virtual_drives.empty() || !ns_entries.empty()) {
         items.push_back(ui::PopupMenuItem::Separator());
         for (const auto& vd : virtual_drives) {
             const bool is_visible = state_store->IsVirtualDriveVisibleInThisPc(vd.letter);
@@ -3916,6 +4240,20 @@ std::vector<ui::PopupMenuItem> ThisPcDrivesView::BuildThisPcDisplayMenuItems(
             it.is_checked = is_visible;
             it.on_invoke = [state_store, letter = vd.letter, next_visible, on_drive_visibility_changed]() {
                 state_store->SetVirtualDriveThisPcVisibility(letter, next_visible);
+                if (on_drive_visibility_changed) {
+                    on_drive_visibility_changed();
+                }
+            };
+            items.push_back(std::move(it));
+        }
+        for (const auto& ns : ns_entries) {
+            const bool is_visible = state_store->IsThisPcNamespaceVisible(ns.clsid);
+            const bool next_visible = !is_visible;
+            ui::PopupMenuItem it{};
+            it.label = ns.display_name;
+            it.is_checked = is_visible;
+            it.on_invoke = [state_store, clsid = ns.clsid, next_visible, on_drive_visibility_changed]() {
+                state_store->SetThisPcNamespaceVisibility(clsid, next_visible);
                 if (on_drive_visibility_changed) {
                     on_drive_visibility_changed();
                 }
@@ -4171,6 +4509,11 @@ void ThisPcDrivesView::OpenPropertiesForSelectionOrThisPc() {
         }
     } else if (selected_index_.has_value() && *selected_index_ < drives_.size()) {
         const auto& drv = drives_[*selected_index_];
+        if (drv.is_namespace_entry &&
+            (drv.namespace_kind != shell_view::ThisPcNamespaceKind::FolderBacked ||
+             drv.root_path.empty())) {
+            return;
+        }
         if (file_op_engine_ != nullptr) {
             file_op_engine_->ShowNativePropertiesDialogAsync({drv.root_path}, hwnd);
         } else {

@@ -8,6 +8,8 @@ add_library(LiteShell.ShellView STATIC
     DesktopNamespaceModel.cpp
     CloudSyncRootManager.h
     CloudSyncRootManager.cpp
+    ThisPcNamespaceManager.h
+    ThisPcNamespaceManager.cpp
     IconExtractionPipeline.h
     IconExtractionPipeline.cpp
     PinnedItemsManager.h

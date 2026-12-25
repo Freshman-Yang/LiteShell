@@ -5,6 +5,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "shell_view/OpenWithManager.h"
+#include "shell_view/ThisPcNamespaceManager.h"
 #include "ui/controls/MessageDialogWindow.h"
 
 #include <commoncontrols.h>
@@ -893,6 +894,26 @@ bool IconExtractionPipeline::Initialize(
             [](const events::ThemeAndMaterialChangedEvent& ev) {
                 g_prefer_light_uwp_logos.store(!ev.isDarkMode, std::memory_order_release);
             });
+        namespace_changed_sub_ = event_bus_->SubscribeScoped<events::ShellThisPcNamespaceChangedEvent>(
+            [this](const events::ShellThisPcNamespaceChangedEvent& ev) {
+                if (ev.changed_clsids.empty()) {
+                    return;
+                }
+                std::vector<std::wstring> icon_paths;
+                icon_paths.reserve(ev.changed_clsids.size());
+                for (const auto& clsid : ev.changed_clsids) {
+                    std::wstring req_path = ThisPcNamespaceManager::BuildIconRequestPath(clsid);
+                    if (!req_path.empty()) {
+                        icon_paths.push_back(std::move(req_path));
+                    }
+                }
+                if (!icon_paths.empty()) {
+                    this->InvalidatePaths(icon_paths);
+                    if (event_bus_ != nullptr) {
+                        event_bus_->Publish(events::ShellItemIconChangedEvent{std::move(icon_paths)});
+                    }
+                }
+            });
         StartShellNotifyWatcherIfNeeded();
     }
 
@@ -906,6 +927,7 @@ void IconExtractionPipeline::Shutdown() noexcept {
     device_recovered_sub_.Reset();
     assoc_changed_sub_.Reset();
     theme_changed_sub_.Reset();
+    namespace_changed_sub_.Reset();
     StopShellNotifyWatcher();
     if (async_lifetime_) {
         async_lifetime_->alive.store(false, std::memory_order_release);
@@ -1207,19 +1229,22 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
 
     constexpr UINT kMsgShellChange = WM_APP + 0x53;
     constexpr UINT_PTR kTimerDebounce = 1;
+    constexpr UINT_PTR kTimerNamespaceDebounce = 2;
     constexpr wchar_t kWatcherClassName[] = L"LiteShellIconNotifyWnd";
 
     struct WatcherCtx {
         IconExtractionPipeline* pipeline = nullptr;
         std::shared_ptr<AsyncLifetime> lifetime;
         bool timer_armed = false;
+        bool namespace_timer_armed = false;
+        bool namespace_debounce_fired = false;
         bool global_update = false;
         DWORD drive_arrival_mask = 0;
         DWORD drive_removal_mask = 0;
         bool drive_media_change = false;
         std::vector<std::wstring> pending_paths;
         std::unordered_set<uint64_t> pending_hashes;
-    } wctx{this, async_lifetime_, false, false, 0, 0, false, {}, {}};
+    } wctx{this, async_lifetime_, false, false, false, false, 0, 0, false, {}, {}};
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1350,6 +1375,12 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
             }
             return 0;
         }
+        if (msg == WM_TIMER && wp == kTimerNamespaceDebounce && ctx != nullptr) {
+            ::KillTimer(hwnd, kTimerNamespaceDebounce);
+            ctx->namespace_timer_armed = false;
+            ctx->namespace_debounce_fired = true;
+            return 0;
+        }
         if (msg == WM_TIMER && wp == kTimerDebounce && ctx != nullptr) {
             ::KillTimer(hwnd, kTimerDebounce);
             ctx->timer_armed = false;
@@ -1461,18 +1492,27 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
     }
 
     // Zero-polling event-driven watch for standard Windows drive custom icon/label registry keys
-    // (e.g. virtual drives like Google Drive / Dokan / WinFsp writing DefaultIcon shortly after mount).
-    struct DriveIconRegWatch {
+    // (e.g. virtual drives like Google Drive / Dokan / WinFsp writing DefaultIcon shortly after mount)
+    // and MyComputer\NameSpace virtual entries (e.g. Baidu Netdisk / folder-backed virtual drives).
+    enum class RegWatchKind : uint8_t {
+        DriveIcon = 0,
+        ThisPcNamespace = 1,
+    };
+
+    struct RegKeyWatch {
+        RegWatchKind kind = RegWatchKind::DriveIcon;
         HKEY root = nullptr;
-        std::vector<const wchar_t*> chain; // Most specific (index 0) -> coarsest safe ancestor
+        std::vector<std::wstring> chain; // Most specific (index 0) -> coarsest safe ancestor
         HKEY key = nullptr;
         size_t active_depth = 0;
         HANDLE event = nullptr;
         bool armed = false;
+        std::wstring tag; // Canonical CLSID for dynamic per-CLSID watches
     };
 
-    std::vector<DriveIconRegWatch> drive_reg_watches;
-    drive_reg_watches.push_back(DriveIconRegWatch{
+    std::vector<RegKeyWatch> drive_reg_watches;
+    drive_reg_watches.push_back(RegKeyWatch{
+        RegWatchKind::DriveIcon,
         HKEY_CURRENT_USER,
         {
             L"Software\\Classes\\Applications\\Explorer.exe\\Drives",
@@ -1480,31 +1520,62 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
             L"Software\\Classes\\Applications",
             L"Software\\Classes",
         },
-        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false});
-    drive_reg_watches.push_back(DriveIconRegWatch{
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false, {}});
+    drive_reg_watches.push_back(RegKeyWatch{
+        RegWatchKind::DriveIcon,
         HKEY_LOCAL_MACHINE,
         {
             L"SOFTWARE\\Classes\\Applications\\Explorer.exe\\Drives",
             L"SOFTWARE\\Classes\\Applications\\Explorer.exe",
             L"SOFTWARE\\Classes\\Applications",
         },
-        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false});
-    drive_reg_watches.push_back(DriveIconRegWatch{
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false, {}});
+    drive_reg_watches.push_back(RegKeyWatch{
+        RegWatchKind::DriveIcon,
         HKEY_CURRENT_USER,
         {
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons",
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
         },
-        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false});
-    drive_reg_watches.push_back(DriveIconRegWatch{
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false, {}});
+    drive_reg_watches.push_back(RegKeyWatch{
+        RegWatchKind::DriveIcon,
         HKEY_LOCAL_MACHINE,
         {
             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons",
             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer",
         },
-        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false});
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false, {}});
 
-    auto arm_drive_reg_watch = [](DriveIconRegWatch& w) noexcept {
+    // Static watches for MyComputer\NameSpace and HideMyComputerIcons (HKCU/HKLM).
+    drive_reg_watches.push_back(RegKeyWatch{
+        RegWatchKind::ThisPcNamespace,
+        HKEY_CURRENT_USER,
+        {
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace",
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer",
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
+        },
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false, {}});
+    drive_reg_watches.push_back(RegKeyWatch{
+        RegWatchKind::ThisPcNamespace,
+        HKEY_LOCAL_MACHINE,
+        {
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer\\NameSpace",
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\MyComputer",
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer",
+        },
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false, {}});
+    drive_reg_watches.push_back(RegKeyWatch{
+        RegWatchKind::ThisPcNamespace,
+        HKEY_CURRENT_USER,
+        {
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideMyComputerIcons",
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer",
+        },
+        nullptr, 0, ::CreateEventW(nullptr, FALSE, FALSE, nullptr), false, {}});
+
+    auto arm_drive_reg_watch = [](RegKeyWatch& w) noexcept {
         if (w.event == nullptr) {
             return;
         }
@@ -1512,7 +1583,7 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
         if (w.key != nullptr && w.active_depth > 0) {
             for (size_t i = 0; i < w.active_depth; ++i) {
                 HKEY tighter = nullptr;
-                if (::RegOpenKeyExW(w.root, w.chain[i], 0, KEY_NOTIFY | KEY_READ, &tighter) == ERROR_SUCCESS) {
+                if (::RegOpenKeyExW(w.root, w.chain[i].c_str(), 0, KEY_NOTIFY | KEY_READ, &tighter) == ERROR_SUCCESS) {
                     ::RegCloseKey(w.key);
                     w.key = tighter;
                     w.active_depth = i;
@@ -1524,7 +1595,7 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
         if (w.key == nullptr) {
             for (size_t i = 0; i < w.chain.size(); ++i) {
                 HKEY opened = nullptr;
-                if (::RegOpenKeyExW(w.root, w.chain[i], 0, KEY_NOTIFY | KEY_READ, &opened) == ERROR_SUCCESS) {
+                if (::RegOpenKeyExW(w.root, w.chain[i].c_str(), 0, KEY_NOTIFY | KEY_READ, &opened) == ERROR_SUCCESS) {
                     w.key = opened;
                     w.active_depth = i;
                     w.armed = false;
@@ -1548,7 +1619,7 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
             w.armed = false;
             for (size_t i = 0; i < w.chain.size(); ++i) {
                 HKEY opened = nullptr;
-                if (::RegOpenKeyExW(w.root, w.chain[i], 0, KEY_NOTIFY | KEY_READ, &opened) == ERROR_SUCCESS) {
+                if (::RegOpenKeyExW(w.root, w.chain[i].c_str(), 0, KEY_NOTIFY | KEY_READ, &opened) == ERROR_SUCCESS) {
                     w.key = opened;
                     w.active_depth = i;
                     const bool is_tgt = (w.active_depth == 0);
@@ -1563,6 +1634,122 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
             }
         }
         w.armed = (w.key != nullptr && rc == ERROR_SUCCESS);
+    };
+
+    // Dynamic per-CLSID watches (up to 8 active MyComputer\NameSpace entries) to detect
+    // live DefaultIcon / LocalizedString / InfoTip / TargetFolderPath edits with zero noise.
+    constexpr size_t kMaxDynamicNamespaceClsidWatches = 8u;
+    std::vector<RegKeyWatch> ns_clsid_watches;
+
+    auto close_reg_watch = [](RegKeyWatch& w) noexcept {
+        if (w.key != nullptr) {
+            ::RegCloseKey(w.key);
+            w.key = nullptr;
+        }
+        if (w.event != nullptr) {
+            ::CloseHandle(w.event);
+            w.event = nullptr;
+        }
+        w.armed = false;
+    };
+
+    auto sync_ns_clsid_watches = [&]() {
+        const auto entries = ThisPcNamespaceManager::GetCachedEntries();
+        std::vector<std::wstring> desired_clsids;
+        desired_clsids.reserve((std::min)(entries.size(), kMaxDynamicNamespaceClsidWatches));
+        for (const auto& entry : entries) {
+            if (desired_clsids.size() >= kMaxDynamicNamespaceClsidWatches) {
+                break;
+            }
+            desired_clsids.push_back(entry.clsid);
+        }
+
+        // Remove watches for CLSIDs no longer active, disarmed zombies (e.g. key deleted
+        // & recreated during app update), or HKLM watches now superseded by an HKCU override.
+        for (auto it = ns_clsid_watches.begin(); it != ns_clsid_watches.end();) {
+            const bool still_active = std::find(
+                desired_clsids.begin(), desired_clsids.end(), it->tag) != desired_clsids.end();
+            bool superseded_by_hkcu = false;
+            if (still_active && it->armed && it->root == HKEY_LOCAL_MACHINE) {
+                std::wstring hkcu_sub = L"Software\\Classes\\CLSID\\" + it->tag;
+                HKEY probe = nullptr;
+                if (::RegOpenKeyExW(
+                        HKEY_CURRENT_USER, hkcu_sub.c_str(), 0, KEY_NOTIFY | KEY_READ, &probe) ==
+                    ERROR_SUCCESS) {
+                    ::RegCloseKey(probe);
+                    superseded_by_hkcu = true;
+                }
+            }
+            if (!still_active || !it->armed || superseded_by_hkcu) {
+                close_reg_watch(*it);
+                it = ns_clsid_watches.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // Add watches for newly active CLSIDs (HKCU first, fallback HKLM; never watch broad CLSID root).
+        for (const auto& clsid : desired_clsids) {
+            const bool already_watched = std::any_of(
+                ns_clsid_watches.begin(),
+                ns_clsid_watches.end(),
+                [&](const RegKeyWatch& w) { return w.tag == clsid; });
+            if (already_watched) {
+                continue;
+            }
+            std::wstring hkcu_sub = L"Software\\Classes\\CLSID\\" + clsid;
+            HKEY probe = nullptr;
+            HKEY chosen_root = HKEY_CURRENT_USER;
+            std::wstring chosen_sub = hkcu_sub;
+            if (::RegOpenKeyExW(HKEY_CURRENT_USER, hkcu_sub.c_str(), 0, KEY_NOTIFY | KEY_READ, &probe) ==
+                ERROR_SUCCESS) {
+                ::RegCloseKey(probe);
+            } else {
+                std::wstring hklm_sub = L"SOFTWARE\\Classes\\CLSID\\" + clsid;
+                if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, hklm_sub.c_str(), 0, KEY_NOTIFY | KEY_READ, &probe) ==
+                    ERROR_SUCCESS) {
+                    ::RegCloseKey(probe);
+                    chosen_root = HKEY_LOCAL_MACHINE;
+                    chosen_sub = std::move(hklm_sub);
+                } else {
+                    continue;
+                }
+            }
+            RegKeyWatch w{};
+            w.kind = RegWatchKind::ThisPcNamespace;
+            w.root = chosen_root;
+            w.chain = {std::move(chosen_sub)};
+            w.event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            w.tag = clsid;
+            arm_drive_reg_watch(w);
+            if (w.armed) {
+                ns_clsid_watches.push_back(std::move(w));
+            } else {
+                close_reg_watch(w);
+            }
+        }
+    };
+
+    auto notify_namespace_changes_to_main = [&](std::vector<std::wstring> changed_clsids) {
+        if (shell_notify_stop_.load(std::memory_order_acquire) || event_bus_ == nullptr) {
+            return;
+        }
+        IconExtractionPipeline* pipe = this;
+        auto lifetime = async_lifetime_;
+        event_bus_->PostCallbackToMainThread(
+            [pipe, lifetime, changed_clsids = std::move(changed_clsids)]() mutable {
+                if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
+                    !pipe->initialized_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (pipe->event_bus_ != nullptr) {
+                    // Icon invalidation & ShellItemIconChangedEvent fan-out are handled
+                    // centrally by IconExtractionPipeline::namespace_changed_sub_ (subscribed
+                    // before UI views), ensuring both watcher and F5 RefreshAsync stay in sync.
+                    pipe->event_bus_->Publish(
+                        events::ShellThisPcNamespaceChangedEvent{std::move(changed_clsids)});
+                }
+            });
     };
 
     auto read_reg_default_str = [](HKEY parent, const wchar_t* subkey) -> std::wstring {
@@ -1654,17 +1841,32 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
         arm_drive_reg_watch(w);
     }
     std::vector<std::wstring> last_drive_icon_sigs = snapshot_drive_icon_regs();
+    {
+        std::vector<std::wstring> initial_changed_clsids;
+        if (ThisPcNamespaceManager::RefreshSyncAndDetectChanges(&initial_changed_clsids) &&
+            !initial_changed_clsids.empty()) {
+            notify_namespace_changes_to_main(std::move(initial_changed_clsids));
+        }
+        sync_ns_clsid_watches();
+    }
 
     if (notify_id != 0 || msg_hwnd != nullptr) {
         while (!shell_notify_stop_.load(std::memory_order_acquire)) {
-            HANDLE wait_handles[5]{};
-            size_t watch_map[5]{};
+            constexpr size_t kMaxWatcherHandles = 24u;
+            HANDLE wait_handles[kMaxWatcherHandles]{};
+            RegKeyWatch* watch_ptrs[kMaxWatcherHandles]{};
             DWORD handle_count = 0;
             wait_handles[handle_count++] = shell_notify_stop_event_;
-            for (size_t i = 0; i < drive_reg_watches.size(); ++i) {
-                if (drive_reg_watches[i].armed && drive_reg_watches[i].event != nullptr) {
-                    watch_map[handle_count] = i;
-                    wait_handles[handle_count++] = drive_reg_watches[i].event;
+            for (auto& w : drive_reg_watches) {
+                if (w.armed && w.event != nullptr && handle_count < kMaxWatcherHandles) {
+                    watch_ptrs[handle_count] = &w;
+                    wait_handles[handle_count++] = w.event;
+                }
+            }
+            for (auto& w : ns_clsid_watches) {
+                if (w.armed && w.event != nullptr && handle_count < kMaxWatcherHandles) {
+                    watch_ptrs[handle_count] = &w;
+                    wait_handles[handle_count++] = w.event;
                 }
             }
 
@@ -1674,26 +1876,37 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
                 break;
             }
             if (wait_res > WAIT_OBJECT_0 && wait_res < WAIT_OBJECT_0 + handle_count) {
-                const size_t fired_idx = watch_map[wait_res - WAIT_OBJECT_0];
-                // Re-arm BEFORE reading the snapshot so consecutive key/value writes are never missed.
-                arm_drive_reg_watch(drive_reg_watches[fired_idx]);
-                std::vector<std::wstring> new_sigs = snapshot_drive_icon_regs();
-                bool any_changed = false;
-                for (size_t i = 0; i < 26; ++i) {
-                    if (new_sigs[i] != last_drive_icon_sigs[i]) {
-                        last_drive_icon_sigs[i] = std::move(new_sigs[i]);
-                        std::wstring root_path{static_cast<wchar_t>(L'A' + i), L':', L'\\'};
-                        const uint64_t h = HashNormalizedPathFnv1a64(root_path);
-                        if (h != 0 && wctx.pending_hashes.insert(h).second &&
-                            wctx.pending_paths.size() < 64u) {
-                            wctx.pending_paths.push_back(std::move(root_path));
-                            any_changed = true;
+                RegKeyWatch* fired = watch_ptrs[wait_res - WAIT_OBJECT_0];
+                if (fired != nullptr) {
+                    // Re-arm BEFORE reading the snapshot so consecutive key/value writes are never missed.
+                    arm_drive_reg_watch(*fired);
+                    if (fired->kind == RegWatchKind::DriveIcon) {
+                        std::vector<std::wstring> new_sigs = snapshot_drive_icon_regs();
+                        bool any_changed = false;
+                        for (size_t i = 0; i < 26; ++i) {
+                            if (new_sigs[i] != last_drive_icon_sigs[i]) {
+                                last_drive_icon_sigs[i] = std::move(new_sigs[i]);
+                                std::wstring root_path{static_cast<wchar_t>(L'A' + i), L':', L'\\'};
+                                const uint64_t h = HashNormalizedPathFnv1a64(root_path);
+                                if (h != 0 && wctx.pending_hashes.insert(h).second &&
+                                    wctx.pending_paths.size() < 64u) {
+                                    wctx.pending_paths.push_back(std::move(root_path));
+                                    any_changed = true;
+                                }
+                            }
+                        }
+                        if (any_changed && msg_hwnd != nullptr && !wctx.timer_armed) {
+                            wctx.timer_armed = true;
+                            ::SetTimer(msg_hwnd, kTimerDebounce, 80, nullptr);
+                        }
+                    } else if (fired->kind == RegWatchKind::ThisPcNamespace) {
+                        if (msg_hwnd != nullptr) {
+                            wctx.namespace_timer_armed = true;
+                            ::SetTimer(msg_hwnd, kTimerNamespaceDebounce, 100, nullptr);
+                        } else {
+                            wctx.namespace_debounce_fired = true;
                         }
                     }
-                }
-                if (any_changed && msg_hwnd != nullptr && !wctx.timer_armed) {
-                    wctx.timer_armed = true;
-                    ::SetTimer(msg_hwnd, kTimerDebounce, 80, nullptr);
                 }
             }
             MSG msg{};
@@ -1704,19 +1917,29 @@ void IconExtractionPipeline::ShellNotifyWatcherLoop() {
                 ::TranslateMessage(&msg);
                 ::DispatchMessageW(&msg);
             }
+            if (wctx.namespace_debounce_fired) {
+                wctx.namespace_debounce_fired = false;
+                std::vector<std::wstring> changed_clsids;
+                const bool changed =
+                    ThisPcNamespaceManager::RefreshSyncAndDetectChanges(&changed_clsids);
+                // Unconditionally resync dynamic per-CLSID watches so zombie watches after
+                // key delete+recreate or races with F5 RefreshAsync are always repaired.
+                sync_ns_clsid_watches();
+                if (changed) {
+                    notify_namespace_changes_to_main(std::move(changed_clsids));
+                }
+            }
         }
         if (notify_id != 0) {
             ::SHChangeNotifyDeregister(notify_id);
         }
     }
 
+    for (auto& w : ns_clsid_watches) {
+        close_reg_watch(w);
+    }
     for (auto& w : drive_reg_watches) {
-        if (w.key != nullptr) {
-            ::RegCloseKey(w.key);
-        }
-        if (w.event != nullptr) {
-            ::CloseHandle(w.event);
-        }
+        close_reg_watch(w);
     }
 
     if (root_pidl != nullptr) {
@@ -2144,10 +2367,15 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
 
     IconExtractionRequest worker_req = req;
     uint64_t tracked_path_hash = 0;
-    if (!req.is_uwp_aumid &&
-        !req.path_or_aumid.empty() &&
-        !req.path_or_aumid.starts_with(L"shell:") &&
-        !req.path_or_aumid.starts_with(L"::{")) {
+    std::wstring tracked_ns_clsid;
+    const bool is_this_pc_ns_icon =
+        !req.is_uwp_aumid &&
+        ThisPcNamespaceManager::TryParseIconRequestPath(req.path_or_aumid, tracked_ns_clsid);
+    if (is_this_pc_ns_icon ||
+        (!req.is_uwp_aumid &&
+         !req.path_or_aumid.empty() &&
+         !req.path_or_aumid.starts_with(L"shell:") &&
+         !req.path_or_aumid.starts_with(L"::{"))) {
         const std::wstring clean_track = FileSystemUtils::StripExtendedLengthPrefix(req.path_or_aumid);
         tracked_path_hash = HashNormalizedPathFnv1a64(clean_track);
     }
@@ -4097,6 +4325,42 @@ Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(
         }
         // Always terminate VirtualLinux here so it never falls through to UNC/Shell network probing.
         return ExtractStockIconPixels(SIID_WORLD, size_px);
+    } else if (std::wstring ns_clsid;
+               ThisPcNamespaceManager::TryParseIconRequestPath(req.path_or_aumid, ns_clsid)) {
+        const auto ns_entry = ThisPcNamespaceManager::FindCachedByClsid(ns_clsid);
+        if (ns_entry.has_value()) {
+            if (!ns_entry->icon_resource.empty()) {
+                std::wstring icon_file;
+                int icon_idx = 0;
+                if (CloudSyncRootManager::ParseIconResourceLocation(
+                        ns_entry->icon_resource, icon_file, icon_idx)) {
+                    if (auto ns_bmp = ExtractIconPixelsFromFileAndIndex(icon_file, icon_idx, size_px);
+                        ns_bmp.has_value() && ns_bmp->IsValid()) {
+                        CompositeOverlaysInPlace(*ns_bmp, req.overlay_flags);
+                        return Result<core::CpuBitmapData>::Ok(std::move(*ns_bmp));
+                    }
+                }
+            }
+            if (ns_entry->kind == ThisPcNamespaceKind::FolderBacked) {
+                if (!ns_entry->target_folder_path.empty()) {
+                    if (auto folder_res = ExtractViaShellItemImageFactory(
+                            ns_entry->target_folder_path, size_px, false, false);
+                        folder_res.IsOk()) {
+                        CompositeOverlaysInPlace(folder_res.Value(), req.overlay_flags);
+                        return folder_res;
+                    }
+                }
+                return ExtractStockIconPixels(SIID_FOLDER, size_px);
+            }
+            if (!ns_entry->open_exe_path.empty()) {
+                if (auto exe_bmp = ExtractIconPixelsFromFileAndIndex(ns_entry->open_exe_path, 0, size_px);
+                    exe_bmp.has_value() && exe_bmp->IsValid()) {
+                    CompositeOverlaysInPlace(*exe_bmp, req.overlay_flags);
+                    return Result<core::CpuBitmapData>::Ok(std::move(*exe_bmp));
+                }
+            }
+        }
+        return ExtractStockIconPixels(SIID_APPLICATION, size_px);
     } else if (CloudSyncRootInfo sync_root{};
                CloudSyncRootManager::IsExactSyncRootPath(req.path_or_aumid, &sync_root) &&
                !sync_root.icon_resource.empty()) {

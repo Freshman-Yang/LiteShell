@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/FileManagerStateStore.h"
+#include "shell_view/ThisPcNamespaceManager.h"
 #include "modules/file_manager/DirectoryEnumerator.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "common/Constants.h"
@@ -537,6 +538,28 @@ bool FileManagerStateStore::IsVirtualDriveVisibleInThisPc(wchar_t drive_letter) 
     return true;
 }
 
+std::optional<bool> FileManagerStateStore::GetThisPcNamespaceVisibilityOverride(
+    std::wstring_view clsid) const {
+    const std::wstring canonical = shell_view::ThisPcNamespaceManager::CanonicalizeClsid(clsid);
+    if (canonical.empty()) {
+        return std::nullopt;
+    }
+    std::shared_lock lock(mutex_);
+    for (const auto& entry : state_.this_pc_namespace_overrides) {
+        if (PathsEqualOrdinalIgnoreCase(entry.clsid, canonical)) {
+            return entry.visible;
+        }
+    }
+    return std::nullopt;
+}
+
+bool FileManagerStateStore::IsThisPcNamespaceVisible(std::wstring_view clsid) const {
+    if (const auto ov = GetThisPcNamespaceVisibilityOverride(clsid); ov.has_value()) {
+        return *ov;
+    }
+    return true;
+}
+
 void FileManagerStateStore::SetSortOrder(shell_view::ShellSortField sort_by, bool ascending) {
     bool mutated = false;
     {
@@ -677,6 +700,45 @@ void FileManagerStateStore::SetVirtualDriveThisPcVisibility(
             }
             state_.this_pc_drive_overrides.push_back(
                 ThisPcDriveVisibilityOverride{norm_path, visible});
+            MarkDirtyLocked();
+            mutated = true;
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
+void FileManagerStateStore::SetThisPcNamespaceVisibility(
+    std::wstring_view clsid,
+    bool visible) {
+    const std::wstring canonical = shell_view::ThisPcNamespaceManager::CanonicalizeClsid(clsid);
+    if (canonical.empty()) {
+        return;
+    }
+
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        auto it = std::find_if(
+            state_.this_pc_namespace_overrides.begin(),
+            state_.this_pc_namespace_overrides.end(),
+            [&](const ThisPcNamespaceVisibilityOverride& e) {
+                return PathsEqualOrdinalIgnoreCase(e.clsid, canonical);
+            });
+        if (it != state_.this_pc_namespace_overrides.end()) {
+            if (it->visible != visible) {
+                it->visible = visible;
+                MarkDirtyLocked();
+                mutated = true;
+            }
+        } else {
+            if (state_.this_pc_namespace_overrides.size() >=
+                FileManagerPersistentState::kMaxThisPcNamespaceOverrides) {
+                state_.this_pc_namespace_overrides.erase(state_.this_pc_namespace_overrides.begin());
+            }
+            state_.this_pc_namespace_overrides.push_back(
+                ThisPcNamespaceVisibilityOverride{canonical, visible});
             MarkDirtyLocked();
             mutated = true;
         }
@@ -881,6 +943,15 @@ std::string FileManagerStateStore::SerializeToToml(const FileManagerPersistentSt
         oss << "path = \"" << EscapeTomlBasicString(WideToUtf8(entry.normalized_path)) << "\"\n";
         oss << "visible = " << (entry.visible ? "true" : "false") << "\n";
     }
+
+    for (const auto& entry : state.this_pc_namespace_overrides) {
+        if (entry.clsid.empty()) {
+            continue;
+        }
+        oss << "\n[[this_pc_namespace_overrides]]\n";
+        oss << "clsid = \"" << EscapeTomlBasicString(WideToUtf8(entry.clsid)) << "\"\n";
+        oss << "visible = " << (entry.visible ? "true" : "false") << "\n";
+    }
     return oss.str();
 }
 
@@ -891,6 +962,7 @@ bool FileManagerStateStore::ParseFromToml(
     parsed.folder_sorts.clear();
     parsed.cloud_nav_overrides.clear();
     parsed.this_pc_drive_overrides.clear();
+    parsed.this_pc_namespace_overrides.clear();
     std::string current_section;
     bool has_pending_folder_sort = false;
     FolderSortOverrideEntry pending_folder_sort{};
@@ -898,6 +970,8 @@ bool FileManagerStateStore::ParseFromToml(
     CloudNavVisibilityOverride pending_cloud_nav{};
     bool has_pending_this_pc_drive = false;
     ThisPcDriveVisibilityOverride pending_this_pc_drive{};
+    bool has_pending_this_pc_ns = false;
+    ThisPcNamespaceVisibilityOverride pending_this_pc_ns{};
 
     auto flush_pending_folder_sort = [&]() {
         if (!has_pending_folder_sort) {
@@ -969,6 +1043,29 @@ bool FileManagerStateStore::ParseFromToml(
         pending_this_pc_drive = ThisPcDriveVisibilityOverride{};
     };
 
+    auto flush_pending_this_pc_ns = [&]() {
+        if (!has_pending_this_pc_ns) {
+            return;
+        }
+        has_pending_this_pc_ns = false;
+        if (pending_this_pc_ns.clsid.empty() ||
+            parsed.this_pc_namespace_overrides.size() >=
+                FileManagerPersistentState::kMaxThisPcNamespaceOverrides) {
+            pending_this_pc_ns = ThisPcNamespaceVisibilityOverride{};
+            return;
+        }
+        const bool duplicate = std::any_of(
+            parsed.this_pc_namespace_overrides.begin(),
+            parsed.this_pc_namespace_overrides.end(),
+            [&](const ThisPcNamespaceVisibilityOverride& existing) {
+                return PathsEqualOrdinalIgnoreCase(existing.clsid, pending_this_pc_ns.clsid);
+            });
+        if (!duplicate) {
+            parsed.this_pc_namespace_overrides.push_back(std::move(pending_this_pc_ns));
+        }
+        pending_this_pc_ns = ThisPcNamespaceVisibilityOverride{};
+    };
+
     size_t pos = 0;
     while (pos < utf8_toml.size()) {
         size_t line_end = utf8_toml.find('\n', pos);
@@ -986,6 +1083,7 @@ bool FileManagerStateStore::ParseFromToml(
             flush_pending_folder_sort();
             flush_pending_cloud_nav();
             flush_pending_this_pc_drive();
+            flush_pending_this_pc_ns();
             const std::string_view array_section =
                 TrimAsciiWhitespace(line.substr(2, line.size() - 4));
             current_section = std::string(array_section);
@@ -998,6 +1096,9 @@ bool FileManagerStateStore::ParseFromToml(
             } else if (current_section == "this_pc_drive_overrides") {
                 pending_this_pc_drive = ThisPcDriveVisibilityOverride{};
                 has_pending_this_pc_drive = true;
+            } else if (current_section == "this_pc_namespace_overrides") {
+                pending_this_pc_ns = ThisPcNamespaceVisibilityOverride{};
+                has_pending_this_pc_ns = true;
             }
             continue;
         }
@@ -1006,6 +1107,7 @@ bool FileManagerStateStore::ParseFromToml(
             flush_pending_folder_sort();
             flush_pending_cloud_nav();
             flush_pending_this_pc_drive();
+            flush_pending_this_pc_ns();
             current_section = std::string(TrimAsciiWhitespace(line.substr(1, line.size() - 2)));
             continue;
         }
@@ -1097,11 +1199,20 @@ bool FileManagerStateStore::ParseFromToml(
             } else if (key == "visible") {
                 (void)TryParseBool(raw_val, pending_this_pc_drive.visible);
             }
+        } else if (current_section == "this_pc_namespace_overrides" && has_pending_this_pc_ns) {
+            if (key == "clsid") {
+                pending_this_pc_ns.clsid =
+                    shell_view::ThisPcNamespaceManager::CanonicalizeClsid(
+                        Utf8ToWide(UnescapeTomlBasicString(raw_val)));
+            } else if (key == "visible") {
+                (void)TryParseBool(raw_val, pending_this_pc_ns.visible);
+            }
         }
     }
     flush_pending_folder_sort();
     flush_pending_cloud_nav();
     flush_pending_this_pc_drive();
+    flush_pending_this_pc_ns();
 
     parsed.window.width_dip = std::clamp(parsed.window.width_dip, 560.0f, 7680.0f);
     parsed.window.height_dip = std::clamp(parsed.window.height_dip, 360.0f, 4320.0f);

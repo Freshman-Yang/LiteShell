@@ -387,6 +387,7 @@ private:
     core::EventBus::ScopedSubscription device_recovered_sub_;
     core::EventBus::ScopedSubscription assoc_changed_sub_;
     core::EventBus::ScopedSubscription theme_changed_sub_;
+    core::EventBus::ScopedSubscription namespace_changed_sub_;
 
     std::shared_ptr<AsyncLifetime> async_lifetime_;
     std::atomic<bool> initialized_{false};

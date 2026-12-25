@@ -13,6 +13,7 @@
 #include "shell_view/InlineRenameController.h"
 #include "shell_view/NativeContextMenuHost.h"
 #include "shell_view/OleDragDropEngine.h"
+#include "shell_view/ThisPcNamespaceManager.h"
 #include "modules/file_manager/FileListViewport.h"
 #include "modules/file_manager/NavigationSidebarView.h"
 
@@ -59,6 +60,13 @@ struct DriveTileEntry {
     bool is_read_only_volume = false;  // DRIVE_CDROM or FILE_READ_ONLY_VOLUME
     os::DriveMediaKind media_kind = os::DriveMediaKind::FixedLocal;
     DriveBitLockerState bitlocker_state = DriveBitLockerState::Unencrypted;
+
+    // Drive-letterless MyComputer\NameSpace virtual entry metadata
+    bool is_namespace_entry = false;
+    shell_view::ThisPcNamespaceKind namespace_kind = shell_view::ThisPcNamespaceKind::CommandLaunch;
+    std::wstring namespace_clsid;
+    std::wstring open_exe_path;
+    std::wstring open_arguments;
 
     RectF card_rect_local{};
     RectF eject_btn_rect_local{};
@@ -110,6 +118,7 @@ public:
     // Immediately populates logical drive skeletons and dispatches per-drive asynchronous
     // capacity/BitLocker queries with independent timeout protection on the MTA pool.
     void RefreshDrivesAsync();
+    void RefreshNamespaceEntriesFromCache();
     void RefreshQuickFolders();
     void SetShowQuickAccessSection(bool show);
 
@@ -266,6 +275,7 @@ private:
     shell_view::InlineRenameController rename_controller_;
     core::EventBus::ScopedSubscription drive_label_sub_;
     core::EventBus::ScopedSubscription pinned_changed_sub_;
+    core::EventBus::ScopedSubscription namespace_changed_sub_;
 
     std::atomic<uint64_t> refresh_generation_{0};
     std::vector<QuickFolderTileEntry> quick_folders_;

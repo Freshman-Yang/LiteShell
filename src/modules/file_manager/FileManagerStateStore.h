@@ -144,10 +144,18 @@ struct ThisPcDriveVisibilityOverride {
     bool operator==(const ThisPcDriveVisibilityOverride&) const noexcept = default;
 };
 
+struct ThisPcNamespaceVisibilityOverride {
+    std::wstring clsid; // Canonical uppercase "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}"
+    bool visible = true;
+
+    bool operator==(const ThisPcNamespaceVisibilityOverride&) const noexcept = default;
+};
+
 struct FileManagerPersistentState {
     inline static constexpr size_t kMaxFolderSortOverrides = 64;
     inline static constexpr size_t kMaxCloudNavOverrides = 32;
     inline static constexpr size_t kMaxThisPcDriveOverrides = 26;
+    inline static constexpr size_t kMaxThisPcNamespaceOverrides = 32;
 
     FileManagerWindowState window;
     FileManagerLayoutState layout;
@@ -155,6 +163,7 @@ struct FileManagerPersistentState {
     std::vector<FolderSortOverrideEntry> folder_sorts; // MRU-ordered per-folder sort overrides
     std::vector<CloudNavVisibilityOverride> cloud_nav_overrides; // Explicit per-sync-root nav visibility
     std::vector<ThisPcDriveVisibilityOverride> this_pc_drive_overrides; // Explicit per-virtual-FS drive visibility
+    std::vector<ThisPcNamespaceVisibilityOverride> this_pc_namespace_overrides; // Explicit per-MyComputer\NameSpace visibility
 
     bool operator==(const FileManagerPersistentState&) const noexcept = default;
 };
@@ -203,6 +212,9 @@ public:
     [[nodiscard]] std::optional<bool> GetVirtualDriveThisPcVisibilityOverride(
         wchar_t drive_letter) const;
     [[nodiscard]] bool IsVirtualDriveVisibleInThisPc(wchar_t drive_letter) const;
+    [[nodiscard]] std::optional<bool> GetThisPcNamespaceVisibilityOverride(
+        std::wstring_view clsid) const;
+    [[nodiscard]] bool IsThisPcNamespaceVisible(std::wstring_view clsid) const;
 
     void UpdateWindowState(const FileManagerWindowState& window_state);
     void UpdateLayoutState(const FileManagerLayoutState& layout_state);
@@ -225,6 +237,7 @@ public:
         bool ascending);
     void SetCloudRootNavVisibility(std::wstring_view root_path, bool visible);
     void SetVirtualDriveThisPcVisibility(wchar_t drive_letter, bool visible);
+    void SetThisPcNamespaceVisibility(std::wstring_view clsid, bool visible);
     void SetDetailsColumnWidths(
         float name_dip,
         float date_dip,

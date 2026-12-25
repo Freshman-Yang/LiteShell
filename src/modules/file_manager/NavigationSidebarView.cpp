@@ -750,6 +750,19 @@ void NavigationSidebarView::RefreshSidebarEntries() {
             }
         });
 
+    // Refresh drive-letterless MyComputer\NameSpace entries asynchronously
+    if (event_bus_ != nullptr) {
+        shell_view::ThisPcNamespaceManager::RefreshAsync(
+            thread_pool_,
+            event_bus_,
+            [this, alive]() {
+                if (alive && alive->load(std::memory_order_acquire)) {
+                    RebuildVisibleEntries();
+                }
+            },
+            true);
+    }
+
     // Re-validate any currently expanded tree nodes in the background, and invalidate
     // collapsed caches (retaining local probe_state with probe_stale=true to avoid flicker,
     // while immediately resetting non-auto-probed remote/optical nodes to Unknown).
@@ -1061,6 +1074,54 @@ void NavigationSidebarView::RebuildVisibleEntries() {
                     AppendExpandedSubtreeEntries(root_path, 2, 32);
                 }
             }
+
+            // Append visible drive-letterless MyComputer\NameSpace entries under This PC
+            for (const auto& ns : shell_view::ThisPcNamespaceManager::GetCachedEntries()) {
+                if (state_store_ != nullptr && !state_store_->IsThisPcNamespaceVisible(ns.clsid)) {
+                    continue;
+                }
+                SidebarEntry ns_entry{};
+                ns_entry.kind = SidebarItemKind::ThisPcNamespace;
+                ns_entry.depth = 1;
+                ns_entry.needs_subfolder_probe = false;
+                ns_entry.display_name = ns.display_name;
+                ns_entry.subtitle_text = ns.subtitle_text;
+                ns_entry.namespace_clsid = ns.clsid;
+                ns_entry.namespace_kind = ns.kind;
+                ns_entry.open_exe_path = ns.open_exe_path;
+                ns_entry.open_arguments = ns.open_arguments;
+
+                if (ns.kind == shell_view::ThisPcNamespaceKind::FolderBacked &&
+                    !ns.target_folder_path.empty()) {
+                    const uint64_t ns_key = ComputeTreeNodeKey(ns.target_folder_path);
+                    const auto node_it = tree_nodes_.find(ns_key);
+                    const TreeNodeState* node_ptr =
+                        (node_it != tree_nodes_.end()) ? &node_it->second : nullptr;
+                    const bool ns_has_chev = ResolveHasChevron(node_ptr);
+                    const bool ns_expanded =
+                        ns_has_chev && (node_ptr != nullptr && node_ptr->is_expanded);
+                    const bool ns_loading = (node_ptr != nullptr && node_ptr->is_loading);
+
+                    ns_entry.has_chevron = ns_has_chev;
+                    ns_entry.is_expanded = ns_expanded;
+                    ns_entry.is_loading = ns_loading;
+                    ns_entry.target_path = ns.target_folder_path;
+                    ns_entry.icon_glyph =
+                        ns_expanded ? FluentIconGlyph::FolderOpen : FluentIconGlyph::Folder;
+                    entries_.push_back(std::move(ns_entry));
+
+                    if (ns_expanded) {
+                        AppendExpandedSubtreeEntries(ns.target_folder_path, 2, 32);
+                    }
+                } else {
+                    ns_entry.has_chevron = false;
+                    ns_entry.is_expanded = false;
+                    ns_entry.is_loading = false;
+                    ns_entry.target_path.clear();
+                    ns_entry.icon_glyph = FluentIconGlyph::HardDrive;
+                    entries_.push_back(std::move(ns_entry));
+                }
+            }
         }
     }
 
@@ -1270,7 +1331,9 @@ void NavigationSidebarView::ToggleEntryExpanded(size_t entry_index) {
     if (entry.kind == SidebarItemKind::DriveVolume ||
         entry.kind == SidebarItemKind::CloudSyncRoot ||
         entry.kind == SidebarItemKind::LinuxDistro ||
-        entry.kind == SidebarItemKind::TreeDirectory) {
+        entry.kind == SidebarItemKind::TreeDirectory ||
+        (entry.kind == SidebarItemKind::ThisPcNamespace &&
+         entry.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked)) {
         const uint64_t key = ComputeTreeNodeKey(entry.target_path);
         const bool currently_expanded =
             (tree_nodes_.contains(key) && tree_nodes_[key].is_expanded);
@@ -2011,6 +2074,15 @@ std::wstring NavigationSidebarView::GetTooltipTextAt(PointF local_pos_dip) const
         entry.kind == SidebarItemKind::RecycleBin) {
         return entry.display_name;
     }
+    if (entry.kind == SidebarItemKind::ThisPcNamespace) {
+        if (!entry.subtitle_text.empty()) {
+            return entry.display_name + L"\n" + entry.subtitle_text;
+        }
+        if (!entry.target_path.empty()) {
+            return entry.display_name + L"\n" + entry.target_path;
+        }
+        return entry.display_name;
+    }
     if (!entry.target_path.empty() && !entry.target_path.starts_with(L"shell:")) {
         return entry.display_name + L"\n" + entry.target_path;
     }
@@ -2208,7 +2280,10 @@ shell_view::DropTargetHitResult NavigationSidebarView::HitTestDropTarget(
         if (entry.kind == SidebarItemKind::DriveVolume ||
             entry.kind == SidebarItemKind::CloudSyncRoot ||
             entry.kind == SidebarItemKind::LinuxDistro ||
-            entry.kind == SidebarItemKind::TreeDirectory) {
+            entry.kind == SidebarItemKind::TreeDirectory ||
+            (entry.kind == SidebarItemKind::ThisPcNamespace &&
+             entry.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked &&
+             !entry.target_path.empty())) {
             if (!os::DriveStorageUtils::IsPathOnReadOnlyVolume(entry.target_path)) {
                 res.kind = shell_view::DropEntityKind::SubFolderItem;
                 res.target_path = entry.target_path;
@@ -2267,7 +2342,9 @@ bool NavigationSidebarView::HandleHoverDwellTrigger(uint64_t hover_dwell_id) {
         if ((entry.kind == SidebarItemKind::DriveVolume ||
              entry.kind == SidebarItemKind::CloudSyncRoot ||
              entry.kind == SidebarItemKind::LinuxDistro ||
-             entry.kind == SidebarItemKind::TreeDirectory) &&
+             entry.kind == SidebarItemKind::TreeDirectory ||
+             (entry.kind == SidebarItemKind::ThisPcNamespace &&
+              entry.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked)) &&
             entry.has_chevron && !entry.is_expanded) {
             SetTreeNodeExpanded(entry.target_path, true);
             return true;
@@ -2579,11 +2656,15 @@ void NavigationSidebarView::OnPaint(const ui::PaintContext& ctx) {
                 break;
         }
         icon_col.a *= item_opacity * ctx.accumulated_opacity;
+        const std::wstring icon_lookup_path =
+            (entry.kind == SidebarItemKind::ThisPcNamespace)
+                ? shell_view::ThisPcNamespaceManager::BuildIconRequestPath(entry.namespace_clsid)
+                : entry.target_path;
         if (!TabBarController::TryDrawSystemPathIcon(
                 ctx,
                 icon_pipeline_,
                 this,
-                entry.target_path,
+                icon_lookup_path,
                 icon_rc,
                 16.0f,
                 item_opacity * ctx.accumulated_opacity)) {
@@ -2833,6 +2914,16 @@ void NavigationSidebarView::OnMouseUp(ui::MouseEvent& event) {
             return;
         }
 
+        if (!was_chevron_press &&
+            entry.kind == SidebarItemKind::ThisPcNamespace &&
+            entry.namespace_kind == shell_view::ThisPcNamespaceKind::CommandLaunch) {
+            shell_view::ThisPcNamespaceManager::LaunchCommandAsync(
+                entry.open_exe_path,
+                entry.open_arguments);
+            event.handled = true;
+            return;
+        }
+
         if (!was_chevron_press && on_navigate_ && !entry.target_path.empty()) {
             SidebarOpenDisposition disp = SidebarOpenDisposition::CurrentTab;
             if (ui::HasKeyModifier(event.modifiers, ui::KeyModifiers::Shift)) {
@@ -2862,7 +2953,9 @@ void NavigationSidebarView::OnMouseDoubleClick(ui::MouseEvent& event) {
          entry.kind == SidebarItemKind::DriveVolume ||
          entry.kind == SidebarItemKind::LinuxRoot ||
          entry.kind == SidebarItemKind::LinuxDistro ||
-         entry.kind == SidebarItemKind::TreeDirectory) &&
+         entry.kind == SidebarItemKind::TreeDirectory ||
+         (entry.kind == SidebarItemKind::ThisPcNamespace &&
+          entry.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked)) &&
         !entry.chevron_rect_local.Contains(event.local_pos_dip)) {
         ToggleEntryExpanded(*hit_idx);
         event.handled = true;
@@ -3006,7 +3099,9 @@ bool NavigationSidebarView::OpenPropertiesForEntry(size_t entry_index) {
     if (cur.kind == SidebarItemKind::DriveVolume ||
         cur.kind == SidebarItemKind::CloudSyncRoot ||
         cur.kind == SidebarItemKind::LinuxDistro ||
-        cur.kind == SidebarItemKind::TreeDirectory) {
+        cur.kind == SidebarItemKind::TreeDirectory ||
+        (cur.kind == SidebarItemKind::ThisPcNamespace &&
+         cur.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked)) {
         if (!cur.target_path.empty()) {
             file_op_engine_->ShowNativePropertiesDialogAsync({cur.target_path}, hwnd);
             return true;
@@ -3154,6 +3249,14 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
             }
             return;
         }
+        if (!alt && cur.kind == SidebarItemKind::ThisPcNamespace &&
+            cur.namespace_kind == shell_view::ThisPcNamespaceKind::CommandLaunch) {
+            shell_view::ThisPcNamespaceManager::LaunchCommandAsync(
+                cur.open_exe_path,
+                cur.open_arguments);
+            event.handled = true;
+            return;
+        }
         if (!alt && !cur.target_path.empty() && on_navigate_) {
             const SidebarOpenDisposition disp =
                 ctrl ? SidebarOpenDisposition::NewBackgroundTab
@@ -3174,6 +3277,11 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
         keyboard_focused_index_ = *active_idx;
         if (cur.has_chevron) {
             ToggleEntryExpanded(*active_idx);
+        } else if (cur.kind == SidebarItemKind::ThisPcNamespace &&
+                   cur.namespace_kind == shell_view::ThisPcNamespaceKind::CommandLaunch) {
+            shell_view::ThisPcNamespaceManager::LaunchCommandAsync(
+                cur.open_exe_path,
+                cur.open_arguments);
         } else if (!cur.target_path.empty() && on_navigate_) {
             on_navigate_(cur.target_path, SidebarOpenDisposition::CurrentTab);
         }
@@ -3237,7 +3345,9 @@ void NavigationSidebarView::OnKeyDown(ui::KeyEvent& event) {
                 dest_path = cur.target_path;
             } else if (cur.kind == SidebarItemKind::CloudSyncRoot ||
                        cur.kind == SidebarItemKind::LinuxDistro ||
-                       cur.kind == SidebarItemKind::TreeDirectory) {
+                       cur.kind == SidebarItemKind::TreeDirectory ||
+                       (cur.kind == SidebarItemKind::ThisPcNamespace &&
+                        cur.namespace_kind == shell_view::ThisPcNamespaceKind::FolderBacked)) {
                 dest_path = cur.target_path;
             } else if (cur.kind == SidebarItemKind::QuickAccessFolder) {
                 if (!shell_view::IsUncHostRootPath(cur.target_path)) {
@@ -3478,6 +3588,191 @@ void NavigationSidebarView::ShowEntryContextMenu(size_t entry_index, PointI scre
         (GetHost() != nullptr && GetHost()->GetRenderEngine() != nullptr)
             ? GetHost()->GetRenderEngine()
             : (context_menu_host_ != nullptr ? context_menu_host_->GetRenderEngine() : nullptr);
+
+    if (entry.kind == SidebarItemKind::ThisPcNamespace) {
+        std::vector<ui::PopupMenuItem> ns_items;
+        if (entry.namespace_kind == shell_view::ThisPcNamespaceKind::CommandLaunch) {
+            {
+                ui::PopupMenuItem open_it{};
+                open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+                open_it.shortcut_hint = L"Enter";
+                open_it.icon = core::FluentIconGlyph::OpenInNewWindow;
+                open_it.on_invoke = [exe = entry.open_exe_path, args = entry.open_arguments]() {
+                    shell_view::ThisPcNamespaceManager::LaunchCommandAsync(exe, args);
+                };
+                ns_items.push_back(std::move(open_it));
+            }
+            if (state_store_ != nullptr && !entry.namespace_clsid.empty()) {
+                ns_items.push_back(ui::PopupMenuItem::Separator());
+                ui::PopupMenuItem hide_it{};
+                hide_it.label = is_en ? L"Hide from This PC" : ZhUiC(L"从此电脑隐藏");
+                hide_it.icon = core::FluentIconGlyph::Hide;
+                hide_it.on_invoke = [weak_self, store = state_store_, clsid = entry.namespace_clsid,
+                                     on_changed = on_this_pc_drive_visibility_changed_]() {
+                    store->SetThisPcNamespaceVisibility(clsid, false);
+                    if (on_changed) {
+                        on_changed();
+                    } else if (auto locked = weak_self.lock()) {
+                        static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                    }
+                };
+                ns_items.push_back(std::move(hide_it));
+            }
+        } else {
+            if (entry.has_chevron) {
+                ui::PopupMenuItem exp_it{};
+                exp_it.label = entry.is_expanded
+                    ? (is_en ? L"Collapse" : ZhUiC(L"折叠"))
+                    : (is_en ? L"Expand" : ZhUiC(L"展开"));
+                exp_it.icon = entry.is_expanded
+                    ? core::FluentIconGlyph::ChevronDown
+                    : core::FluentIconGlyph::ChevronRight;
+                exp_it.on_invoke = [weak_self, path = entry.target_path, cur_exp = entry.is_expanded]() {
+                    if (auto locked = weak_self.lock()) {
+                        static_cast<NavigationSidebarView*>(locked.get())->SetTreeNodeExpanded(
+                            path, !cur_exp);
+                    }
+                };
+                ns_items.push_back(std::move(exp_it));
+            }
+            {
+                ui::PopupMenuItem open_it{};
+                open_it.label = is_en ? L"Open" : ZhUiC(L"打开");
+                open_it.shortcut_hint = L"Enter";
+                open_it.icon = core::FluentIconGlyph::Folder;
+                open_it.on_invoke = [weak_self, path = entry.target_path]() {
+                    if (auto locked = weak_self.lock()) {
+                        auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                        if (self->on_navigate_ && !path.empty()) {
+                            self->on_navigate_(path, SidebarOpenDisposition::CurrentTab);
+                        }
+                    }
+                };
+                ns_items.push_back(std::move(open_it));
+            }
+            {
+                ui::PopupMenuItem open_tab{};
+                open_tab.label = is_en ? L"Open in new tab" : ZhUiC(L"在新标签页中打开");
+                open_tab.icon = core::FluentIconGlyph::Add;
+                open_tab.on_invoke = [weak_self, path = entry.target_path]() {
+                    if (auto locked = weak_self.lock()) {
+                        auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                        if (self->on_navigate_ && !path.empty()) {
+                            self->on_navigate_(path, SidebarOpenDisposition::NewForegroundTab);
+                        }
+                    }
+                };
+                ns_items.push_back(std::move(open_tab));
+            }
+            {
+                ui::PopupMenuItem open_win{};
+                open_win.label = is_en ? L"Open in new window" : ZhUiC(L"在新窗口中打开");
+                open_win.icon = core::FluentIconGlyph::OpenInNewWindow;
+                open_win.on_invoke = [weak_self, path = entry.target_path]() {
+                    if (auto locked = weak_self.lock()) {
+                        auto* self = static_cast<NavigationSidebarView*>(locked.get());
+                        if (self->on_navigate_ && !path.empty()) {
+                            self->on_navigate_(path, SidebarOpenDisposition::NewWindow);
+                        }
+                    }
+                };
+                ns_items.push_back(std::move(open_win));
+            }
+
+            ns_items.push_back(ui::PopupMenuItem::Separator());
+
+            if (pinned_mgr != nullptr && !entry.target_path.empty()) {
+                const bool in_qa =
+                    pinned_mgr->IsPinned(events::PinTargetArea::QuickAccess, entry.target_path);
+                ui::PopupMenuItem qa_it{};
+                qa_it.label = in_qa ? (is_en ? L"Unpin from Quick access" : ZhUiC(L"从快速访问取消固定"))
+                                    : (is_en ? L"Pin to Quick access" : ZhUiC(L"固定到快速访问"));
+                qa_it.icon = in_qa ? core::FluentIconGlyph::Unpin : core::FluentIconGlyph::Pin;
+                qa_it.on_invoke = [pinned_mgr, path = entry.target_path, title = entry.display_name]() {
+                    (void)pinned_mgr->TogglePinItem(events::PinTargetArea::QuickAccess, path, title);
+                };
+                ns_items.push_back(std::move(qa_it));
+            }
+
+            if (state_store_ != nullptr && !entry.namespace_clsid.empty()) {
+                ui::PopupMenuItem hide_it{};
+                hide_it.label = is_en ? L"Hide from This PC" : ZhUiC(L"从此电脑隐藏");
+                hide_it.icon = core::FluentIconGlyph::Hide;
+                hide_it.on_invoke = [weak_self, store = state_store_, clsid = entry.namespace_clsid,
+                                     on_changed = on_this_pc_drive_visibility_changed_]() {
+                    store->SetThisPcNamespaceVisibility(clsid, false);
+                    if (on_changed) {
+                        on_changed();
+                    } else if (auto locked = weak_self.lock()) {
+                        static_cast<NavigationSidebarView*>(locked.get())->RebuildVisibleEntries();
+                    }
+                };
+                ns_items.push_back(std::move(hide_it));
+            }
+
+            if (!entry.target_path.empty()) {
+                {
+                    ui::PopupMenuItem term_it{};
+                    term_it.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
+                    term_it.icon = core::FluentIconGlyph::Terminal;
+                    term_it.on_invoke = [path = entry.target_path]() {
+                        shell_view::NativeContextMenuHost::LaunchTerminalInDirectory(path);
+                    };
+                    ns_items.push_back(std::move(term_it));
+                }
+                {
+                    ui::PopupMenuItem copy_path{};
+                    copy_path.label = is_en ? L"Copy as path" : ZhUiC(L"复制路径");
+                    copy_path.shortcut_hint = L"Ctrl+Shift+C";
+                    copy_path.icon = core::FluentIconGlyph::ClipboardList;
+                    copy_path.on_invoke = [path = entry.target_path, hwnd]() {
+                        const std::array<std::wstring, 1> single{path};
+                        const HWND valid_owner =
+                            (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                        (void)shell_view::FileOperationEngine::CopyQuotedPathsToClipboard(
+                            single, valid_owner);
+                    };
+                    ns_items.push_back(std::move(copy_path));
+                }
+            }
+
+            if (!entry.target_path.empty() && file_op != nullptr &&
+                shell_view::FileOperationEngine::CanPasteFilesFromClipboard()) {
+                ns_items.push_back(ui::PopupMenuItem::Separator());
+                ui::PopupMenuItem paste_it{};
+                paste_it.label = is_en ? L"Paste" : ZhUiC(L"粘贴");
+                paste_it.shortcut_hint = L"Ctrl+V";
+                paste_it.icon = core::FluentIconGlyph::Paste;
+                paste_it.on_invoke = [file_op, path = entry.target_path, hwnd]() {
+                    const HWND valid_owner =
+                        (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                    (void)file_op->PasteFilesFromClipboardAsync(path, valid_owner);
+                };
+                ns_items.push_back(std::move(paste_it));
+            }
+
+            if (!entry.target_path.empty()) {
+                ns_items.push_back(ui::PopupMenuItem::Separator());
+                ui::PopupMenuItem prop_it{};
+                prop_it.label = is_en ? L"Properties" : ZhUiC(L"属性");
+                prop_it.shortcut_hint = L"Alt+Enter";
+                prop_it.icon = core::FluentIconGlyph::Properties;
+                prop_it.on_invoke = [file_op, path = entry.target_path, hwnd]() {
+                    const HWND valid_owner =
+                        (hwnd != nullptr && ::IsWindow(hwnd) != FALSE) ? hwnd : nullptr;
+                    if (file_op != nullptr) {
+                        file_op->ShowNativePropertiesDialogAsync({path}, valid_owner);
+                    } else {
+                        ::SHObjectProperties(valid_owner, SHOP_FILEPATH, path.c_str(), nullptr);
+                    }
+                };
+                ns_items.push_back(std::move(prop_it));
+            }
+        }
+
+        (void)popup.ShowAtScreenPoint(hwnd, screen_pt, std::move(ns_items));
+        return;
+    }
 
     if (entry.kind == SidebarItemKind::QuickAccessRoot) {
         std::vector<ui::PopupMenuItem> items;

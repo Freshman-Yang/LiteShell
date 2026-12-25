@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/TabBarController.h"
+#include "shell_view/ThisPcNamespaceManager.h"
 #include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
@@ -122,12 +123,17 @@ bool TabBarController::TryDrawSystemPathIcon(
     }
 
     const bool is_linux_root = shell_view::IsLinuxWslRootPath(target_path);
+    std::wstring ns_clsid;
+    const bool is_this_pc_ns =
+        !is_linux_root &&
+        shell_view::ThisPcNamespaceManager::TryParseIconRequestPath(target_path, ns_clsid);
     shell_view::CloudSyncRootInfo sync_root{};
     const bool is_cloud_root =
         !is_linux_root &&
+        !is_this_pc_ns &&
         shell_view::CloudSyncRootManager::IsExactSyncRootPath(target_path, &sync_root) &&
         !sync_root.icon_resource.empty();
-    if (!is_linux_root && !is_cloud_root) {
+    if (!is_linux_root && !is_this_pc_ns && !is_cloud_root) {
         return false;
     }
 
@@ -137,6 +143,9 @@ bool TabBarController::TryDrawSystemPathIcon(
     if (is_linux_root) {
         req.path_or_aumid = std::wstring(shell_view::kVirtualPathLinux);
         req.item_kind = shell_view::ShellItemKind::VirtualLinux;
+    } else if (is_this_pc_ns) {
+        req.path_or_aumid = std::wstring(target_path);
+        req.item_kind = shell_view::ShellItemKind::Directory;
     } else {
         req.path_or_aumid = sync_root.root_path;
         req.item_kind = shell_view::ShellItemKind::Directory;
@@ -150,7 +159,7 @@ bool TabBarController::TryDrawSystemPathIcon(
     std::weak_ptr<ui::Widget> weak_owner = owner_widget->weak_from_this();
     ID2D1Bitmap1* bmp = icon_pipeline->RequestIconAsync(
         req,
-        core::TextureCacheTier::Pinned,
+        is_this_pc_ns ? core::TextureCacheTier::DynamicLru : core::TextureCacheTier::Pinned,
         [weak_owner](uint64_t, ID2D1Bitmap1*) {
             if (auto locked = weak_owner.lock()) {
                 locked->Invalidate();

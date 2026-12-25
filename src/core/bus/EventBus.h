@@ -494,6 +494,10 @@ struct ShellDriveTopologyChangedEvent {
     bool is_media_change = false; // True for SHCNE_MEDIAINSERTED / SHCNE_MEDIAREMOVED
 };
 
+struct ShellThisPcNamespaceChangedEvent {
+    std::vector<std::wstring> changed_clsids; // Empty = full refresh
+};
+
 struct ShellDriveLabelChangedEvent {
     wchar_t drive_letter = 0; // Uppercase drive letter (A-Z)
     std::wstring new_label;   // Committed raw volume label (empty = default display name)
