@@ -1962,6 +1962,8 @@ struct ExtractedMenuNode {
     std::wstring label;
     bool is_separator{false};
     bool is_enabled{true};
+    bool is_checked{false};
+    bool is_radio_check{false};
     bool has_lazy_bridge_submenu{false};
     std::optional<core::CpuBitmapData> cpu_icon;
     std::vector<ExtractedMenuNode> children;
@@ -2589,6 +2591,14 @@ struct ShellContextExtensionManager::Impl {
 
     // ---- STA-Side Classic COM HMENU Walk ----
 
+    [[nodiscard]] static bool IsValidMenuHBitmap(HBITMAP hbmp) noexcept {
+        if (hbmp == nullptr || hbmp == HBMMENU_CALLBACK) {
+            return false;
+        }
+        // Exclude HBMMENU_SYSTEM (1) .. HBMMENU_POPUP_MINIMIZE (11) pseudo-handles.
+        return reinterpret_cast<uintptr_t>(hbmp) > 12u;
+    }
+
     void WalkClassicHMenuOnSta(
         IContextMenu* cm,
         HMENU hmenu,
@@ -2597,6 +2607,7 @@ struct ShellContextExtensionManager::Impl {
         HWND owner_hwnd,
         StaMenuSession& session,
         int depth,
+        std::unordered_map<HBITMAP, std::optional<core::CpuBitmapData>>& hbmp_cache,
         std::vector<ExtractedMenuNode>& out_nodes) {
         if (hmenu == nullptr || depth > kMaxSubmenuDepth) {
             return;
@@ -2610,7 +2621,8 @@ struct ShellContextExtensionManager::Impl {
             wchar_t text_buf[256]{};
             MENUITEMINFOW mii{};
             mii.cbSize = sizeof(mii);
-            mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING | MIIM_BITMAP;
+            mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING |
+                        MIIM_BITMAP | MIIM_CHECKMARKS;
             mii.dwTypeData = text_buf;
             mii.cch = static_cast<UINT>(std::size(text_buf));
             if (!::GetMenuItemInfoW(hmenu, static_cast<UINT>(i), TRUE, &mii)) {
@@ -2640,15 +2652,42 @@ struct ShellContextExtensionManager::Impl {
                 continue;
             }
 
+            const bool is_checked = (mii.fState & MFS_CHECKED) != 0;
+            const bool has_checked_bmp = IsValidMenuHBitmap(mii.hbmpChecked);
+            const bool has_unchecked_bmp = IsValidMenuHBitmap(mii.hbmpUnchecked);
+
             ExtractedMenuNode node{};
             node.label = std::move(label);
             node.is_enabled = (mii.fState & (MFS_DISABLED | MFS_GRAYED)) == 0;
+            node.is_checked = is_checked && !has_checked_bmp;
+            node.is_radio_check = node.is_checked && ((mii.fType & MFT_RADIOCHECK) != 0);
 
-            if (mii.hbmpItem != nullptr && reinterpret_cast<uintptr_t>(mii.hbmpItem) > 12) {
-                if (auto bmp_res = IconExtractionPipeline::ConvertHBitmapToCpuPixels(
-                        mii.hbmpItem, kMenuIconSizePx, false);
-                    bmp_res.IsOk() && bmp_res.Value().IsValid()) {
-                    node.cpu_icon = std::move(bmp_res.Value());
+            // Classic COM handlers provide icons either via MIIM_BITMAP (hbmpItem) or via
+            // SetMenuItemBitmaps / MIIM_CHECKMARKS (hbmpUnchecked / hbmpChecked).
+            HBITMAP icon_hbmp = nullptr;
+            if (IsValidMenuHBitmap(mii.hbmpItem)) {
+                icon_hbmp = mii.hbmpItem;
+            } else if (is_checked) {
+                if (has_checked_bmp) {
+                    icon_hbmp = mii.hbmpChecked;
+                } else if (has_unchecked_bmp) {
+                    icon_hbmp = mii.hbmpUnchecked;
+                }
+            } else if (has_unchecked_bmp) {
+                icon_hbmp = mii.hbmpUnchecked;
+            }
+
+            if (icon_hbmp != nullptr) {
+                auto [it, inserted] = hbmp_cache.try_emplace(icon_hbmp, std::nullopt);
+                if (inserted) {
+                    if (auto bmp_res = IconExtractionPipeline::ConvertHBitmapToCpuPixels(
+                            icon_hbmp, kMenuIconSizePx, false);
+                        bmp_res.IsOk() && bmp_res.Value().IsValid()) {
+                        it->second = std::move(bmp_res.Value());
+                    }
+                }
+                if (it->second.has_value()) {
+                    node.cpu_icon = it->second;
                 }
             }
 
@@ -2657,7 +2696,7 @@ struct ShellContextExtensionManager::Impl {
                     SehNotifyInitMenuPopup(cm, mii.hSubMenu, static_cast<UINT>(i));
                 }
                 WalkClassicHMenuOnSta(
-                    cm, mii.hSubMenu, dir_w, dir_a, owner_hwnd, session, depth + 1, node.children);
+                    cm, mii.hSubMenu, dir_w, dir_a, owner_hwnd, session, depth + 1, hbmp_cache, node.children);
             } else if (valid_cmd) {
                 const uint32_t action_id = session.next_action_id++;
                 session.classic_actions[action_id] = StaClassicComAction{
@@ -2692,6 +2731,8 @@ struct ShellContextExtensionManager::Impl {
             ui::PopupMenuItem item{};
             item.label = std::move(node.label);
             item.is_enabled = node.is_enabled;
+            item.is_checked = node.is_checked;
+            item.is_radio_check = node.is_radio_check;
             if (node.cpu_icon.has_value() && render_engine != nullptr &&
                 node.cpu_icon->IsValid() && node.cpu_icon->PixelData() != nullptr) {
                 if (auto bmp = render_engine->CreateBitmapFromMemory(
@@ -3300,8 +3341,17 @@ std::vector<ui::PopupMenuItem> ShellContextExtensionManager::QueryMenuItems(cons
                                     &cm)) &&
                                 cm != nullptr) {
                                 session->owned_objects.push_back(cm);
+                                std::unordered_map<HBITMAP, std::optional<core::CpuBitmapData>> hbmp_cache;
                                 impl_->WalkClassicHMenuOnSta(
-                                    cm, hmenu, working_dir_w, working_dir_a, owner_hwnd, *session, 0, ext_nodes);
+                                    cm,
+                                    hmenu,
+                                    working_dir_w,
+                                    working_dir_a,
+                                    owner_hwnd,
+                                    *session,
+                                    0,
+                                    hbmp_cache,
+                                    ext_nodes);
                             }
                             ::DestroyMenu(hmenu);
                         }
