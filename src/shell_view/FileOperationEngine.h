@@ -67,6 +67,7 @@ struct FileOperationOutcome {
     bool any_aborted = false;
     HRESULT hr = S_OK;
     std::vector<std::wstring> created_or_affected_paths;
+    std::vector<std::pair<std::wstring, std::wstring>> renamed_pairs;
 };
 
 struct PinnedShortcutSpec {
@@ -137,6 +138,24 @@ public:
         HWND owner_hwnd = nullptr,
         OperationCallback on_complete = nullptr,
         bool record_undo = true);
+
+    // Batch-renames multiple selected items with sequential numbering (focused item first,
+    // preserving each file's own extension unless the focused item's extension was changed,
+    // skipping existing disk collisions, recorded as a single Ctrl+Z undo transaction).
+    void RenameItemsBatchAsync(
+        std::vector<std::wstring> item_paths,
+        std::wstring primary_old_raw_name,
+        bool primary_is_directory,
+        std::wstring new_raw_name,
+        HWND owner_hwnd = nullptr,
+        OperationCallback on_complete = nullptr,
+        bool record_undo = true);
+
+    // Read-only non-locking inspection of IO_REPARSE_TAG_SYMLINK / IO_REPARSE_TAG_MOUNT_POINT
+    // via FILE_FLAG_OPEN_REPARSE_POINT + FSCTL_GET_REPARSE_POINT (never hydrates cloud files).
+    [[nodiscard]] static bool TryInspectReparseLink(
+        std::wstring_view path,
+        ReparseLinkSnapshot& out_snapshot);
 
     // Deletes items to the Recycle Bin (permanent == false) or permanently (Shift+Delete, permanent == true).
     void DeleteItemsAsync(

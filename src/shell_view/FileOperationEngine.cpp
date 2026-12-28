@@ -1989,6 +1989,10 @@ void FileOperationEngine::RenameItemAsync(
                     PostFolderRenamedOrMovedEvents(event_bus_, sink->pair_records);
                 }
                 outcome.created_or_affected_paths = std::move(sink->created_paths);
+                outcome.renamed_pairs.reserve(sink->pair_records.size());
+                for (const auto& rec : sink->pair_records) {
+                    outcome.renamed_pairs.emplace_back(rec.source_path, rec.result_path);
+                }
                 if (record_undo && !sink->pair_records.empty()) {
                     UndoTransaction tx{};
                     tx.kind = UndoTransactionKind::Rename;
@@ -2021,6 +2025,391 @@ void FileOperationEngine::RenameItemAsync(
                         ev.newName = std::move(committed_new_name);
                         ev.isPublicDesktop = is_pub;
                         event_bus_->PostToMainThread(std::move(ev));
+                    }
+                }
+            }
+
+            return Result<FileOperationOutcome>::Ok(std::move(outcome));
+        },
+        std::move(on_complete));
+}
+
+bool FileOperationEngine::TryInspectReparseLink(
+    std::wstring_view path,
+    ReparseLinkSnapshot& out_snapshot) {
+    const std::wstring clean_path = FileSystemUtils::StripExtendedLengthPrefix(path);
+    if (clean_path.empty() || IsProtectedVirtualNodePath(clean_path)) {
+        out_snapshot = {};
+        return false;
+    }
+    return TryInspectTargetReparseLink(clean_path, out_snapshot);
+}
+
+void FileOperationEngine::RenameItemsBatchAsync(
+    std::vector<std::wstring> item_paths,
+    std::wstring primary_old_raw_name,
+    bool primary_is_directory,
+    std::wstring new_raw_name,
+    HWND owner_hwnd,
+    OperationCallback on_complete,
+    bool record_undo) {
+    std::vector<std::wstring> clean_paths;
+    clean_paths.reserve(item_paths.size());
+    std::unordered_set<uint64_t> seen_hashes;
+    seen_hashes.reserve(item_paths.size());
+    for (const auto& raw_p : item_paths) {
+        std::wstring clean = FileSystemUtils::StripExtendedLengthPrefix(raw_p);
+        if (clean.empty() || IsDriveRootPath(clean) || IsProtectedVirtualNodePath(clean)) {
+            continue;
+        }
+        const uint64_t h = HashNormalizedPathFnv1a64(clean);
+        if (seen_hashes.insert(h).second) {
+            clean_paths.push_back(std::move(clean));
+        }
+    }
+
+    if (clean_paths.empty() || new_raw_name.empty()) {
+        if (on_complete) {
+            on_complete(Result<FileOperationOutcome>::Err(
+                ErrorCode::InvalidArgument, L"Invalid or empty batch rename target"));
+        }
+        return;
+    }
+
+    if (clean_paths.size() == 1) {
+        RenameItemAsync(
+            std::move(clean_paths.front()),
+            std::move(new_raw_name),
+            owner_hwnd,
+            std::move(on_complete),
+            record_undo);
+        return;
+    }
+
+    SubmitToStaAndNotifyMain(
+        [this,
+         clean_paths = std::move(clean_paths),
+         primary_old_raw_name = std::move(primary_old_raw_name),
+         primary_is_directory,
+         new_raw_name = std::move(new_raw_name),
+         owner_hwnd,
+         record_undo]() -> Result<FileOperationOutcome> {
+            auto split_stem_ext = [](std::wstring_view name, bool is_dir)
+                -> std::pair<std::wstring, std::wstring> {
+                if (is_dir) {
+                    return {std::wstring(name), L""};
+                }
+                const size_t dot = name.find_last_of(L'.');
+                if (dot != std::wstring_view::npos && dot > 0) {
+                    return {std::wstring(name.substr(0, dot)), std::wstring(name.substr(dot))};
+                }
+                return {std::wstring(name), L""};
+            };
+
+            auto to_lower_copy = [](std::wstring_view sv) -> std::wstring {
+                std::wstring out;
+                out.reserve(sv.size());
+                for (wchar_t ch : sv) {
+                    out.push_back(static_cast<wchar_t>(std::towlower(ch)));
+                }
+                return out;
+            };
+
+            const auto [primary_old_stem, primary_old_ext] =
+                split_stem_ext(primary_old_raw_name, primary_is_directory);
+            const auto [raw_new_stem, raw_new_ext] =
+                split_stem_ext(new_raw_name, primary_is_directory || primary_old_ext.empty());
+            const bool user_changed_ext =
+                !primary_is_directory &&
+                !primary_old_ext.empty() &&
+                !EqualsIgnoreCase(primary_old_ext, raw_new_ext);
+
+            // Detect trailing " (N)" numbering seed (matches Windows Explorer multi-rename)
+            std::wstring base_prefix = raw_new_stem;
+            uint32_t start_number = 1;
+            bool explicit_numbered = false;
+            if (raw_new_stem.size() >= 5 && raw_new_stem.back() == L')') {
+                const size_t open_paren = raw_new_stem.rfind(L" (");
+                if (open_paren != std::wstring::npos && open_paren > 0) {
+                    const std::wstring_view num_sv(
+                        raw_new_stem.data() + open_paren + 2,
+                        raw_new_stem.size() - open_paren - 3);
+                    if (!num_sv.empty() && num_sv.size() <= 7) {
+                        uint64_t parsed = 0;
+                        bool all_digits = true;
+                        for (wchar_t ch : num_sv) {
+                            if (ch < L'0' || ch > L'9') {
+                                all_digits = false;
+                                break;
+                            }
+                            parsed = parsed * 10u + static_cast<uint64_t>(ch - L'0');
+                        }
+                        if (all_digits && parsed >= 1u && parsed <= 999999u) {
+                            base_prefix = raw_new_stem.substr(0, open_paren);
+                            start_number = static_cast<uint32_t>(parsed);
+                            explicit_numbered = true;
+                        }
+                    }
+                }
+            }
+
+            struct BatchItemPlan {
+                std::wstring clean_path;
+                std::wstring parent_dir;
+                std::wstring cur_name;
+                std::wstring item_ext;
+                std::wstring bucket_key;
+                bool is_directory = false;
+            };
+
+            std::vector<BatchItemPlan> items;
+            items.reserve(clean_paths.size());
+            std::unordered_map<std::wstring, size_t> bucket_counts;
+            bucket_counts.reserve(clean_paths.size());
+
+            for (const auto& cp : clean_paths) {
+                const std::wstring ext_p = FileSystemUtils::ToExtendedLengthPath(cp);
+                const DWORD attrs = ::GetFileAttributesW(ext_p.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES) {
+                    continue;
+                }
+                const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                const std::filesystem::path fs_p(cp);
+                const std::wstring parent_dir = fs_p.parent_path().wstring();
+                const std::wstring cur_name = fs_p.filename().wstring();
+                if (parent_dir.empty() || cur_name.empty()) {
+                    continue;
+                }
+
+                std::wstring item_ext;
+                if (!is_dir) {
+                    item_ext = user_changed_ext
+                                   ? raw_new_ext
+                                   : split_stem_ext(cur_name, false).second;
+                }
+
+                std::wstring bkey = to_lower_copy(parent_dir);
+                bkey.push_back(L'\x1F');
+                bkey.append(to_lower_copy(base_prefix));
+                bkey.push_back(L'\x1F');
+                bkey.append(to_lower_copy(item_ext));
+                ++bucket_counts[bkey];
+
+                BatchItemPlan plan{};
+                plan.clean_path = cp;
+                plan.parent_dir = parent_dir;
+                plan.cur_name = cur_name;
+                plan.item_ext = std::move(item_ext);
+                plan.bucket_key = std::move(bkey);
+                plan.is_directory = is_dir;
+                items.push_back(std::move(plan));
+            }
+
+            if (items.empty()) {
+                return Result<FileOperationOutcome>::Err(
+                    ErrorCode::NotFound, L"No valid items found for batch rename");
+            }
+
+            auto compose_capped_name = [](std::wstring_view prefix,
+                                          std::wstring_view mid_suffix,
+                                          std::wstring_view ext) -> std::wstring {
+                constexpr size_t kMaxNtfsComponent = 255;
+                const size_t fixed_len = mid_suffix.size() + ext.size();
+                if (fixed_len >= kMaxNtfsComponent) {
+                    return std::wstring(prefix).append(mid_suffix).append(ext).substr(0, kMaxNtfsComponent);
+                }
+                const size_t max_prefix = kMaxNtfsComponent - fixed_len;
+                std::wstring out;
+                out.reserve((std::min)(prefix.size(), max_prefix) + fixed_len);
+                out.append(prefix.substr(0, (std::min)(prefix.size(), max_prefix)));
+                out.append(mid_suffix);
+                out.append(ext);
+                return out;
+            };
+
+            std::unordered_set<uint64_t> reserved_dest_hashes;
+            reserved_dest_hashes.reserve(items.size() * 2);
+            std::unordered_map<std::wstring, uint32_t> bucket_next_num;
+            bucket_next_num.reserve(bucket_counts.size());
+
+            auto is_candidate_blocked = [&](const std::wstring& cand_full,
+                                            const std::wstring& self_clean) -> bool {
+                const uint64_t cand_hash = HashNormalizedPathFnv1a64(cand_full);
+                if (reserved_dest_hashes.contains(cand_hash)) {
+                    return true;
+                }
+                if (cand_hash == HashNormalizedPathFnv1a64(self_clean)) {
+                    return false;
+                }
+                const std::wstring ext_cand = FileSystemUtils::ToExtendedLengthPath(cand_full);
+                return ::GetFileAttributesW(ext_cand.c_str()) != INVALID_FILE_ATTRIBUTES;
+            };
+
+            struct StagedRename {
+                std::wstring src_path;
+                std::wstring target_name;
+            };
+            std::vector<StagedRename> staged_renames;
+            staged_renames.reserve(items.size());
+
+            for (const auto& item : items) {
+                const size_t bcount = bucket_counts[item.bucket_key];
+                std::wstring chosen_name;
+                std::wstring chosen_full;
+
+                if (bcount == 1 && !explicit_numbered) {
+                    std::wstring unnumbered = compose_capped_name(base_prefix, L"", item.item_ext);
+                    std::wstring full_try = (std::filesystem::path(item.parent_dir) / unnumbered).wstring();
+                    if (!is_candidate_blocked(full_try, item.clean_path)) {
+                        chosen_name = std::move(unnumbered);
+                        chosen_full = std::move(full_try);
+                    }
+                }
+
+                if (chosen_name.empty()) {
+                    uint32_t& next_k = bucket_next_num[item.bucket_key];
+                    if (next_k == 0) {
+                        next_k = (bcount == 1 && !explicit_numbered) ? 2u : start_number;
+                    }
+                    for (uint32_t tries = 0; tries < 100000u; ++tries) {
+                        const uint32_t k = next_k++;
+                        const std::wstring num_suffix = L" (" + std::to_wstring(k) + L")";
+                        std::wstring cand = compose_capped_name(base_prefix, num_suffix, item.item_ext);
+                        std::wstring full_try = (std::filesystem::path(item.parent_dir) / cand).wstring();
+                        if (!is_candidate_blocked(full_try, item.clean_path)) {
+                            chosen_name = std::move(cand);
+                            chosen_full = std::move(full_try);
+                            break;
+                        }
+                    }
+                }
+
+                if (chosen_name.empty()) {
+                    continue;
+                }
+
+                reserved_dest_hashes.insert(HashNormalizedPathFnv1a64(chosen_full));
+                if (item.cur_name == chosen_name) {
+                    continue;
+                }
+                staged_renames.push_back(StagedRename{item.clean_path, std::move(chosen_name)});
+            }
+
+            if (staged_renames.empty()) {
+                FileOperationOutcome nop{};
+                nop.succeeded = true;
+                return Result<FileOperationOutcome>::Ok(std::move(nop));
+            }
+
+            // Stage deepest paths first so renaming a parent folder and its descendants in
+            // Search Results succeeds forward (and unwinds parents-first during reverse Undo).
+            auto count_path_depth = [](std::wstring_view p) noexcept -> size_t {
+                size_t depth = 0;
+                for (wchar_t ch : p) {
+                    if (ch == L'\\' || ch == L'/') {
+                        ++depth;
+                    }
+                }
+                return depth;
+            };
+            std::stable_sort(
+                staged_renames.begin(),
+                staged_renames.end(),
+                [&count_path_depth](const StagedRename& a, const StagedRename& b) noexcept {
+                    const size_t da = count_path_depth(a.src_path);
+                    const size_t db = count_path_depth(b.src_path);
+                    if (da != db) {
+                        return da > db;
+                    }
+                    return a.src_path.size() > b.src_path.size();
+                });
+
+            DWORD flags = FOF_RENAMEONCOLLISION | FOFX_SHOWELEVATIONPROMPT;
+            if (staged_renames.size() <= 8) {
+                flags |= FOF_SILENT;
+            }
+            auto op_res = CreateConfiguredFileOperation(owner_hwnd, flags);
+            if (op_res.IsError()) {
+                return Result<FileOperationOutcome>::Err(op_res.Error());
+            }
+            auto file_op = op_res.Value();
+
+            auto* sink = new (std::nothrow) FileOpSink();
+            DWORD cookie = 0;
+            if (sink) {
+                (void)file_op->Advise(sink, &cookie);
+            }
+
+            size_t staged_ok = 0;
+            for (const auto& sr : staged_renames) {
+                Microsoft::WRL::ComPtr<IShellItem> src_item;
+                if (SUCCEEDED(::SHCreateItemFromParsingName(
+                        sr.src_path.c_str(), nullptr, IID_PPV_ARGS(&src_item))) &&
+                    src_item) {
+                    if (SUCCEEDED(file_op->RenameItem(src_item.Get(), sr.target_name.c_str(), nullptr))) {
+                        ++staged_ok;
+                    }
+                }
+            }
+
+            FileOperationOutcome outcome{};
+            if (staged_ok > 0) {
+                outcome.hr = file_op->PerformOperations();
+                BOOL aborted = FALSE;
+                (void)file_op->GetAnyOperationsAborted(&aborted);
+                outcome.any_aborted = (aborted != FALSE);
+                outcome.succeeded = SUCCEEDED(outcome.hr) && !outcome.any_aborted &&
+                                    (sink == nullptr || !sink->pair_records.empty());
+            } else {
+                outcome.hr = E_FAIL;
+            }
+
+            if (sink) {
+                if (cookie != 0) {
+                    (void)file_op->Unadvise(cookie);
+                }
+                if (!sink->pair_records.empty()) {
+                    PostFolderRenamedOrMovedEvents(event_bus_, sink->pair_records);
+                }
+                outcome.created_or_affected_paths = std::move(sink->created_paths);
+                outcome.renamed_pairs.reserve(sink->pair_records.size());
+                for (const auto& rec : sink->pair_records) {
+                    outcome.renamed_pairs.emplace_back(rec.source_path, rec.result_path);
+                }
+                if (record_undo && !sink->pair_records.empty()) {
+                    UndoTransaction tx{};
+                    tx.kind = UndoTransactionKind::Rename;
+                    tx.file_records = std::move(sink->pair_records);
+                    tx.timestamp_ms = ::GetTickCount64();
+                    PushUndoTransaction(std::move(tx));
+                }
+                sink->Release();
+            }
+
+            if (desktop_model_ != nullptr && !outcome.renamed_pairs.empty()) {
+                bool any_desktop = false;
+                for (const auto& [src_p, dst_p] : outcome.renamed_pairs) {
+                    const std::wstring parent_dir = std::filesystem::path(src_p).parent_path().wstring();
+                    if (desktop_model_->IsDesktopFolderPath(parent_dir)) {
+                        any_desktop = true;
+                        break;
+                    }
+                }
+                if (any_desktop) {
+                    desktop_model_->RefreshNow(false);
+                    if (event_bus_ != nullptr) {
+                        for (const auto& [src_p, dst_p] : outcome.renamed_pairs) {
+                            const std::wstring parent_dir = std::filesystem::path(src_p).parent_path().wstring();
+                            if (!desktop_model_->IsDesktopFolderPath(parent_dir)) {
+                                continue;
+                            }
+                            events::DesktopNamespaceChangedEvent ev{};
+                            ev.kind = events::DesktopChangeKind::ItemRenamed;
+                            ev.oldName = std::filesystem::path(src_p).filename().wstring();
+                            ev.newName = std::filesystem::path(dst_p).filename().wstring();
+                            ev.isPublicDesktop = desktop_model_->IsPathUnderPublicDesktop(src_p);
+                            event_bus_->PostToMainThread(std::move(ev));
+                        }
                     }
                 }
             }
@@ -3708,25 +4097,10 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                 }
 
                 size_t staged = 0;
-                for (const auto& rec : tx.file_records) {
-                    if (tx.kind == UndoTransactionKind::Move) {
-                        const std::wstring orig_parent =
-                            std::filesystem::path(rec.source_path).parent_path().wstring();
-                        const std::wstring orig_name =
-                            std::filesystem::path(rec.source_path).filename().wstring();
-                        Microsoft::WRL::ComPtr<IShellItem> cur_item;
-                        Microsoft::WRL::ComPtr<IShellItem> orig_folder;
-                        if (SUCCEEDED(::SHCreateItemFromParsingName(
-                                rec.result_path.c_str(), nullptr, IID_PPV_ARGS(&cur_item))) &&
-                            SUCCEEDED(::SHCreateItemFromParsingName(
-                                orig_parent.c_str(), nullptr, IID_PPV_ARGS(&orig_folder))) &&
-                            cur_item && orig_folder) {
-                            if (SUCCEEDED(file_op->MoveItem(
-                                    cur_item.Get(), orig_folder.Get(), orig_name.c_str(), nullptr))) {
-                                ++staged;
-                            }
-                        }
-                    } else if (tx.kind == UndoTransactionKind::Rename) {
+                if (tx.kind == UndoTransactionKind::Rename) {
+                    // Unwind batch renames in reverse order so any chained rename resolves cleanly
+                    for (auto it = tx.file_records.rbegin(); it != tx.file_records.rend(); ++it) {
+                        const auto& rec = *it;
                         const std::wstring orig_name =
                             std::filesystem::path(rec.source_path).filename().wstring();
                         Microsoft::WRL::ComPtr<IShellItem> cur_item;
@@ -3735,6 +4109,27 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                             cur_item) {
                             if (SUCCEEDED(file_op->RenameItem(cur_item.Get(), orig_name.c_str(), nullptr))) {
                                 ++staged;
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto& rec : tx.file_records) {
+                        if (tx.kind == UndoTransactionKind::Move) {
+                            const std::wstring orig_parent =
+                                std::filesystem::path(rec.source_path).parent_path().wstring();
+                            const std::wstring orig_name =
+                                std::filesystem::path(rec.source_path).filename().wstring();
+                            Microsoft::WRL::ComPtr<IShellItem> cur_item;
+                            Microsoft::WRL::ComPtr<IShellItem> orig_folder;
+                            if (SUCCEEDED(::SHCreateItemFromParsingName(
+                                    rec.result_path.c_str(), nullptr, IID_PPV_ARGS(&cur_item))) &&
+                                SUCCEEDED(::SHCreateItemFromParsingName(
+                                    orig_parent.c_str(), nullptr, IID_PPV_ARGS(&orig_folder))) &&
+                                cur_item && orig_folder) {
+                                if (SUCCEEDED(file_op->MoveItem(
+                                        cur_item.Get(), orig_folder.Get(), orig_name.c_str(), nullptr))) {
+                                    ++staged;
+                                }
                             }
                         }
                     }
@@ -3798,28 +4193,41 @@ void FileOperationEngine::UndoLastAsync(HWND owner_hwnd, OperationCallback on_co
                     desktop_model_->RefreshRecycleBinState(true);
                     if (tx.kind == UndoTransactionKind::Rename && !tx.file_records.empty() &&
                         event_bus_ != nullptr) {
-                        const auto& rec = tx.file_records.front();
-                        const std::wstring parent_dir =
-                            std::filesystem::path(rec.source_path).parent_path().wstring();
-                        if (desktop_model_->IsDesktopFolderPath(parent_dir)) {
-                            std::wstring actual_new_name =
-                                std::filesystem::path(rec.source_path).filename().wstring();
-                            if (!outcome.created_or_affected_paths.empty()) {
-                                const std::wstring leaf =
-                                    std::filesystem::path(outcome.created_or_affected_paths.front())
-                                        .filename()
-                                        .wstring();
-                                if (!leaf.empty()) {
-                                    actual_new_name = leaf;
-                                }
+                        bool any_desktop = false;
+                        for (const auto& rec : tx.file_records) {
+                            const std::wstring parent_dir =
+                                std::filesystem::path(rec.source_path).parent_path().wstring();
+                            if (desktop_model_->IsDesktopFolderPath(parent_dir)) {
+                                any_desktop = true;
+                                break;
                             }
+                        }
+                        if (any_desktop) {
                             desktop_model_->RefreshNow(false);
-                            events::DesktopNamespaceChangedEvent ev{};
-                            ev.kind = events::DesktopChangeKind::ItemRenamed;
-                            ev.oldName = std::filesystem::path(rec.result_path).filename().wstring();
-                            ev.newName = std::move(actual_new_name);
-                            ev.isPublicDesktop = desktop_model_->IsPathUnderPublicDesktop(rec.source_path);
-                            event_bus_->PostToMainThread(std::move(ev));
+                            for (const auto& rec : tx.file_records) {
+                                const std::wstring parent_dir =
+                                    std::filesystem::path(rec.source_path).parent_path().wstring();
+                                if (!desktop_model_->IsDesktopFolderPath(parent_dir)) {
+                                    continue;
+                                }
+                                std::wstring actual_new_name =
+                                    std::filesystem::path(rec.source_path).filename().wstring();
+                                if (tx.file_records.size() == 1 && !outcome.created_or_affected_paths.empty()) {
+                                    const std::wstring leaf =
+                                        std::filesystem::path(outcome.created_or_affected_paths.front())
+                                            .filename()
+                                            .wstring();
+                                    if (!leaf.empty()) {
+                                        actual_new_name = leaf;
+                                    }
+                                }
+                                events::DesktopNamespaceChangedEvent ev{};
+                                ev.kind = events::DesktopChangeKind::ItemRenamed;
+                                ev.oldName = std::filesystem::path(rec.result_path).filename().wstring();
+                                ev.newName = std::move(actual_new_name);
+                                ev.isPublicDesktop = desktop_model_->IsPathUnderPublicDesktop(rec.source_path);
+                                event_bus_->PostToMainThread(std::move(ev));
+                            }
                         } else {
                             desktop_model_->RefreshNow(true);
                         }
@@ -4254,28 +4662,41 @@ void FileOperationEngine::RedoLastAsync(HWND owner_hwnd, OperationCallback on_co
                     desktop_model_->RefreshRecycleBinState(true);
                     if (tx.kind == UndoTransactionKind::Rename && !tx.file_records.empty() &&
                         event_bus_ != nullptr) {
-                        const auto& rec = tx.file_records.front();
-                        const std::wstring parent_dir =
-                            std::filesystem::path(rec.source_path).parent_path().wstring();
-                        if (desktop_model_->IsDesktopFolderPath(parent_dir)) {
-                            std::wstring actual_new_name =
-                                std::filesystem::path(rec.result_path).filename().wstring();
-                            if (!outcome.created_or_affected_paths.empty()) {
-                                const std::wstring leaf =
-                                    std::filesystem::path(outcome.created_or_affected_paths.front())
-                                        .filename()
-                                        .wstring();
-                                if (!leaf.empty()) {
-                                    actual_new_name = leaf;
-                                }
+                        bool any_desktop = false;
+                        for (const auto& rec : tx.file_records) {
+                            const std::wstring parent_dir =
+                                std::filesystem::path(rec.source_path).parent_path().wstring();
+                            if (desktop_model_->IsDesktopFolderPath(parent_dir)) {
+                                any_desktop = true;
+                                break;
                             }
+                        }
+                        if (any_desktop) {
                             desktop_model_->RefreshNow(false);
-                            events::DesktopNamespaceChangedEvent ev{};
-                            ev.kind = events::DesktopChangeKind::ItemRenamed;
-                            ev.oldName = std::filesystem::path(rec.source_path).filename().wstring();
-                            ev.newName = std::move(actual_new_name);
-                            ev.isPublicDesktop = desktop_model_->IsPathUnderPublicDesktop(rec.source_path);
-                            event_bus_->PostToMainThread(std::move(ev));
+                            for (const auto& rec : tx.file_records) {
+                                const std::wstring parent_dir =
+                                    std::filesystem::path(rec.source_path).parent_path().wstring();
+                                if (!desktop_model_->IsDesktopFolderPath(parent_dir)) {
+                                    continue;
+                                }
+                                std::wstring actual_new_name =
+                                    std::filesystem::path(rec.result_path).filename().wstring();
+                                if (tx.file_records.size() == 1 && !outcome.created_or_affected_paths.empty()) {
+                                    const std::wstring leaf =
+                                        std::filesystem::path(outcome.created_or_affected_paths.front())
+                                            .filename()
+                                            .wstring();
+                                    if (!leaf.empty()) {
+                                        actual_new_name = leaf;
+                                    }
+                                }
+                                events::DesktopNamespaceChangedEvent ev{};
+                                ev.kind = events::DesktopChangeKind::ItemRenamed;
+                                ev.oldName = std::filesystem::path(rec.source_path).filename().wstring();
+                                ev.newName = std::move(actual_new_name);
+                                ev.isPublicDesktop = desktop_model_->IsPathUnderPublicDesktop(rec.source_path);
+                                event_bus_->PostToMainThread(std::move(ev));
+                            }
                         } else {
                             desktop_model_->RefreshNow(true);
                         }

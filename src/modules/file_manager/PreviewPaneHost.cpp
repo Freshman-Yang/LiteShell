@@ -7,6 +7,7 @@
 #include "modules/file_manager/DirectoryEnumerator.h"
 #include "shell_view/CloudSyncRootManager.h"
 #include "shell_view/DesktopNamespaceModel.h"
+#include "shell_view/FileOperationEngine.h"
 #include "shell_view/IconExtractionPipeline.h"
 
 namespace liteshell::modules::file_manager {
@@ -485,6 +486,9 @@ void PreviewPaneHost::UpdatePreviewTarget(const std::wstring& file_path, bool pa
     type_icon_bitmap_.Reset();
     is_directory_target_ = false;
     metadata_rows_.clear();
+    title_trimmed_ = false;
+    footer_line1_trimmed_ = false;
+    footer_line2_trimmed_ = false;
     text_lines_.clear();
     text_scroll_y_dip_ = 0.0f;
     smooth_scroll_.Cancel(GetHost(), 0.0f);
@@ -588,6 +592,9 @@ void PreviewPaneHost::UnloadCurrentPreviewSync(uint32_t timeout_ms) noexcept {
     type_icon_bitmap_.Reset();
     is_directory_target_ = false;
     metadata_rows_.clear();
+    title_trimmed_ = false;
+    footer_line1_trimmed_ = false;
+    footer_line2_trimmed_ = false;
     text_lines_.clear();
     text_lines_.shrink_to_fit();
     footer_meta_line1_.clear();
@@ -1097,6 +1104,15 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
                                : 0;
 
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    const bool is_remote_path =
+        shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(file_path).is_remote;
+    shell_view::ReparseLinkSnapshot reparse_snap{};
+    const bool has_reparse_link =
+        got_attr &&
+        ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) &&
+        !is_remote_path &&
+        shell_view::FileOperationEngine::TryInspectReparseLink(file_path, reparse_snap);
+
     const auto sync_root = shell_view::CloudSyncRootManager::MatchSyncRoot(file_path);
     const shell_view::CloudSyncState cloud_state = sync_root.has_value()
         ? shell_view::CloudSyncRootManager::QueryPathCloudSyncState(file_path, true)
@@ -1105,9 +1121,25 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
         shell_view::CloudSyncRootManager::GetCloudSyncStateLabel(cloud_state);
 
     if (is_dir) {
+        std::wstring dir_type_label = is_en ? L"Folder" : ZhUiC(L"文件夹");
+        if (has_reparse_link) {
+            if (reparse_snap.reparse_tag == IO_REPARSE_TAG_SYMLINK) {
+                dir_type_label = is_en ? L"Symbolic Link (Folder)" : ZhUiC(L"符号链接 (文件夹)");
+            } else if (reparse_snap.is_volume_mount_point) {
+                dir_type_label = is_en ? L"Volume Mount Point" : ZhUiC(L"卷装入点");
+            } else {
+                dir_type_label = is_en ? L"Directory Junction" : ZhUiC(L"目录联接");
+            }
+        }
         metadata_rows_.push_back({
             is_en ? L"Type" : ZhUiC(L"类型"),
-            is_en ? L"Folder" : ZhUiC(L"文件夹")});
+            std::move(dir_type_label)});
+
+        if (has_reparse_link && !reparse_snap.target_print_or_subst.empty()) {
+            metadata_rows_.push_back({
+                is_en ? L"Target" : ZhUiC(L"链接目标"),
+                reparse_snap.target_print_or_subst});
+        }
 
         if (sync_root.has_value()) {
             metadata_rows_.push_back({
@@ -1123,12 +1155,18 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
         const bool is_unhydrated_cloud_dir =
             got_attr &&
             shell_view::CloudSyncRootManager::IsUnhydratedCloudDirectoryAttributes(fad.dwFileAttributes);
+        const bool reparse_points_to_remote =
+            has_reparse_link &&
+            !reparse_snap.is_volume_mount_point &&
+            shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(
+                reparse_snap.target_print_or_subst)
+                .is_remote;
 
         uint32_t sub_dirs = 0;
         uint32_t sub_files = 0;
         bool capped = false;
-        if (!is_unhydrated_cloud_dir &&
-            !shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(file_path).is_remote) {
+        bool contents_enumerated = false;
+        if (!is_unhydrated_cloud_dir && !is_remote_path && !reparse_points_to_remote) {
             std::wstring pattern = ext_path;
             if (!pattern.empty() && pattern.back() != L'\\') {
                 pattern.push_back(L'\\');
@@ -1143,6 +1181,7 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
                 nullptr,
                 FIND_FIRST_EX_LARGE_FETCH);
             if (hfind != INVALID_HANDLE_VALUE) {
+                contents_enumerated = true;
                 uint32_t total = 0;
                 do {
                     if (fd.cFileName[0] == L'.' &&
@@ -1164,23 +1203,23 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
             }
         }
 
-        wchar_t cnt_buf[128]{};
-        if (is_en) {
-            std::swprintf(
-                cnt_buf,
-                std::size(cnt_buf),
-                capped ? L"%u+ folders, %u+ files" : L"%u folder(s), %u file(s)",
-                sub_dirs,
-                sub_files);
-        } else {
-            std::swprintf(
-                cnt_buf,
-                std::size(cnt_buf),
-                capped ? ZhUiC(L"%u+ 个文件夹, %u+ 个文件") : ZhUiC(L"%u 个文件夹, %u 个文件"),
-                sub_dirs,
-                sub_files);
-        }
-        if (!is_unhydrated_cloud_dir) {
+        if (!is_unhydrated_cloud_dir && contents_enumerated) {
+            wchar_t cnt_buf[128]{};
+            if (is_en) {
+                std::swprintf(
+                    cnt_buf,
+                    std::size(cnt_buf),
+                    capped ? L"%u+ folders, %u+ files" : L"%u folder(s), %u file(s)",
+                    sub_dirs,
+                    sub_files);
+            } else {
+                std::swprintf(
+                    cnt_buf,
+                    std::size(cnt_buf),
+                    capped ? ZhUiC(L"%u+ 个文件夹, %u+ 个文件") : ZhUiC(L"%u 个文件夹, %u 个文件"),
+                    sub_dirs,
+                    sub_files);
+            }
             metadata_rows_.push_back({is_en ? L"Contents" : ZhUiC(L"包含内容"), cnt_buf});
         }
 
@@ -1209,6 +1248,15 @@ void PreviewPaneHost::PopulateStructuredMetadataRows(
     metadata_rows_.push_back({
         is_en ? L"Name" : ZhUiC(L"文件名"),
         active_display_name_});
+
+    if (has_reparse_link && !reparse_snap.target_print_or_subst.empty()) {
+        metadata_rows_.push_back({
+            is_en ? L"Link" : ZhUiC(L"链接类型"),
+            is_en ? L"Symbolic Link" : ZhUiC(L"符号链接")});
+        metadata_rows_.push_back({
+            is_en ? L"Target" : ZhUiC(L"链接目标"),
+            reparse_snap.target_print_or_subst});
+    }
 
     if (sync_root.has_value()) {
         metadata_rows_.push_back({
@@ -1878,6 +1926,29 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
         return;
     }
 
+    auto is_layout_trimmed = [](IDWriteTextLayout* layout) noexcept -> bool {
+        if (layout == nullptr) {
+            return false;
+        }
+        DWRITE_LINE_METRICS line_metrics{};
+        UINT32 actual_lines = 0;
+        const HRESULT hr = layout->GetLineMetrics(&line_metrics, 1, &actual_lines);
+        return (SUCCEEDED(hr) || hr == E_NOT_SUFFICIENT_BUFFER) &&
+               actual_lines >= 1 &&
+               (line_metrics.isTrimmed != FALSE || actual_lines > 1);
+    };
+
+    title_rect_dip_ = {};
+    title_trimmed_ = false;
+    footer_line1_rect_dip_ = {};
+    footer_line1_trimmed_ = false;
+    footer_line2_rect_dip_ = {};
+    footer_line2_trimmed_ = false;
+    for (auto& row : metadata_rows_) {
+        row.hit_rect_dip = {};
+        row.value_trimmed = false;
+    }
+
     const RectF local_rc = GetLocalBounds();
     const ExplorerSurfacePalette surf_pal = ExplorerSurfacePalette::ResolveForContext(ctx);
     const bool is_glass_mode = surf_pal.is_glass_mode;
@@ -2066,6 +2137,8 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
                     title_w,
                     24.0f,
                     true)) {
+                title_rect_dip_ = RectF::FromXYWH(12.0f, icon_rc.bottom + 10.0f, title_w, 24.0f);
+                title_trimmed_ = is_layout_trimmed(title_layout.Get());
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(12.0f, icon_rc.bottom + 10.0f),
                     title_layout.Get(),
@@ -2098,9 +2171,11 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
         const float label_w = 72.0f;
         const float val_x = 12.0f + label_w + 8.0f;
         const float val_w = (std::max)(32.0f, footer_rc.Width() - val_x - 12.0f);
+        const float row_hit_w = (std::max)(32.0f, footer_rc.Width() - 24.0f);
         float row_y = footer_rc.top + 8.0f;
 
-        for (const auto& row : metadata_rows_) {
+        for (auto& row : metadata_rows_) {
+            row.hit_rect_dip = RectF::FromXYWH(12.0f, row_y, row_hit_w, 22.0f);
             if (auto lbl_layout = ctx.brushes->GetOrCreateTextLayout(
                     row.label,
                     TextFormatRole::Caption,
@@ -2119,6 +2194,7 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
                     val_w,
                     20.0f,
                     true)) {
+                row.value_trimmed = is_layout_trimmed(val_layout.Get());
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(val_x, row_y),
                     val_layout.Get(),
@@ -2136,6 +2212,8 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
                     meta_w,
                     20.0f,
                     true)) {
+                footer_line1_rect_dip_ = RectF::FromXYWH(12.0f, footer_rc.top + 6.0f, meta_w, 20.0f);
+                footer_line1_trimmed_ = is_layout_trimmed(l1.Get());
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(12.0f, footer_rc.top + 6.0f),
                     l1.Get(),
@@ -2150,6 +2228,8 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
                     meta_w,
                     20.0f,
                     true)) {
+                footer_line2_rect_dip_ = RectF::FromXYWH(12.0f, footer_rc.top + 26.0f, meta_w, 20.0f);
+                footer_line2_trimmed_ = is_layout_trimmed(l2.Get());
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(12.0f, footer_rc.top + 26.0f),
                     l2.Get(),
@@ -2158,6 +2238,27 @@ void PreviewPaneHost::OnPaint(const ui::PaintContext& ctx) {
             }
         }
     }
+}
+
+std::wstring PreviewPaneHost::GetTooltipTextAt(PointF local_pos_dip) const {
+    if (content_kind_ == PreviewContentKind::Empty) {
+        return {};
+    }
+    for (const auto& row : metadata_rows_) {
+        if (row.value_trimmed && row.hit_rect_dip.Contains(local_pos_dip)) {
+            return row.value;
+        }
+    }
+    if (title_trimmed_ && title_rect_dip_.Contains(local_pos_dip)) {
+        return active_display_name_;
+    }
+    if (footer_line1_trimmed_ && footer_line1_rect_dip_.Contains(local_pos_dip)) {
+        return footer_meta_line1_;
+    }
+    if (footer_line2_trimmed_ && footer_line2_rect_dip_.Contains(local_pos_dip)) {
+        return footer_meta_line2_;
+    }
+    return {};
 }
 
 void PreviewPaneHost::OnMouseWheel(ui::MouseEvent& event) {

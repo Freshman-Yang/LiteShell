@@ -94,6 +94,7 @@ public:
     void Arrange(const RectF& final_rect_dip) override;
     void OnPaint(const ui::PaintContext& ctx) override;
     void OnMouseWheel(ui::MouseEvent& event) override;
+    [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
 
 private:
     struct StaHostState;
@@ -137,6 +138,8 @@ private:
     struct MetadataRow {
         std::wstring label;
         std::wstring value;
+        RectF hit_rect_dip{};
+        bool value_trimmed = false;
     };
 
     [[nodiscard]] float ComputeDetailsZoneHeightDip() const noexcept;
@@ -151,6 +154,12 @@ private:
     std::wstring footer_meta_line1_;
     std::wstring footer_meta_line2_;
     std::vector<MetadataRow> metadata_rows_;
+    RectF title_rect_dip_{};
+    bool title_trimmed_ = false;
+    RectF footer_line1_rect_dip_{};
+    bool footer_line1_trimmed_ = false;
+    RectF footer_line2_rect_dip_{};
+    bool footer_line2_trimmed_ = false;
 
     // Layer 1B: 64KB Text / Code Light Preview state
     std::vector<std::wstring> text_lines_;

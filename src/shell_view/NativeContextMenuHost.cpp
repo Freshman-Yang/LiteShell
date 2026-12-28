@@ -3322,7 +3322,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
             };
             menu_items.push_back(std::move(copy_paths_m));
 
-            // Mutation group: Delete
+            // Mutation group: Delete / Multi-Rename
             if (file_op != nullptr && !any_read_only) {
                 append_separator_if_needed(menu_items);
                 ui::PopupMenuItem del_m{};
@@ -3338,6 +3338,20 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                     file_op->DeleteItemsAsync(*shared_phys, perm, SanitizeOwnerHwnd(owner_hwnd));
                 };
                 menu_items.push_back(std::move(del_m));
+
+                if (callbacks.is_in_file_manager && rename_cb && !any_wsl_distro_root) {
+                    ui::PopupMenuItem ren_m{};
+                    ren_m.label = is_en ? L"Rename" : ZhUiC(L"重命名");
+                    ren_m.shortcut_hint = L"F2";
+                    ren_m.icon = core::FluentIconGlyph::Rename;
+                    ren_m.on_invoke = [rename_cb, before_mut_cb, shared_phys]() {
+                        if (before_mut_cb) {
+                            before_mut_cb(*shared_phys);
+                        }
+                        rename_cb(shared_phys->front());
+                    };
+                    menu_items.push_back(std::move(ren_m));
+                }
             }
 
             append_properties_item(*shared_phys);

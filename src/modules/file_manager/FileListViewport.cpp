@@ -854,6 +854,10 @@ void FileListViewport::Initialize(
     rename_controller_.SetAdjacentTargetResolver(
         [this, alive = alive_token_](const std::wstring& current_path, int32_t delta)
             -> std::optional<shell_view::InlineRenameTarget> {
+            if (suppress_next_tab_rename_advance_) {
+                suppress_next_tab_rename_advance_ = false;
+                return std::nullopt;
+            }
             if (!alive || !alive->load(std::memory_order_acquire)) {
                 return std::nullopt;
             }
@@ -887,6 +891,7 @@ void FileListViewport::Initialize(
                 return std::nullopt;
             }
             const size_t next_idx = static_cast<size_t>(next_signed);
+            pending_batch_rename_paths_.clear();
             focused_display_index_ = next_idx;
             selection_anchor_index_ = next_idx;
             selected_id_hashes_.clear();
@@ -932,13 +937,51 @@ void FileListViewport::Initialize(
             }
             last_rename_end_msg_time_ = ::GetMessageTime();
             CancelSlowRenameTimer();
+
+            std::vector<std::wstring> batch_paths = std::move(pending_batch_rename_paths_);
+            pending_batch_rename_paths_.clear();
+            const bool is_multi_batch =
+                batch_paths.size() > 1 &&
+                !target.is_pinned_item_only &&
+                !target.full_path_or_id.empty() &&
+                !shell_view::PortableDeviceManager::IsPortableDevicePath(target.full_path_or_id) &&
+                shell_view::ArePathsEqualCaseAware(batch_paths.front(), target.full_path_or_id);
+
             // Ensure IPreviewHandler::Unload() releases file lock before rename!
-            if (on_before_file_mutation_ && !target.full_path_or_id.empty()) {
-                on_before_file_mutation_(
-                    std::span<const std::wstring>(&target.full_path_or_id, 1));
+            if (on_before_file_mutation_) {
+                if (is_multi_batch) {
+                    on_before_file_mutation_(batch_paths);
+                } else if (!target.full_path_or_id.empty()) {
+                    on_before_file_mutation_(
+                        std::span<const std::wstring>(&target.full_path_or_id, 1));
+                }
             }
             if (target.is_pinned_item_only || target.full_path_or_id.empty()) {
                 return false;
+            }
+
+            if (is_multi_batch) {
+                if (file_op_engine_ == nullptr) {
+                    return false;
+                }
+                suppress_next_tab_rename_advance_ = true;
+                HWND parent_hwnd = (GetHost() != nullptr) ? GetHost()->GetHwnd() : nullptr;
+                file_op_engine_->RenameItemsBatchAsync(
+                    std::move(batch_paths),
+                    target.raw_file_name,
+                    target.is_directory,
+                    new_raw_name,
+                    parent_hwnd,
+                    [this, alive](const Result<shell_view::FileOperationOutcome>& res) {
+                        if (!alive || !alive->load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        if (!res.IsOk() || res.Value().renamed_pairs.empty()) {
+                            return;
+                        }
+                        ApplyPostBatchRenameSnapshotUpdate(res.Value().renamed_pairs);
+                    });
+                return true;
             }
 
             if (shell_view::PortableDeviceManager::IsPortableDevicePath(target.full_path_or_id)) {
@@ -1024,6 +1067,8 @@ void FileListViewport::Shutdown() noexcept {
         last_rename_end_msg_time_ = ::GetMessageTime();
     }
     rename_controller_.CancelRename();
+    pending_batch_rename_paths_.clear();
+    suppress_next_tab_rename_advance_ = false;
     snapshot_.reset();
     on_navigate_folder_ = nullptr;
     on_selection_summary_ = nullptr;
@@ -1365,6 +1410,214 @@ void FileListViewport::ApplyPostRenameSnapshotUpdate(
     BindSnapshot(std::move(next_snap), true, 0.0f, {}, clean_new_path, false);
 }
 
+void FileListViewport::ApplyPostBatchRenameSnapshotUpdate(
+    const std::vector<std::pair<std::wstring, std::wstring>>& renamed_pairs) {
+    if (renamed_pairs.empty()) {
+        return;
+    }
+    if (renamed_pairs.size() == 1) {
+        const auto& [old_p, new_p] = renamed_pairs.front();
+        ApplyPostRenameSnapshotUpdate(
+            old_p,
+            new_p,
+            std::filesystem::path(os::FileSystemUtils::StripExtendedLengthPrefix(new_p))
+                .filename()
+                .wstring());
+        return;
+    }
+
+    struct CleanRenamePair {
+        std::wstring clean_old;
+        std::wstring clean_new;
+        uint64_t old_hash = 0;
+        uint64_t new_hash = 0;
+    };
+
+    std::vector<CleanRenamePair> pairs;
+    pairs.reserve(renamed_pairs.size());
+    std::unordered_map<uint64_t, size_t> old_hash_to_pair;
+    old_hash_to_pair.reserve(renamed_pairs.size());
+
+    for (const auto& [raw_old, raw_new] : renamed_pairs) {
+        std::wstring clean_old = os::FileSystemUtils::StripExtendedLengthPrefix(raw_old);
+        std::wstring clean_new = os::FileSystemUtils::StripExtendedLengthPrefix(raw_new);
+        if (clean_old.empty() || clean_new.empty()) {
+            continue;
+        }
+        const uint64_t old_h = HashNormalizedPathFnv1a64(clean_old);
+        const uint64_t new_h = HashNormalizedPathFnv1a64(clean_new);
+        old_hash_to_pair[old_h] = pairs.size();
+        pairs.push_back(CleanRenamePair{std::move(clean_old), std::move(clean_new), old_h, new_h});
+    }
+    if (pairs.empty()) {
+        return;
+    }
+
+    if (!snapshot_) {
+        for (const auto& p : pairs) {
+            if (selected_id_hashes_.erase(p.old_hash) > 0) {
+                selected_id_hashes_.insert(p.new_hash);
+            }
+        }
+        return;
+    }
+
+    auto next_snap = std::make_shared<DirectorySnapshot>();
+    next_snap->generation_id = snapshot_->generation_id + 1;
+    next_snap->folder_path = snapshot_->folder_path;
+    next_snap->status = snapshot_->status;
+    next_snap->win32_error_code = snapshot_->win32_error_code;
+    next_snap->is_partial_progressive = snapshot_->is_partial_progressive;
+    next_snap->is_search_result = snapshot_->is_search_result;
+    next_snap->is_downloads_root = snapshot_->is_downloads_root;
+    next_snap->is_zip_archive_view = snapshot_->is_zip_archive_view;
+    next_snap->is_portable_device_view = snapshot_->is_portable_device_view;
+    next_snap->is_portable_device_root = snapshot_->is_portable_device_root;
+    next_snap->is_read_only_volume = snapshot_->is_read_only_volume;
+    next_snap->is_cloud_sync_scope = snapshot_->is_cloud_sync_scope;
+    next_snap->cloud_sync_provider_name = snapshot_->cloud_sync_provider_name;
+    next_snap->is_incremental_watcher_update = true;
+    next_snap->backing_arena_owner =
+        (snapshot_->string_arena.GetTotalAllocatedChars() > 0 || !snapshot_->backing_arena_owner)
+            ? snapshot_
+            : snapshot_->backing_arena_owner;
+    next_snap->entries = snapshot_->entries;
+    next_snap->sorted_indices = snapshot_->sorted_indices;
+    next_snap->sort_field = snapshot_->sort_field;
+    next_snap->sort_ascending = snapshot_->sort_ascending;
+
+    std::wstring focused_path = pairs.front().clean_new;
+    if (focused_display_index_.has_value() &&
+        *focused_display_index_ < snapshot_->GetVisibleCount()) {
+        const DirectoryEntry& focused_entry = snapshot_->GetSortedEntry(*focused_display_index_);
+        const auto focused_it = old_hash_to_pair.find(focused_entry.id_hash);
+        if (focused_it != old_hash_to_pair.end()) {
+            focused_path = pairs[focused_it->second].clean_new;
+        } else if (!focused_entry.full_path.empty()) {
+            focused_path.assign(focused_entry.full_path);
+        }
+    }
+
+    const bool show_extensions =
+        (config_center_ != nullptr) ? config_center_->GetConfig().file_manager.show_file_extensions : true;
+
+    std::vector<std::pair<std::wstring, std::wstring>> renamed_dirs;
+    bool any_matched = false;
+    for (auto& entry : next_snap->entries) {
+        const auto it = old_hash_to_pair.find(entry.id_hash);
+        if (it == old_hash_to_pair.end()) {
+            continue;
+        }
+        any_matched = true;
+        const CleanRenamePair& p = pairs[it->second];
+        const std::wstring actual_raw_name = std::filesystem::path(p.clean_new).filename().wstring();
+        const std::wstring lower_ext =
+            ExtractLowercaseExtensionWithDot(actual_raw_name, entry.is_directory);
+        const std::wstring disp_name = shell_view::DesktopNamespaceModel::ComputeDisplayName(
+            actual_raw_name, entry.is_directory, show_extensions);
+
+        entry.id_hash = p.new_hash;
+        entry.full_path = next_snap->string_arena.Allocate(p.clean_new);
+        entry.raw_name = next_snap->string_arena.Allocate(actual_raw_name);
+        entry.display_name = next_snap->string_arena.Allocate(disp_name);
+        entry.extension = next_snap->string_arena.Allocate(lower_ext);
+        entry.type_name =
+            DirectoryEnumerator::GetCachedExtensionTypeName(lower_ext, entry.is_directory);
+        entry.visual_name_weight =
+            DirectoryEnumerator::ComputeVisualLengthWeight(entry.display_name);
+        entry.highlight_start = 0;
+        entry.highlight_length = 0;
+        entry.is_archive = !entry.is_directory && DirectoryEnumerator::IsArchiveExtension(lower_ext);
+        entry.is_shortcut = !entry.is_directory && (lower_ext == L".lnk" || lower_ext == L".url");
+        entry.is_executable = !entry.is_directory && IsExecutableExtLower(lower_ext);
+
+        if (entry.is_directory && next_snap->is_search_result) {
+            renamed_dirs.emplace_back(p.clean_old, p.clean_new);
+        }
+    }
+
+    if (!any_matched) {
+        for (const auto& p : pairs) {
+            if (selected_id_hashes_.erase(p.old_hash) > 0) {
+                selected_id_hashes_.insert(p.new_hash);
+            }
+        }
+        return;
+    }
+
+    for (const auto& p : pairs) {
+        selected_id_hashes_.erase(p.old_hash);
+    }
+    for (const auto& p : pairs) {
+        selected_id_hashes_.insert(p.new_hash);
+    }
+
+    if (!renamed_dirs.empty()) {
+        // Deepest-first so nested renamed directories rebase children cleanly in one pass.
+        std::stable_sort(
+            renamed_dirs.begin(),
+            renamed_dirs.end(),
+            [](const auto& a, const auto& b) {
+                return a.first.size() > b.first.size();
+            });
+        for (const auto& [old_dir, new_dir] : renamed_dirs) {
+            std::wstring new_dir_base = new_dir;
+            while (new_dir_base.size() > 3 &&
+                   (new_dir_base.back() == L'\\' || new_dir_base.back() == L'/')) {
+                new_dir_base.pop_back();
+            }
+            for (auto& child : next_snap->entries) {
+                size_t matched_prefix_len = 0;
+                if (shell_view::IsPathEqualOrDescendantCaseAware(
+                        child.full_path, old_dir, &matched_prefix_len) &&
+                    matched_prefix_len < child.full_path.size()) {
+                    std::wstring_view rel_tail = child.full_path.substr(matched_prefix_len);
+                    while (!rel_tail.empty() &&
+                           (rel_tail.front() == L'\\' || rel_tail.front() == L'/')) {
+                        rel_tail.remove_prefix(1);
+                    }
+                    if (!rel_tail.empty()) {
+                        const uint64_t prev_child_hash = child.id_hash;
+                        std::wstring rebased_child = new_dir_base;
+                        if (!rebased_child.empty() && rebased_child.back() != L'\\') {
+                            rebased_child.push_back(L'\\');
+                        }
+                        rebased_child.append(rel_tail);
+                        const uint64_t next_child_hash = HashNormalizedPathFnv1a64(rebased_child);
+                        child.id_hash = next_child_hash;
+                        child.full_path = next_snap->string_arena.Allocate(rebased_child);
+                        if (selected_id_hashes_.erase(prev_child_hash) > 0) {
+                            selected_id_hashes_.insert(next_child_hash);
+                        }
+                    }
+                }
+            }
+            size_t focused_prefix_len = 0;
+            if (shell_view::IsPathEqualOrDescendantCaseAware(
+                    focused_path, old_dir, &focused_prefix_len) &&
+                focused_prefix_len < focused_path.size()) {
+                std::wstring_view rel_tail(
+                    focused_path.data() + focused_prefix_len,
+                    focused_path.size() - focused_prefix_len);
+                while (!rel_tail.empty() &&
+                       (rel_tail.front() == L'\\' || rel_tail.front() == L'/')) {
+                    rel_tail.remove_prefix(1);
+                }
+                if (!rel_tail.empty()) {
+                    std::wstring rebased_focused = new_dir_base;
+                    if (!rebased_focused.empty() && rebased_focused.back() != L'\\') {
+                        rebased_focused.push_back(L'\\');
+                    }
+                    rebased_focused.append(rel_tail);
+                    focused_path = std::move(rebased_focused);
+                }
+            }
+        }
+    }
+
+    BindSnapshot(std::move(next_snap), true, 0.0f, {}, focused_path, false);
+}
+
 void FileListViewport::SetCustomOleDragHandler(CustomOleDragHandler cb) {
     std::lock_guard<std::mutex> lock(g_viewport_aux_mutex);
     g_viewport_aux_map[this].custom_ole_drag_cb = std::move(cb);
@@ -1400,6 +1653,8 @@ void FileListViewport::BindSnapshot(
             last_rename_end_msg_time_ = ::GetMessageTime();
             rename_controller_.CancelRename();
         }
+        pending_batch_rename_paths_.clear();
+        suppress_next_tab_rename_advance_ = false;
     }
 
     icon_repaint_queued_ = false;
@@ -2111,6 +2366,8 @@ void FileListViewport::Arrange(const RectF& final_rect_dip) {
         CommitInlineRenameIfActive();
         if (rename_controller_.IsRenaming()) {
             rename_controller_.CancelRename();
+            pending_batch_rename_paths_.clear();
+            suppress_next_tab_rename_advance_ = false;
         }
     }
 
@@ -5206,8 +5463,13 @@ RectF FileListViewport::ComputeInlineRenameEditBoundsLocal(size_t display_index)
 
 bool FileListViewport::BeginInlineRenameFocusedItem() {
     CancelSlowRenameTimer();
+    pending_batch_rename_paths_.clear();
+    suppress_next_tab_rename_advance_ = false;
     if (!snapshot_ || snapshot_->is_zip_archive_view || snapshot_->is_read_only_volume ||
         snapshot_->GetVisibleCount() == 0) {
+        return false;
+    }
+    if (snapshot_->is_portable_device_view && selected_id_hashes_.size() > 1) {
         return false;
     }
     if ((!focused_display_index_.has_value() ||
@@ -5243,10 +5505,40 @@ bool FileListViewport::BeginInlineRenameFocusedItem() {
         return false;
     }
 
-    // Force PreviewPaneHost::Unload() before starting F2 rename!
+    // Capture ordered multi-select batch (focused item first, then remaining selected items in display order)
     const std::wstring full_p(entry.full_path);
+    if (!snapshot_->is_portable_device_view && selected_id_hashes_.size() > 1 &&
+        selected_id_hashes_.contains(entry.id_hash)) {
+        std::vector<std::wstring> batch_paths;
+        batch_paths.reserve(selected_id_hashes_.size());
+        batch_paths.push_back(full_p);
+        for (size_t i = 0; i < snapshot_->GetVisibleCount(); ++i) {
+            if (i == idx) {
+                continue;
+            }
+            const DirectoryEntry& other = snapshot_->GetSortedEntry(i);
+            if (!selected_id_hashes_.contains(other.id_hash)) {
+                continue;
+            }
+            if (other.full_path.empty() ||
+                other.full_path.starts_with(L"shell:") ||
+                other.full_path.starts_with(L"::{")) {
+                continue;
+            }
+            batch_paths.emplace_back(other.full_path);
+        }
+        if (batch_paths.size() > 1) {
+            pending_batch_rename_paths_ = std::move(batch_paths);
+        }
+    }
+
+    // Force PreviewPaneHost::Unload() before starting F2 rename!
     if (on_before_file_mutation_) {
-        on_before_file_mutation_(std::span<const std::wstring>(&full_p, 1));
+        if (!pending_batch_rename_paths_.empty()) {
+            on_before_file_mutation_(pending_batch_rename_paths_);
+        } else {
+            on_before_file_mutation_(std::span<const std::wstring>(&full_p, 1));
+        }
     }
 
     shell_view::InlineRenameTarget target{};

@@ -233,6 +233,8 @@ private:
         const std::wstring& old_path,
         const std::wstring& new_full_path,
         const std::wstring& fallback_new_raw_name);
+    void ApplyPostBatchRenameSnapshotUpdate(
+        const std::vector<std::pair<std::wstring, std::wstring>>& renamed_pairs);
 
     [[nodiscard]] bool HasCloudStatusColumn() const noexcept {
         return snapshot_ != nullptr && snapshot_->is_cloud_sync_scope;
@@ -398,6 +400,8 @@ private:
     uint64_t type_ahead_last_tick_ms_ = 0;
     std::unordered_map<uint64_t, CachedShortcutDropTarget> shortcut_drop_cache_;
     std::wstring pending_auto_rename_created_path_;
+    std::vector<std::wstring> pending_batch_rename_paths_;
+    bool suppress_next_tab_rename_advance_ = false;
 
     // Desktop-consistent slow-click inline rename state (armed only on an already single-selected item)
     std::optional<LONG> last_focus_gain_msg_time_;

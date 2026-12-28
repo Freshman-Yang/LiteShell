@@ -3499,7 +3499,8 @@ void FileExplorerWindow::SyncCommandBarState() {
             ? custom_cmd_adapter_.get_selected_ejectable_drive_letter()
             : 0;
     } else {
-        st.can_rename = (st.selected_count == 1) && !is_zip && !is_read_only;
+        st.can_rename = (st.selected_count >= 1) && !is_zip && !is_read_only &&
+                        (!is_wpd || st.selected_count == 1);
         st.can_paste = (loc == ExplorerLocationKind::NormalFolder) && !is_zip && !is_read_only &&
                        shell_view::FileOperationEngine::CanPasteFilesFromClipboard();
         if (!is_zip && !is_wpd &&
