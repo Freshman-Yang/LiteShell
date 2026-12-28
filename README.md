@@ -98,6 +98,8 @@ Add `-KeepUserConfig` to preserve configuration files under `%APPDATA%\LiteShell
 ## Known Limitations
 
 - Replacing `explorer.exe` disables Windows components that depend on the Explorer shell host, including **Windows Settings**, the **Windows Security (Defender) UI**, **Microsoft Store**, and **some UWP apps**; common Settings and Defender options are taken over by **LiteShell's Settings panel**.
+- External apps attempting to open Windows Settings (`ms-settings:` URIs) will trigger a native Windows error dialog. For security and to avoid antivirus false positives, LiteShell does not hijack the `ms-settings:` protocol; to change uncovered system settings (such as the **default browser**), press `Ctrl + Alt + Shift + E` to switch back to Windows Explorer.
+- Because Windows 11's **WGC full-screen capture** depends on `explorer.exe`, third-party apps cannot capture or share an entire display via WGC. Switch screen recorders (such as OBS) to **DXGI**; when sharing your screen in browsers (such as Chrome or Edge), choose a **window** or **tab** instead.
 - Built-in **Windows 11 Microsoft IME** (Simplified Chinese Pinyin/Wubi) automatically falls back to **Windows 10 compatibility mode** while LiteShell is active, and is restored upon clean exit or uninstallation.
 - Production deployment generates and installs a per-machine self-signed code-signing certificate locally for `uiAccess` (no shared private key) and disables `AutoRestartShell`. All changes are reverted by `Uninstall.ps1`.
 
