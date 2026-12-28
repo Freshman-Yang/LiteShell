@@ -681,7 +681,16 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
                 }
             }
 
-            active_hwnd_ = ResolveEffectiveActiveWindow(hwnd);
+            const HWND actual_fg = ::GetForegroundWindow();
+            HWND effective_fg = hwnd;
+            if (hwnd != nullptr && actual_fg != nullptr && ::IsWindow(actual_fg) &&
+                actual_fg != hwnd &&
+                (!::IsWindow(hwnd) || !::IsWindowVisible(hwnd) ||
+                 (tracked_windows_.find(hwnd) == tracked_windows_.end() &&
+                  !os::ShellHooks::IsEligibleTaskbarWindow(hwnd)))) {
+                effective_fg = actual_fg;
+            }
+            active_hwnd_ = ResolveEffectiveActiveWindow(effective_fg);
 
             for (auto& [tracked_hwnd, inst] : tracked_windows_) {
                 const bool now_active = (tracked_hwnd == active_hwnd_);
@@ -826,7 +835,7 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
                         NotifyGroupsChanged();
                     } else if (event.type == os::ShellWindowEventType::WindowLocationChanged &&
                                !in_move_size_ &&
-                               hwnd == active_hwnd_) {
+                               (hwnd == active_hwnd_ || hwnd == ::GetForegroundWindow())) {
                         UpdateMonitorAssignmentsAndOcclusion();
                     }
                 } else if (event.type == os::ShellWindowEventType::WindowLocationChanged &&

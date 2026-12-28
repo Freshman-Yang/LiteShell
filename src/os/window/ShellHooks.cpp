@@ -1699,6 +1699,20 @@ void CALLBACK ShellHooks::WinEventProc(
                 return;
             }
         }
+        // Reject spurious EVENT_SYSTEM_FOREGROUND emitted by non-activating or
+        // invisible transition overlays (e.g. Firefox MozillaTransitionWindowClass
+        // during fullscreen transitions) that never actually hold foreground focus.
+        if (event == EVENT_SYSTEM_FOREGROUND) {
+            const HWND actual_fg = ::GetForegroundWindow();
+            if (actual_fg != nullptr && hwnd != actual_fg) {
+                const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if (IsIgnoredFloatingOverlayWindow(hwnd, ex_style) ||
+                    (ex_style & WS_EX_NOACTIVATE) != 0 ||
+                    !::IsWindowVisible(hwnd)) {
+                    return;
+                }
+            }
+        }
         // Fast-reject own-process shell chrome / flyout / tool windows while allowing
         // real in-process app windows (e.g., FileExplorerWindow with WS_EX_APPWINDOW)
         // and EVENT_SYSTEM_FOREGROUND deactivation notifications through cleanly.
