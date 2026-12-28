@@ -36,6 +36,8 @@ struct BackgroundViewMenuState {
 struct ContextMenuCallbacks {
     // True when invoked inside LiteShell File Manager (enables "Open in new tab" & current-tab nav)
     bool is_in_file_manager = false;
+    // True when invoked on search results (enables "Open file/folder location")
+    bool is_in_search_results = false;
 
     // 0 = CurrentTab, 1 = NewTab, 2 = NewWindow
     std::function<void(const std::wstring& folder_path, int open_disposition)> on_open_folder_in_host;

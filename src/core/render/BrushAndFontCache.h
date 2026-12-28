@@ -189,6 +189,7 @@ enum class FluentIconGlyph : wchar_t {
     NewFolder          = 0xE8F4,
     Properties         = 0xE946,
     Sort               = 0xE8CB,
+    Filter             = 0xE71C,
     ViewGrid           = 0xF0E2,
     ViewList           = 0xE8FD,
     PreviewPane        = 0xE89F,

@@ -97,6 +97,7 @@ public:
     void SelectAll();
     void ClearSelection();
     void InvertSelection();
+    [[nodiscard]] bool HasAnyItems() const noexcept { return !all_items_.empty(); }
     [[nodiscard]] ViewportSelectionSummary ComputeSelectionSummary() const;
 
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
@@ -124,6 +125,11 @@ public:
     [[nodiscard]] RecycleBinSortColumn GetSortColumn() const noexcept { return sort_column_; }
     [[nodiscard]] bool IsSortAscending() const noexcept { return sort_ascending_; }
     void SetSortOrder(RecycleBinSortColumn column, bool ascending);
+
+    // Instant in-memory search/filter over loaded Recycle Bin entries.
+    void SetSearchQuery(std::wstring query);
+    [[nodiscard]] const std::wstring& GetSearchQuery() const noexcept { return search_query_; }
+    [[nodiscard]] bool HasActiveSearchQuery() const noexcept;
 
     // Widget overrides
     [[nodiscard]] ui::Widget* HitTest(PointF window_pos_dip) override;
@@ -165,6 +171,7 @@ private:
     void ToggleSelectAllFromHeader();
     void UpdateHoveredRowCheckbox(PointF viewport_local_pos_dip);
 
+    void RebuildVisibleItems();
     void SortEntriesInPlace();
     void UpdateToolbarButtonsState();
     void SyncHorizontalScrollBar();
@@ -209,7 +216,9 @@ private:
     std::shared_ptr<ui::ScrollBarControl> h_scrollbar_;
 
     std::shared_ptr<std::atomic<uint64_t>> scan_generation_token_;
+    std::vector<RecycleBinItemEntry> all_items_;
     std::vector<RecycleBinItemEntry> items_;
+    std::wstring search_query_;
     RecycleBinSortColumn sort_column_ = RecycleBinSortColumn::DateDeleted;
     bool sort_ascending_ = false; // Most recently deleted first by default
 

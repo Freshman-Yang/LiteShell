@@ -28,6 +28,7 @@ struct ExplorerCommandBarState {
     std::wstring current_path;
     size_t total_items = 0;
     size_t selected_count = 0;
+    bool recycle_bin_has_any_items = false;
     bool can_paste = false;
     bool can_rename = false;
     bool is_zip_archive = false;
@@ -41,6 +42,8 @@ struct ExplorerCommandBarState {
     shell_view::ShellSortField sort_field = shell_view::ShellSortField::Name;
     RecycleBinSortColumn recycle_sort_column = RecycleBinSortColumn::DateDeleted;
     bool sort_ascending = true;
+    bool search_using_relevance_order = false;
+    std::wstring search_query;
 
     bool show_item_checkboxes = false;
     bool show_file_extensions = true;
@@ -70,6 +73,7 @@ public:
     using BoolToggleCallback = std::function<void(bool enabled)>;
     using EjectDriveCallback = std::function<void(wchar_t drive_letter)>;
     using MountImageCallback = std::function<void(const std::wstring& image_path)>;
+    using SearchQueryCallback = std::function<void(std::wstring next_query)>;
 
     inline static constexpr float kBarHeightDip = 42.0f;
     inline static constexpr float kControlHeightDip = 32.0f;
@@ -96,6 +100,7 @@ public:
     [[nodiscard]] std::vector<ui::PopupMenuItem> BuildNewMenuItems();
     [[nodiscard]] std::vector<ui::PopupMenuItem> BuildSortMenuItems();
     [[nodiscard]] std::vector<ui::PopupMenuItem> BuildViewMenuItems();
+    [[nodiscard]] std::vector<ui::PopupMenuItem> BuildSearchOptionsMenuItems();
 
     // Direct button accessors
     [[nodiscard]] ui::ButtonControl* GetNewButton() const noexcept { return btn_new_.get(); }
@@ -112,6 +117,8 @@ public:
     [[nodiscard]] ui::ButtonControl* GetRestoreRecycleBinButton() const noexcept { return btn_restore_bin_.get(); }
     [[nodiscard]] ui::ButtonControl* GetEjectDriveButton() const noexcept { return btn_eject_.get(); }
     [[nodiscard]] ui::ButtonControl* GetMountImageButton() const noexcept { return btn_mount_.get(); }
+    [[nodiscard]] ui::ButtonControl* GetSearchOptionsButton() const noexcept { return btn_search_options_.get(); }
+    [[nodiscard]] ui::ButtonControl* GetCloseSearchButton() const noexcept { return btn_close_search_.get(); }
     [[nodiscard]] bool HasOverflowItems() const noexcept { return !overflow_slots_.empty(); }
 
     // Callbacks
@@ -132,6 +139,7 @@ public:
     void SetOnEmptyRecycleBinClicked(SimpleCommandCallback cb) { on_empty_bin_ = std::move(cb); }
     void SetOnRestoreRecycleBinClicked(RestoreRecycleCallback cb) { on_restore_bin_ = std::move(cb); }
     void SetOnFolderSortChanged(FolderSortCallback cb) { on_folder_sort_ = std::move(cb); }
+    void SetOnFolderSortRelevance(SimpleCommandCallback cb) { on_folder_sort_relevance_ = std::move(cb); }
     void SetOnRecycleSortChanged(RecycleSortCallback cb) { on_recycle_sort_ = std::move(cb); }
     void SetOnViewModeChanged(ViewModeCallback cb) { on_view_mode_ = std::move(cb); }
     void SetOnToggleItemCheckboxes(BoolToggleCallback cb) { on_toggle_checkboxes_ = std::move(cb); }
@@ -145,6 +153,8 @@ public:
     }
     void SetOnEjectDriveClicked(EjectDriveCallback cb) { on_eject_drive_ = std::move(cb); }
     void SetOnMountImageClicked(MountImageCallback cb) { on_mount_image_ = std::move(cb); }
+    void SetOnSearchQueryModified(SearchQueryCallback cb) { on_search_query_modified_ = std::move(cb); }
+    void SetOnCloseSearchClicked(SimpleCommandCallback cb) { on_close_search_ = std::move(cb); }
     void SetOnEscapeToContent(SimpleCommandCallback cb) { on_escape_to_content_ = std::move(cb); }
 
     void FocusFromKeyboard(bool from_end = false);
@@ -172,6 +182,8 @@ private:
         Mount = 9,
         EmptyBin = 10,
         RestoreBin = 11,
+        SearchOptions = 12,
+        CloseSearch = 13,
     };
 
     void ApplyStateToButtons();
@@ -204,6 +216,8 @@ private:
     std::shared_ptr<ui::ButtonControl> btn_mount_;
     std::shared_ptr<ui::ButtonControl> btn_empty_bin_;
     std::shared_ptr<ui::ButtonControl> btn_restore_bin_;
+    std::shared_ptr<ui::ButtonControl> btn_search_options_;
+    std::shared_ptr<ui::ButtonControl> btn_close_search_;
 
     // Trailing '...' (curated common actions + narrow overflow) and far-right Details/Preview toggle
     std::shared_ptr<ui::ButtonControl> btn_more_;
@@ -226,6 +240,7 @@ private:
     SimpleCommandCallback on_empty_bin_;
     RestoreRecycleCallback on_restore_bin_;
     FolderSortCallback on_folder_sort_;
+    SimpleCommandCallback on_folder_sort_relevance_;
     RecycleSortCallback on_recycle_sort_;
     ViewModeCallback on_view_mode_;
     BoolToggleCallback on_toggle_checkboxes_;
@@ -237,6 +252,8 @@ private:
     BoolToggleCallback on_toggle_this_pc_quick_access_;
     EjectDriveCallback on_eject_drive_;
     MountImageCallback on_mount_image_;
+    SearchQueryCallback on_search_query_modified_;
+    SimpleCommandCallback on_close_search_;
     SimpleCommandCallback on_escape_to_content_;
 };
 

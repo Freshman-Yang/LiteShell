@@ -77,6 +77,7 @@ struct DirectoryEntry {
     std::wstring_view formatted_date;       // Pre-formatted "YYYY/MM/DD HH:MM" (LastWriteTime) in arena
     std::wstring_view formatted_added_date; // Pre-formatted max(CreationTime, LastWriteTime) (aliases formatted_date when equal)
     std::wstring_view formatted_size;       // Pre-formatted size ("1.2 MB"), STRICTLY EMPTY L"" for folders!
+    std::wstring_view parent_location;      // Relative parent folder path for search results (empty = current folder)
 
     uint64_t file_size = 0;               // 0 for directories
     uint64_t storage_free_bytes = 0;      // Free bytes for portable device storage volumes
@@ -87,8 +88,12 @@ struct DirectoryEntry {
     shell_view::ShellItemKind kind = shell_view::ShellItemKind::File;
 
     uint16_t visual_name_weight = 0;      // CJK=2, ASCII=1 weight for Top-32 sampled column auto-fit
-    uint16_t highlight_start = 0;         // Search match highlight start index in display_name
-    uint16_t highlight_length = 0;        // Search match highlight char count in display_name
+    uint16_t highlight_start = 0;         // Primary search match highlight start index in display_name
+    uint16_t highlight_length = 0;        // Primary search match highlight char count in display_name
+    uint16_t highlight_start_2 = 0;       // Secondary non-adjacent token highlight start
+    uint16_t highlight_length_2 = 0;      // Secondary non-adjacent token highlight length
+    uint16_t highlight_start_3 = 0;       // Tertiary non-adjacent token highlight start
+    uint16_t highlight_length_3 = 0;      // Tertiary non-adjacent token highlight length
     bool is_directory = false;
     bool is_storage_volume = false;       // True for WPD device-root storage volumes (rendered as capacity cards)
     bool is_removable_storage = false;    // True for removable SD/card storage on a WPD device
@@ -111,6 +116,9 @@ struct DirectorySnapshot {
     bool is_partial_progressive = false;        // True when slow network share (>100ms) flushes first screen
     bool is_incremental_watcher_update = false; // True when triggered by ReadDirectoryChangesW
     bool is_search_result = false;              // True when produced by DualTrackSearchEngine
+    bool search_in_progress = false;            // True while Track 2 recursive BFS is still running
+    bool search_results_truncated = false;      // True when Track 2 hit kMaxRecursiveMatches cap
+    bool search_using_relevance_order = false;  // True when ordered by SearchMatchRank rather than column sort
     bool is_downloads_root = false;             // True when folder_path matches FOLDERID_Downloads root
     bool is_zip_archive_view = false;           // True when browsing inside a .zip archive
     bool is_portable_device_view = false;       // True when browsing a WPD (MTP/PTP) portable device

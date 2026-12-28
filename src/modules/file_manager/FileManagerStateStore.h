@@ -90,6 +90,7 @@ struct FileManagerLayoutState {
 struct FileManagerColumnsState {
     inline static constexpr float kMinColumnWidthDip = 48.0f; // 48 DIP safety minimum
     inline static constexpr float kDefaultNameWidthDip = 340.0f;
+    inline static constexpr float kDefaultLocationWidthDip = 240.0f;
     inline static constexpr float kDefaultDateWidthDip = 160.0f;
     inline static constexpr float kDefaultTypeWidthDip = 140.0f;
     inline static constexpr float kDefaultSizeWidthDip = 110.0f;
@@ -97,6 +98,7 @@ struct FileManagerColumnsState {
     inline static constexpr float kDefaultRecycleDateDelWidthDip = 160.0f;
 
     float col_name_width_dip = kDefaultNameWidthDip;
+    float col_location_width_dip = kDefaultLocationWidthDip;
     float col_date_width_dip = kDefaultDateWidthDip;
     float col_type_width_dip = kDefaultTypeWidthDip;
     float col_size_width_dip = kDefaultSizeWidthDip;
@@ -105,6 +107,7 @@ struct FileManagerColumnsState {
 
     void ClampAll() noexcept {
         col_name_width_dip = (std::max)(kMinColumnWidthDip, col_name_width_dip);
+        col_location_width_dip = (std::max)(kMinColumnWidthDip, col_location_width_dip);
         col_date_width_dip = (std::max)(kMinColumnWidthDip, col_date_width_dip);
         col_type_width_dip = (std::max)(kMinColumnWidthDip, col_type_width_dip);
         col_size_width_dip = (std::max)(kMinColumnWidthDip, col_size_width_dip);
@@ -243,6 +246,7 @@ public:
         float date_dip,
         float type_dip,
         float size_dip);
+    void SetSearchLocationColumnWidth(float location_dip);
     void SetRecycleBinColumnWidths(
         float orig_loc_dip,
         float date_del_dip);

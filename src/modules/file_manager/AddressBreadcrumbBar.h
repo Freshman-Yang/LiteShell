@@ -89,6 +89,8 @@ public:
     void FocusBreadcrumbFromKeyboard();
     void SetSearchQueryText(std::wstring query, bool notify = false);
     [[nodiscard]] std::wstring GetSearchQueryText() const;
+    void SetSearchControlsEnabled(bool enabled);
+    [[nodiscard]] bool AreSearchControlsEnabled() const noexcept { return search_controls_enabled_; }
 
     // ------------------------------------------------------------------------
     // Drop Target Hit-Testing on Breadcrumb Parent Capsules
@@ -192,6 +194,7 @@ private:
     float context_divider_x_ = 0.0f;
     bool address_edit_mode_ = false;
     bool breadcrumb_box_hovered_ = false;
+    bool search_controls_enabled_ = true;
 
     std::shared_ptr<ui::ButtonControl> btn_back_;
     std::shared_ptr<ui::ButtonControl> btn_forward_;

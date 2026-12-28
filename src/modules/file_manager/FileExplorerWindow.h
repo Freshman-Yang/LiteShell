@@ -77,6 +77,7 @@ public:
         std::function<void()> on_recycle_invert_selection;
         std::function<std::pair<RecycleBinSortColumn, bool>()> get_recycle_sort;
         std::function<void(RecycleBinSortColumn column, bool ascending)> set_recycle_sort;
+        std::function<bool()> has_any_recycle_items;
         std::function<bool()> can_rename_custom_selection;
         std::function<wchar_t()> get_selected_ejectable_drive_letter;
         std::function<wchar_t()> get_selected_formattable_drive_letter;
@@ -178,6 +179,13 @@ public:
     void SetSpecialPathViewRouter(SpecialPathViewRouterCallback cb) { special_view_router_ = std::move(cb); }
     void SetOnPreviewTargetChanged(PreviewTargetChangedCallback cb) { on_preview_target_changed_ = std::move(cb); }
     void SetOnSearchQueryDispatched(SearchQueryDispatchedCallback cb) { on_search_dispatched_ = std::move(cb); }
+    void SetOnSearchSortOverrideChanged(
+        std::function<void(std::optional<std::pair<shell_view::ShellSortField, bool>>)> cb) {
+        on_search_sort_override_changed_ = std::move(cb);
+    }
+    void OnSearchSnapshotDelivered(
+        std::shared_ptr<const DirectorySnapshot> search_snap,
+        bool is_complete);
     void SetOnDeviceChange(DeviceChangeCallback cb) { on_device_change_ = std::move(cb); }
     void SetCustomViewRefreshCallback(CustomViewRefreshCallback cb) {
         on_custom_view_refresh_ = std::move(cb);
@@ -246,6 +254,7 @@ private:
     void HandleNavigationRequest(const std::wstring& target_path, SidebarOpenDisposition disposition);
     void HandleAddressBarSubmit(const std::wstring& target_path);
     void ApplyFolderSortOrder(shell_view::ShellSortField field, bool ascending);
+    void ApplySearchRelevanceOrder();
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
     void ShowPropertiesForActiveView();
     void UpdateStatusBarSummary(const ViewportSelectionSummary& summary);
@@ -342,6 +351,7 @@ private:
     bool pending_center_selection_ = false;
     bool pending_directory_transition_ = false;
     bool search_track2_debounce_armed_ = false;
+    bool active_search_in_progress_ = false;
     bool desktop_refresh_coalesce_pending_ = false;
     std::weak_ptr<ui::Widget> last_focused_before_deactivate_;
     std::atomic<uint64_t> search_sort_generation_{0};
@@ -353,6 +363,8 @@ private:
     SpecialPathViewRouterCallback special_view_router_;
     PreviewTargetChangedCallback on_preview_target_changed_;
     SearchQueryDispatchedCallback on_search_dispatched_;
+    std::function<void(std::optional<std::pair<shell_view::ShellSortField, bool>>)>
+        on_search_sort_override_changed_;
     DeviceChangeCallback on_device_change_;
     CustomViewRefreshCallback on_custom_view_refresh_;
     CustomViewActionsMenuCallback on_custom_view_actions_menu_;

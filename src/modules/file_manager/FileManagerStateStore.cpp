@@ -778,6 +778,22 @@ void FileManagerStateStore::SetDetailsColumnWidths(
     }
 }
 
+void FileManagerStateStore::SetSearchLocationColumnWidth(float location_dip) {
+    bool mutated = false;
+    {
+        std::unique_lock lock(mutex_);
+        const float c_loc = (std::max)(FileManagerColumnsState::kMinColumnWidthDip, location_dip);
+        if (std::abs(state_.columns.col_location_width_dip - c_loc) > 0.25f) {
+            state_.columns.col_location_width_dip = c_loc;
+            MarkDirtyLocked();
+            mutated = true;
+        }
+    }
+    if (mutated) {
+        NotifyDirtyListeners();
+    }
+}
+
 void FileManagerStateStore::SetRecycleBinColumnWidths(
     float orig_loc_dip,
     float date_del_dip) {
@@ -905,6 +921,8 @@ std::string FileManagerStateStore::SerializeToToml(const FileManagerPersistentSt
     oss << "[columns]\n";
     oss << "col_name_width_dip = "
         << static_cast<int32_t>(std::lround(state.columns.col_name_width_dip)) << "\n";
+    oss << "col_location_width_dip = "
+        << static_cast<int32_t>(std::lround(state.columns.col_location_width_dip)) << "\n";
     oss << "col_date_width_dip = "
         << static_cast<int32_t>(std::lround(state.columns.col_date_width_dip)) << "\n";
     oss << "col_type_width_dip = "
@@ -1161,6 +1179,8 @@ bool FileManagerStateStore::ParseFromToml(
         } else if (current_section == "columns") {
             if (key == "col_name_width_dip") {
                 (void)TryParseFloat(raw_val, parsed.columns.col_name_width_dip);
+            } else if (key == "col_location_width_dip") {
+                (void)TryParseFloat(raw_val, parsed.columns.col_location_width_dip);
             } else if (key == "col_date_width_dip") {
                 (void)TryParseFloat(raw_val, parsed.columns.col_date_width_dip);
             } else if (key == "col_type_width_dip") {

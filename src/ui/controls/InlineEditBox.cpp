@@ -1179,7 +1179,7 @@ void InlineEditBox::OnPaint(const PaintContext& ctx) {
         }
     };
 
-    if (display_str.empty() && !placeholder_.empty() && !is_focused) {
+    if (display_str.empty() && !placeholder_.empty()) {
         auto layout = CreateSingleLineLayout(
             ctx.brushes, placeholder_, text_rc.Width(), text_rc.Height(), true, true);
         if (layout) {
@@ -1192,6 +1192,17 @@ void InlineEditBox::OnPaint(const PaintContext& ctx) {
                     ph_brush,
                     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
+        }
+        if (caret_visible_ && ShouldShowCaret()) {
+            const float min_caret_x = text_rc.left + 0.5f;
+            const float max_caret_x = (std::max)(min_caret_x, text_rc.right - 1.0f);
+            const float caret_x = std::clamp(cached_caret_local_x_dip_, min_caret_x, max_caret_x);
+            const float top_y =
+                word_wrap_ ? (cached_caret_local_y_dip_ + 1.5f) : cached_caret_local_y_dip_;
+            const float bottom_y = word_wrap_
+                ? (std::max)(top_y + 1.0f, cached_caret_local_y_dip_ + cached_caret_height_dip_ - 1.5f)
+                : (std::max)(top_y + 1.0f, top_y + cached_caret_height_dip_);
+            draw_crisp_caret(caret_x, top_y, bottom_y);
         }
     } else if (word_wrap_) {
         const float wrap_w = (std::max)(16.0f, text_rc.Width());

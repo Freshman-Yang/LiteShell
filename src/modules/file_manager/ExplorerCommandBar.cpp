@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "os/system/DriveStorageUtils.h"
 #include "modules/file_manager/ExplorerCommandBar.h"
+#include "modules/file_manager/DualTrackSearchEngine.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
@@ -176,6 +177,25 @@ ExplorerCommandBar::ExplorerCommandBar() {
         if (on_restore_bin_) on_restore_bin_(state_.selected_count > 0);
     });
 
+    btn_search_options_ = MakeDropdownCmdButton(
+        FluentIconGlyph::Filter,
+        is_en ? L"Search options" : ZhUiC(L"搜索选项"),
+        is_en ? L"Filter search results" : ZhUiC(L"按范围、类型、日期与大小筛选结果"));
+    btn_search_options_->SetVisible(false);
+    btn_search_options_->SetOnClick([this](ui::ButtonControl* sender, const ui::MouseEvent&) {
+        OpenDropdownForButton(sender, BuildSearchOptionsMenuItems());
+    });
+
+    btn_close_search_ = MakeDropdownCmdButton(
+        FluentIconGlyph::Cancel,
+        is_en ? L"Close search" : ZhUiC(L"关闭搜索"),
+        is_en ? L"Clear search and return to folder" : ZhUiC(L"清除搜索并返回当前位置"),
+        false);
+    btn_close_search_->SetVisible(false);
+    btn_close_search_->SetOnClick([this](ui::ButtonControl*, const ui::MouseEvent&) {
+        if (on_close_search_) on_close_search_();
+    });
+
     // 5. Trailing '...' ('See more') button after left groups (holds overflow + curated actions)
     btn_more_ = MakeIconCmdButton(
         FluentIconGlyph::More,
@@ -208,6 +228,8 @@ ExplorerCommandBar::ExplorerCommandBar() {
     AddChild(btn_mount_);
     AddChild(btn_empty_bin_);
     AddChild(btn_restore_bin_);
+    AddChild(btn_search_options_);
+    AddChild(btn_close_search_);
     AddChild(btn_more_);
     AddChild(btn_details_pane_);
 
@@ -232,7 +254,11 @@ void ExplorerCommandBar::SyncState(const ExplorerCommandBarState& state) {
         ((state_.view_mode == FileExplorerViewMode::Details) !=
          (state.view_mode == FileExplorerViewMode::Details)) ||
         ((state_.location_kind == ExplorerLocationKind::RecycleBin) &&
-         ((state_.total_items > 0) != (state.total_items > 0))) ||
+         (((state_.total_items > 0) != (state.total_items > 0)) ||
+          (state_.recycle_bin_has_any_items != state.recycle_bin_has_any_items))) ||
+        ((state_.location_kind == ExplorerLocationKind::SearchResults ||
+          state.location_kind == ExplorerLocationKind::SearchResults) &&
+         (state_.search_query != state.search_query)) ||
         (state_.preview_pane_open != state.preview_pane_open);
     state_ = state;
     if (!visual_changed) {
@@ -289,6 +315,16 @@ void ExplorerCommandBar::RefreshLocalizedText() {
     if (btn_restore_bin_) {
         btn_restore_bin_->SetTooltipText(
             is_en ? L"Restore items to their original locations" : ZhUiC(L"将项目还原到原始位置"));
+    }
+    if (btn_search_options_) {
+        btn_search_options_->SetText(is_en ? L"Search options" : ZhUiC(L"搜索选项"));
+        btn_search_options_->SetTooltipText(
+            is_en ? L"Filter search results" : ZhUiC(L"按范围、类型、日期与大小筛选结果"));
+    }
+    if (btn_close_search_) {
+        btn_close_search_->SetText(is_en ? L"Close search" : ZhUiC(L"关闭搜索"));
+        btn_close_search_->SetTooltipText(
+            is_en ? L"Clear search and return to folder" : ZhUiC(L"清除搜索并返回当前位置"));
     }
     if (btn_more_) {
         btn_more_->SetTooltipText(is_en ? L"See more" : ZhUiC(L"查看更多"));
@@ -372,7 +408,7 @@ void ExplorerCommandBar::ApplyStateToButtons() {
         }
     }
     if (btn_empty_bin_) {
-        btn_empty_bin_->SetEnabled(is_recycle && state_.total_items > 0);
+        btn_empty_bin_->SetEnabled(is_recycle && state_.recycle_bin_has_any_items);
     }
     if (btn_restore_bin_) {
         btn_restore_bin_->SetEnabled(is_recycle && state_.total_items > 0);
@@ -380,6 +416,30 @@ void ExplorerCommandBar::ApplyStateToButtons() {
             has_sel
                 ? (is_en ? L"Restore selected" : ZhUiC(L"还原选定项目"))
                 : (is_en ? L"Restore all items" : ZhUiC(L"还原所有项目")));
+    }
+    if (btn_search_options_) {
+        btn_search_options_->SetEnabled(is_search);
+        const auto summary = is_search
+            ? DualTrackSearchEngine::SummarizeFiltersForUi(state_.search_query)
+            : SearchFilterUiSummary{};
+        const bool active = summary.HasAnyFilter();
+        btn_search_options_->SetChecked(active);
+        btn_search_options_->SetIconBrushRole(
+            active ? std::optional<ThemeBrushRole>(ThemeBrushRole::AccentTextFill) : std::nullopt);
+        if (active) {
+            btn_search_options_->SetTooltipText(
+                is_en
+                    ? (L"Search options (" + std::to_wstring(summary.active_filter_count) + L" active)")
+                    : (std::wstring(ZhUiC(L"搜索选项（已启用 ")) +
+                       std::to_wstring(summary.active_filter_count) +
+                       ZhUiC(L" 项）")));
+        } else {
+            btn_search_options_->SetTooltipText(
+                is_en ? L"Filter search results" : ZhUiC(L"按范围、类型、日期与大小筛选结果"));
+        }
+    }
+    if (btn_close_search_) {
+        btn_close_search_->SetEnabled(is_search);
     }
 
     if (btn_details_pane_) {
@@ -498,6 +558,24 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSortMenuItems() {
     const bool can_sort =
         (state_.location_kind == ExplorerLocationKind::NormalFolder ||
          state_.location_kind == ExplorerLocationKind::SearchResults);
+    const bool is_search_view = (state_.location_kind == ExplorerLocationKind::SearchResults);
+    const bool using_relevance = is_search_view && state_.search_using_relevance_order;
+
+    if (is_search_view) {
+        ui::PopupMenuItem rel_item{};
+        rel_item.label = is_en ? L"Relevance" : ZhUiC(L"相关性");
+        rel_item.is_enabled = true;
+        rel_item.is_checked = using_relevance;
+        rel_item.is_radio_check = true;
+        rel_item.on_invoke = [this, weak_self]() {
+            if (auto locked = weak_self.lock()) {
+                if (on_folder_sort_relevance_) {
+                    on_folder_sort_relevance_();
+                }
+            }
+        };
+        items.push_back(std::move(rel_item));
+    }
 
     struct FolderSortSpec {
         shell_view::ShellSortField field;
@@ -505,11 +583,15 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSortMenuItems() {
     };
     const bool is_cloud_scope = state_.is_cloud_sync_scope && !state_.is_zip_archive;
     std::vector<FolderSortSpec> fields;
-    fields.reserve(6);
+    fields.reserve(7);
     fields.push_back({shell_view::ShellSortField::Name, std::wstring(Tr(StringId::FileMgrColName))});
     if (is_cloud_scope || state_.sort_field == shell_view::ShellSortField::CloudStatus) {
         fields.push_back(
             {shell_view::ShellSortField::CloudStatus, std::wstring(Tr(StringId::FileMgrColStatus))});
+    }
+    if (is_search_view) {
+        fields.push_back(
+            {shell_view::ShellSortField::Location, std::wstring(Tr(StringId::FileMgrColLocation))});
     }
     fields.push_back(
         {shell_view::ShellSortField::DateAdded, std::wstring(Tr(StringId::FileMgrColDateAdded))});
@@ -522,15 +604,15 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSortMenuItems() {
         ui::PopupMenuItem item{};
         item.label = spec.label;
         item.is_enabled = can_sort;
-        item.is_checked = can_sort && (state_.sort_field == spec.field);
+        item.is_checked = can_sort && !using_relevance && (state_.sort_field == spec.field);
         item.is_radio_check = true;
         const shell_view::ShellSortField target_field = spec.field;
         const shell_view::ShellSortField cur_field = state_.sort_field;
         const bool cur_asc = state_.sort_ascending;
-        item.on_invoke = [this, weak_self, target_field, cur_field, cur_asc]() {
+        item.on_invoke = [this, weak_self, target_field, cur_field, cur_asc, using_relevance]() {
             if (!weak_self.expired() || GetHost() == nullptr) {
                 if (on_folder_sort_) {
-                    const bool next_asc = (cur_field == target_field)
+                    const bool next_asc = (!using_relevance && cur_field == target_field)
                         ? !cur_asc
                         : shell_view::DefaultSortAscendingForField(target_field);
                     on_folder_sort_(target_field, next_asc);
@@ -545,8 +627,8 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSortMenuItems() {
         ui::PopupMenuItem dir_item{};
         dir_item.label = asc ? (is_en ? L"Ascending" : ZhUiC(L"递增"))
                              : (is_en ? L"Descending" : ZhUiC(L"递减"));
-        dir_item.is_enabled = can_sort;
-        dir_item.is_checked = can_sort && (state_.sort_ascending == asc);
+        dir_item.is_enabled = can_sort && !using_relevance;
+        dir_item.is_checked = can_sort && !using_relevance && (state_.sort_ascending == asc);
         dir_item.is_radio_check = true;
         const shell_view::ShellSortField cur_field = state_.sort_field;
         dir_item.on_invoke = [this, weak_self, cur_field, asc]() {
@@ -747,6 +829,185 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
     }
 
     return items;
+}
+
+std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSearchOptionsMenuItems() {
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    const SearchFilterUiSummary summary =
+        DualTrackSearchEngine::SummarizeFiltersForUi(state_.search_query);
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+
+    auto make_token_item =
+        [weak_self](std::wstring label, std::wstring key, std::wstring val, bool checked) {
+            ui::PopupMenuItem item{};
+            item.label = std::move(label);
+            item.is_checked = checked;
+            item.is_radio_check = true;
+            item.on_invoke = [weak_self, key = std::move(key), val = std::move(val)]() {
+                if (auto locked = weak_self.lock()) {
+                    auto* self = static_cast<ExplorerCommandBar*>(locked.get());
+                    if (self->on_search_query_modified_) {
+                        self->on_search_query_modified_(
+                            DualTrackSearchEngine::ApplyFilterTokenToQuery(
+                                self->state_.search_query, key, val));
+                    }
+                }
+            };
+            return item;
+        };
+
+    std::vector<ui::PopupMenuItem> root_items;
+    root_items.reserve(6);
+
+    // 1. Search scope
+    {
+        ui::PopupMenuItem scope_sub{};
+        scope_sub.label = is_en ? L"Search scope" : ZhUiC(L"搜索范围");
+        scope_sub.icon = FluentIconGlyph::Folder;
+        scope_sub.submenu_items.push_back(make_token_item(
+            is_en ? L"Include subfolders" : ZhUiC(L"包含子文件夹"),
+            L"scope",
+            L"",
+            !summary.scope_current_only));
+        scope_sub.submenu_items.push_back(make_token_item(
+            is_en ? L"Current folder only" : ZhUiC(L"仅当前文件夹"),
+            L"scope",
+            L"current",
+            summary.scope_current_only));
+        root_items.push_back(std::move(scope_sub));
+    }
+
+    // 2. Kind / Type
+    {
+        ui::PopupMenuItem kind_sub{};
+        kind_sub.label = is_en ? L"Kind" : ZhUiC(L"类型");
+        kind_sub.icon = FluentIconGlyph::Document;
+        kind_sub.submenu_items.push_back(make_token_item(
+            is_en ? L"All" : ZhUiC(L"全部"),
+            L"kind",
+            L"",
+            summary.active_kind == SearchKindFilter::Any));
+        kind_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
+
+        struct KindOption {
+            SearchKindFilter kind;
+            const wchar_t* token;
+            const wchar_t* en;
+            const wchar_t* zh;
+        };
+        const std::array<KindOption, 9> kKindOpts = {{
+            {SearchKindFilter::Folder, L"folder", L"Folder", L"文件夹"},
+            {SearchKindFilter::File, L"file", L"File", L"文件"},
+            {SearchKindFilter::Image, L"image", L"Images", L"图片"},
+            {SearchKindFilter::Video, L"video", L"Videos", L"视频"},
+            {SearchKindFilter::Audio, L"audio", L"Audio", L"音频"},
+            {SearchKindFilter::Document, L"doc", L"Documents", L"文档"},
+            {SearchKindFilter::Code, L"code", L"Code", L"代码"},
+            {SearchKindFilter::Archive, L"archive", L"Archives", L"压缩包"},
+            {SearchKindFilter::Executable, L"exe", L"Executables", L"可执行程序"},
+        }};
+        for (const auto& opt : kKindOpts) {
+            kind_sub.submenu_items.push_back(make_token_item(
+                is_en ? std::wstring(opt.en) : std::wstring(ZhUiC(opt.zh)),
+                L"kind",
+                opt.token,
+                summary.active_kind == opt.kind));
+        }
+        root_items.push_back(std::move(kind_sub));
+    }
+
+    // 3. Date modified
+    {
+        ui::PopupMenuItem date_sub{};
+        date_sub.label = is_en ? L"Date modified" : ZhUiC(L"修改日期");
+        date_sub.icon = FluentIconGlyph::Calendar;
+        date_sub.submenu_items.push_back(make_token_item(
+            is_en ? L"Any time" : ZhUiC(L"不限"),
+            L"date",
+            L"",
+            summary.active_date_preset == SearchDatePreset::Any));
+        date_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
+
+        struct DateOption {
+            SearchDatePreset preset;
+            const wchar_t* token;
+            const wchar_t* en;
+            const wchar_t* zh;
+        };
+        const std::array<DateOption, 5> kDateOpts = {{
+            {SearchDatePreset::Today, L"today", L"Today", L"今天"},
+            {SearchDatePreset::Yesterday, L"yesterday", L"Yesterday", L"昨天"},
+            {SearchDatePreset::Week, L"week", L"Past 7 days", L"最近 7 天"},
+            {SearchDatePreset::Month, L"month", L"Past 30 days", L"最近 30 天"},
+            {SearchDatePreset::Year, L"year", L"Past year", L"最近一年"},
+        }};
+        for (const auto& opt : kDateOpts) {
+            date_sub.submenu_items.push_back(make_token_item(
+                is_en ? std::wstring(opt.en) : std::wstring(ZhUiC(opt.zh)),
+                L"date",
+                opt.token,
+                summary.active_date_preset == opt.preset));
+        }
+        root_items.push_back(std::move(date_sub));
+    }
+
+    // 4. Size
+    {
+        ui::PopupMenuItem size_sub{};
+        size_sub.label = is_en ? L"Size" : ZhUiC(L"大小");
+        size_sub.icon = FluentIconGlyph::HardDrive;
+        size_sub.submenu_items.push_back(make_token_item(
+            is_en ? L"Any size" : ZhUiC(L"不限"),
+            L"size",
+            L"",
+            summary.active_size_preset == SearchSizePreset::Any));
+        size_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
+
+        struct SizeOption {
+            SearchSizePreset preset;
+            const wchar_t* token;
+            const wchar_t* en;
+            const wchar_t* zh;
+        };
+        const std::array<SizeOption, 6> kSizeOpts = {{
+            {SearchSizePreset::Empty, L"empty", L"Empty (0 B)", L"空 (0 B)"},
+            {SearchSizePreset::Tiny, L"tiny", L"Tiny (<= 16 KB)", L"极小 (<= 16 KB)"},
+            {SearchSizePreset::Small, L"small", L"Small (<= 1 MB)", L"较小 (<= 1 MB)"},
+            {SearchSizePreset::Medium, L"medium", L"Medium (1 - 128 MB)", L"中等 (1 - 128 MB)"},
+            {SearchSizePreset::Large, L"large", L"Large (128 MB - 1 GB)", L"较大 (128 MB - 1 GB)"},
+            {SearchSizePreset::Huge, L"huge", L"Huge (> 1 GB)", L"巨大 (> 1 GB)"},
+        }};
+        for (const auto& opt : kSizeOpts) {
+            size_sub.submenu_items.push_back(make_token_item(
+                is_en ? std::wstring(opt.en) : std::wstring(ZhUiC(opt.zh)),
+                L"size",
+                opt.token,
+                summary.active_size_preset == opt.preset));
+        }
+        root_items.push_back(std::move(size_sub));
+    }
+
+    root_items.push_back(ui::PopupMenuItem::Separator());
+
+    // 5. Clear all filters
+    {
+        ui::PopupMenuItem clear_item{};
+        clear_item.label = is_en ? L"Clear all filters" : ZhUiC(L"清除所有筛选");
+        clear_item.icon = FluentIconGlyph::Cancel;
+        clear_item.is_enabled = summary.HasAnyFilter();
+        clear_item.on_invoke = [weak_self]() {
+            if (auto locked = weak_self.lock()) {
+                auto* self = static_cast<ExplorerCommandBar*>(locked.get());
+                if (self->on_search_query_modified_) {
+                    self->on_search_query_modified_(
+                        DualTrackSearchEngine::ClearAllFiltersFromQuery(self->state_.search_query));
+                }
+            }
+        };
+        root_items.push_back(std::move(clear_item));
+    }
+
+    return root_items;
 }
 
 ui::PopupMenuPlacement ExplorerCommandBar::ComputeButtonPopupPlacement(
@@ -992,6 +1253,28 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildMoreMenuItems() {
                 items.push_back(std::move(it));
                 break;
             }
+            case CommandSlot::SearchOptions: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"Search options" : ZhUiC(L"搜索选项");
+                it.icon = FluentIconGlyph::Filter;
+                it.is_enabled = btn_search_options_ && btn_search_options_->IsEnabled();
+                it.submenu_items = BuildSearchOptionsMenuItems();
+                items.push_back(std::move(it));
+                break;
+            }
+            case CommandSlot::CloseSearch: {
+                ui::PopupMenuItem it{};
+                it.label = is_en ? L"Close search" : ZhUiC(L"关闭搜索");
+                it.icon = FluentIconGlyph::Cancel;
+                it.is_enabled = btn_close_search_ && btn_close_search_->IsEnabled();
+                it.on_invoke = [this, weak_self]() {
+                    if (!weak_self.expired() && on_close_search_) {
+                        on_close_search_();
+                    }
+                };
+                items.push_back(std::move(it));
+                break;
+            }
         }
     }
 
@@ -1038,6 +1321,8 @@ void ExplorerCommandBar::Arrange(const RectF& final_rect_dip) {
     hide_btn(btn_mount_);
     hide_btn(btn_empty_bin_);
     hide_btn(btn_restore_bin_);
+    hide_btn(btn_search_options_);
+    hide_btn(btn_close_search_);
     hide_btn(btn_more_);
 
     if (local.Width() <= 4.0f || local.Height() <= 4.0f) {
@@ -1095,6 +1380,10 @@ void ExplorerCommandBar::Arrange(const RectF& final_rect_dip) {
             push_item(CommandSlot::Delete, 1, btn_delete_, true);
             push_item(CommandSlot::Sort, 2, btn_sort_, false);
             push_item(CommandSlot::View, 2, btn_view_, false);
+            if (state_.location_kind == ExplorerLocationKind::SearchResults) {
+                push_item(CommandSlot::SearchOptions, 3, btn_search_options_, false);
+                push_item(CommandSlot::CloseSearch, 3, btn_close_search_, false);
+            }
             if (has_mount) {
                 push_item(CommandSlot::Mount, 3, btn_mount_, false);
             } else if (has_eject) {
@@ -1267,6 +1556,7 @@ void ExplorerCommandBar::OnPaintOverlay(const ui::PaintContext& ctx) {
     draw_trailing_chevron(btn_new_);
     draw_trailing_chevron(btn_sort_);
     draw_trailing_chevron(btn_view_);
+    draw_trailing_chevron(btn_search_options_);
 
     // Draw crisp keyboard-only focus ring around the active command bar button
     // (strictly gated on IsFocusFromKeyboard so mouse clicks never show a focus box).
@@ -1292,7 +1582,7 @@ void ExplorerCommandBar::OnPaintOverlay(const ui::PaintContext& ctx) {
 }
 
 std::vector<ui::ButtonControl*> ExplorerCommandBar::CollectNavigableButtons() const {
-    const std::array<ui::ButtonControl*, 14> ordered = {
+    const std::array<ui::ButtonControl*, 16> ordered = {
         btn_new_.get(),
         btn_cut_.get(),
         btn_copy_.get(),
@@ -1301,6 +1591,8 @@ std::vector<ui::ButtonControl*> ExplorerCommandBar::CollectNavigableButtons() co
         btn_delete_.get(),
         btn_sort_.get(),
         btn_view_.get(),
+        btn_search_options_.get(),
+        btn_close_search_.get(),
         btn_mount_.get(),
         btn_eject_.get(),
         btn_empty_bin_.get(),
@@ -1404,6 +1696,7 @@ void ExplorerCommandBar::OnKeyDown(ui::KeyEvent& event) {
                 (focused_button_ == btn_new_.get() ||
                  focused_button_ == btn_sort_.get() ||
                  focused_button_ == btn_view_.get() ||
+                 focused_button_ == btn_search_options_.get() ||
                  focused_button_ == btn_more_.get());
             if (!is_dropdown) {
                 return;

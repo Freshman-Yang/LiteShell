@@ -1132,6 +1132,12 @@ void DirectoryEnumerator::SortEntryIndices(
                 }
                 break;
 
+            case shell_view::ShellSortField::Location:
+                cmp = ::StrCmpLogicalW(
+                    a.parent_location.empty() ? L"" : a.parent_location.data(),
+                    b.parent_location.empty() ? L"" : b.parent_location.data());
+                break;
+
             case shell_view::ShellSortField::Name:
             default:
                 break;

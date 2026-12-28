@@ -3009,6 +3009,7 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         };
 
     const bool in_file_manager = callbacks.is_in_file_manager;
+    const bool in_search_results = callbacks.is_in_search_results;
     auto open_folder_cb = callbacks.on_open_folder_in_host;
     auto before_mut_cb = callbacks.on_before_file_mutation;
     auto rename_cb = callbacks.on_request_inline_rename;
@@ -4140,6 +4141,14 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                 PublishOpenTargetLocation(event_bus, expanded_target);
             };
             menu_items.push_back(std::move(open_loc));
+        } else if (in_search_results && !IsVirtualShellNodePath(clean_primary)) {
+            ui::PopupMenuItem open_loc{};
+            open_loc.label = is_en ? L"Open file location" : ZhUiC(L"打开文件所在的位置");
+            open_loc.icon = core::FluentIconGlyph::Folder;
+            open_loc.on_invoke = [event_bus, path_copy = clean_primary]() {
+                PublishOpenTargetLocation(event_bus, path_copy);
+            };
+            menu_items.push_back(std::move(open_loc));
         }
 
         append_cloud_pin_items(menu_items, {clean_primary});
@@ -4226,6 +4235,16 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
         };
         menu_items.push_back(std::move(open_win));
 
+        if (in_search_results && !IsVirtualShellNodePath(clean_primary)) {
+            ui::PopupMenuItem open_loc{};
+            open_loc.label = is_en ? L"Open folder location" : ZhUiC(L"打开文件夹所在的位置");
+            open_loc.icon = core::FluentIconGlyph::Folder;
+            open_loc.on_invoke = [event_bus, dir_copy = clean_primary]() {
+                PublishOpenTargetLocation(event_bus, dir_copy);
+            };
+            menu_items.push_back(std::move(open_loc));
+        }
+
         ui::PopupMenuItem term_dir{};
         term_dir.label = is_en ? L"Open in Terminal" : ZhUiC(L"在终端中打开");
         term_dir.icon = core::FluentIconGlyph::Terminal;
@@ -4311,6 +4330,16 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
                     clean_primary, thread_pool, event_bus, render_engine, is_en, nullptr);
             };
             menu_items.push_back(std::move(open_with));
+        }
+
+        if (in_search_results && !IsVirtualShellNodePath(clean_primary)) {
+            ui::PopupMenuItem open_loc{};
+            open_loc.label = is_en ? L"Open file location" : ZhUiC(L"打开文件所在的位置");
+            open_loc.icon = core::FluentIconGlyph::Folder;
+            open_loc.on_invoke = [event_bus, path_copy = clean_primary]() {
+                PublishOpenTargetLocation(event_bus, path_copy);
+            };
+            menu_items.push_back(std::move(open_loc));
         }
 
         append_cloud_pin_items(menu_items, {clean_primary});
@@ -4454,6 +4483,16 @@ std::vector<ui::PopupMenuItem> NativeContextMenuHost::BuildItemContextMenuItems(
 
     if (auto extract_it = BuildExtractAllMenuItem(clean_primary, thread_pool)) {
         menu_items.push_back(std::move(*extract_it));
+    }
+
+    if (in_search_results && !IsVirtualShellNodePath(clean_primary)) {
+        ui::PopupMenuItem open_loc{};
+        open_loc.label = is_en ? L"Open file location" : ZhUiC(L"打开文件所在的位置");
+        open_loc.icon = core::FluentIconGlyph::Folder;
+        open_loc.on_invoke = [event_bus, path_copy = clean_primary]() {
+            PublishOpenTargetLocation(event_bus, path_copy);
+        };
+        menu_items.push_back(std::move(open_loc));
     }
 
     append_cloud_pin_items(menu_items, {clean_primary});

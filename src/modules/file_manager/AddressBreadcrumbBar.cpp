@@ -873,8 +873,16 @@ void AddressBreadcrumbBar::SetCurrentPath(
         ExitAddressEditMode(false);
     }
 
-    const std::wstring search_prefix = std::wstring(Tr(StringId::FileMgrSearchPlaceholder));
-    search_edit_box_->SetPlaceholderText(search_prefix + L" " + current_title_);
+    auto format_search_placeholder = [](std::wstring_view target_title) -> std::wstring {
+        if (target_title.empty()) {
+            return std::wstring(Tr(StringId::FileMgrSearchPlaceholder));
+        }
+        if (I18n::GetLanguage() == Language::EnUS) {
+            return std::wstring(L"Search in ") + std::wstring(target_title);
+        }
+        return ZhUiStr(std::wstring(L"在 ") + std::wstring(target_title) + L" 中搜索");
+    };
+    search_edit_box_->SetPlaceholderText(format_search_placeholder(current_title_));
 
     const bool is_recycle_path =
         (current_path_ == shell_view::kVirtualPathRecycleBin ||
@@ -1012,9 +1020,15 @@ void AddressBreadcrumbBar::RefreshLocalizedText() {
         segments_ = BuildBreadcrumbSegments(current_path_);
     }
     if (search_edit_box_) {
-        const std::wstring search_prefix = std::wstring(Tr(StringId::FileMgrSearchPlaceholder));
-        search_edit_box_->SetPlaceholderText(
-            current_title_.empty() ? search_prefix : (search_prefix + L" " + current_title_));
+        std::wstring placeholder;
+        if (current_title_.empty()) {
+            placeholder = std::wstring(Tr(StringId::FileMgrSearchPlaceholder));
+        } else if (I18n::GetLanguage() == Language::EnUS) {
+            placeholder = std::wstring(L"Search in ") + current_title_;
+        } else {
+            placeholder = ZhUiStr(std::wstring(L"在 ") + current_title_ + L" 中搜索");
+        }
+        search_edit_box_->SetPlaceholderText(std::move(placeholder));
     }
 
     if (!GetLocalBounds().IsEmpty()) {
@@ -1165,7 +1179,7 @@ void AddressBreadcrumbBar::ExitAddressEditMode(bool commit_input, bool return_fo
 }
 
 void AddressBreadcrumbBar::FocusSearchBox() {
-    if (search_edit_box_) {
+    if (search_edit_box_ && search_controls_enabled_ && search_edit_box_->IsVisible()) {
         search_edit_box_->RequestFocus(true);
         search_edit_box_->SelectAll();
     }
@@ -1189,6 +1203,21 @@ void AddressBreadcrumbBar::SetSearchQueryText(std::wstring query, bool notify) {
 
 std::wstring AddressBreadcrumbBar::GetSearchQueryText() const {
     return search_edit_box_ ? search_edit_box_->GetText() : std::wstring{};
+}
+
+void AddressBreadcrumbBar::SetSearchControlsEnabled(bool enabled) {
+    if (search_controls_enabled_ == enabled) {
+        return;
+    }
+    search_controls_enabled_ = enabled;
+    if (search_edit_box_) {
+        search_edit_box_->SetEnabled(enabled);
+        search_edit_box_->SetVisible(enabled);
+    }
+    if (!GetLocalBounds().IsEmpty()) {
+        Arrange(GetBounds());
+    }
+    Invalidate();
 }
 
 // ============================================================================
@@ -1904,14 +1933,20 @@ void AddressBreadcrumbBar::Arrange(const RectF& final_rect_dip) {
         right_cursor = actions_x - 8.0f;
     }
 
-    const float search_w = std::clamp(local.Width() * 0.24f, 176.0f, 280.0f);
-    const float search_x = right_cursor - search_w;
-    if (search_edit_box_) {
-        search_edit_box_->Arrange(
-            RectF::FromXYWH(search_x, box_y, search_w, kInnerControlHeightDip));
+    float bc_right_limit = right_cursor;
+    if (search_controls_enabled_) {
+        const float search_w = std::clamp(local.Width() * 0.25f, 176.0f, 300.0f);
+        const float search_x = right_cursor - search_w;
+        if (search_edit_box_) {
+            search_edit_box_->Arrange(
+                RectF::FromXYWH(search_x, box_y, search_w, kInnerControlHeightDip));
+        }
+        bc_right_limit = search_x - 8.0f;
+    } else {
+        if (search_edit_box_) {
+            search_edit_box_->Arrange(RectF{});
+        }
     }
-
-    const float bc_right_limit = search_x - 8.0f;
     context_divider_x_ = 0.0f;
     BrushAndFontCache* brushes = (GetHost() != nullptr) ? GetHost()->GetBrushes() : nullptr;
 

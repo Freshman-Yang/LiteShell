@@ -33,6 +33,15 @@ struct ViewportSelectionSummary {
 // Sampled Top-32 Column Auto-Fit, Conflict-Free Marquee/Drag Zones & File Ops
 // ============================================================================
 
+enum class FileListDetailsColumnKind : uint8_t {
+    Name = 0,
+    CloudStatus,
+    Location,
+    Date,
+    Type,
+    Size,
+};
+
 class FileListViewport : public ui::Widget {
 public:
     using NavigateFolderCallback = std::function<void(
@@ -228,11 +237,15 @@ private:
     [[nodiscard]] bool HasCloudStatusColumn() const noexcept {
         return snapshot_ != nullptr && snapshot_->is_cloud_sync_scope;
     }
-    [[nodiscard]] size_t GetActiveColumnCount() const noexcept {
-        return HasCloudStatusColumn() ? 5u : 4u;
+    [[nodiscard]] bool HasLocationColumn() const noexcept {
+        return snapshot_ != nullptr && snapshot_->is_search_result;
     }
+    [[nodiscard]] size_t GetActiveColumnCount() const noexcept {
+        return 4u + (HasCloudStatusColumn() ? 1u : 0u) + (HasLocationColumn() ? 1u : 0u);
+    }
+    [[nodiscard]] std::array<FileListDetailsColumnKind, 6> GetActiveColumns() const noexcept;
     [[nodiscard]] float GetTotalColumnsWidthDip() const noexcept;
-    [[nodiscard]] std::array<float, 5> GetColumnWidthsArray() const noexcept;
+    [[nodiscard]] std::array<float, 6> GetColumnWidthsArray() const noexcept;
     void SetColumnWidthByIndex(size_t col_index, float width_dip);
     [[nodiscard]] std::optional<size_t> HitTestHeaderDividerIndex(PointF local_pos_dip) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestHeaderColumnIndex(PointF local_pos_dip) const noexcept;

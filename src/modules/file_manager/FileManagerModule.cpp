@@ -2601,23 +2601,28 @@ private:
         bundle->search_engine->SetOnSearchSnapshotReady(
             [raw_bundle](
                 std::shared_ptr<const DirectorySnapshot> search_snap,
-                bool /*is_complete*/) {
-                if (!search_snap || !raw_bundle->window || !raw_bundle->window->GetFileListViewport()) {
+                bool is_complete) {
+                if (!raw_bundle->window || !raw_bundle->window->GetFileListViewport()) {
                     return;
                 }
                 if (const auto* tab_bar = raw_bundle->window->GetTabBar()) {
                     if (const auto* active_tab = tab_bar->GetActiveTab()) {
-                        if (IsThisPcVirtualPath(active_tab->current_path) ||
-                            IsRecycleBinVirtualPath(active_tab->current_path) ||
+                        if (IsRecycleBinVirtualPath(active_tab->current_path) ||
                             !HasNonWhitespace(active_tab->search_query)) {
                             return;
                         }
                     }
                 }
-                raw_bundle->window->SetCustomCenterViewWidget(nullptr);
-                raw_bundle->window->GetFileListViewport()->BindSnapshot(
+                raw_bundle->window->OnSearchSnapshotDelivered(
                     std::move(search_snap),
-                    false);
+                    is_complete);
+            });
+
+        bundle->window->SetOnSearchSortOverrideChanged(
+            [raw_bundle](std::optional<std::pair<shell_view::ShellSortField, bool>> sort_override) {
+                if (raw_bundle->search_engine) {
+                    raw_bundle->search_engine->SetSortOverride(sort_override);
+                }
             });
 
         // Wire FileExplorerWindow Part B Callbacks BEFORE InitializeAndShow
@@ -2648,6 +2653,18 @@ private:
                     if (raw_bundle->preview_pane) {
                         raw_bundle->preview_pane->UnloadCurrentPreview();
                     }
+                    std::wstring tab_query;
+                    if (auto* tb = wnd->GetTabBar(); tb != nullptr && tb->GetActiveTab() != nullptr) {
+                        tab_query = tb->GetActiveTab()->search_query;
+                    }
+                    if (HasNonWhitespace(tab_query) && raw_bundle->search_engine) {
+                        auto this_pc_base = std::make_shared<DirectorySnapshot>();
+                        this_pc_base->folder_path = shell_view::kVirtualPathThisPc;
+                        this_pc_base->status = EnumerationStatus::Empty;
+                        raw_bundle->search_engine->SetBaseDirectorySnapshot(std::move(this_pc_base));
+                        raw_bundle->search_engine->ExecuteQuery(std::move(tab_query), true, false);
+                        return true;
+                    }
                     wnd->SetCustomCenterViewWidget(raw_bundle->this_pc_view);
                     if (raw_bundle->this_pc_view) {
                         wnd->UpdateStatusSummaryFromCustomView(
@@ -2662,6 +2679,11 @@ private:
                     }
                     wnd->SetCustomCenterViewWidget(raw_bundle->recycle_bin_view);
                     if (raw_bundle->recycle_bin_view) {
+                        std::wstring tab_query;
+                        if (auto* tb = wnd->GetTabBar(); tb != nullptr && tb->GetActiveTab() != nullptr) {
+                            tab_query = tb->GetActiveTab()->search_query;
+                        }
+                        raw_bundle->recycle_bin_view->SetSearchQuery(std::move(tab_query));
                         wnd->UpdateStatusSummaryFromCustomView(
                             raw_bundle->recycle_bin_view->ComputeSelectionSummary());
                     }
@@ -2818,6 +2840,9 @@ private:
                 raw_bundle->recycle_bin_view->SetSortOrder(col, asc);
             }
         };
+        cmd_adapter.has_any_recycle_items = [raw_bundle]() -> bool {
+            return raw_bundle->recycle_bin_view && raw_bundle->recycle_bin_view->HasAnyItems();
+        };
         cmd_adapter.can_rename_custom_selection = [raw_bundle]() -> bool {
             return raw_bundle->this_pc_view && raw_bundle->this_pc_view->CanRenameSelectedDrive();
         };
@@ -2950,25 +2975,39 @@ private:
                     return;
                 }
 
-                // Guard virtual views first ("This PC" / "Recycle Bin"): never read stale
-                // enumerator snapshots and never hide custom center views on search input.
+                // Route virtual views ("This PC" / "Recycle Bin") explicitly:
+                // - "This PC" runs DualTrackSearchEngine across all ready local drives when querying,
+                //   and restores ThisPcDrivesView when the search query is cleared.
+                // - "Recycle Bin" filters RecycleBinView in-memory without touching DualTrackSearchEngine.
                 if (IsThisPcVirtualPath(folder_path)) {
-                    raw_bundle->search_engine->CancelSearch();
                     if (!HasNonWhitespace(query)) {
+                        raw_bundle->search_engine->CancelSearch();
+                        raw_bundle->window->OnSearchSnapshotDelivered(nullptr, true);
                         raw_bundle->window->SetCustomCenterViewWidget(raw_bundle->this_pc_view);
                         if (raw_bundle->this_pc_view) {
+                            raw_bundle->window->UpdateStatusSummaryFromCustomView(
+                                raw_bundle->this_pc_view->ComputeSelectionSummary());
                             raw_bundle->this_pc_view->RefreshDrivesAsync();
                         }
+                        return;
                     }
+                    auto prev_base = raw_bundle->search_engine->GetBaseDirectorySnapshot();
+                    if (!prev_base || !IsThisPcVirtualPath(prev_base->folder_path)) {
+                        auto this_pc_base = std::make_shared<DirectorySnapshot>();
+                        this_pc_base->folder_path = shell_view::kVirtualPathThisPc;
+                        this_pc_base->status = EnumerationStatus::Empty;
+                        raw_bundle->search_engine->SetBaseDirectorySnapshot(std::move(this_pc_base));
+                    }
+                    raw_bundle->search_engine->ExecuteQuery(query, committed, preserve_view_anchor);
                     return;
                 }
                 if (IsRecycleBinVirtualPath(folder_path)) {
                     raw_bundle->search_engine->CancelSearch();
-                    if (!HasNonWhitespace(query)) {
+                    if (raw_bundle->window->GetCustomCenterViewWidget() != raw_bundle->recycle_bin_view) {
                         raw_bundle->window->SetCustomCenterViewWidget(raw_bundle->recycle_bin_view);
-                        if (raw_bundle->recycle_bin_view) {
-                            raw_bundle->recycle_bin_view->RefreshRecycleBinAsync();
-                        }
+                    }
+                    if (raw_bundle->recycle_bin_view) {
+                        raw_bundle->recycle_bin_view->SetSearchQuery(query);
                     }
                     return;
                 }
@@ -3010,6 +3049,7 @@ private:
 
                 if (!HasNonWhitespace(query)) {
                     raw_bundle->search_engine->CancelSearch();
+                    raw_bundle->window->OnSearchSnapshotDelivered(nullptr, true);
                     raw_bundle->window->SetCustomCenterViewWidget(nullptr);
                     if (viewport != nullptr) {
                         if (auto base_snap = resolve_matching_base_snapshot()) {

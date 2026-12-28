@@ -94,19 +94,26 @@ constexpr float kAutoCollapsePreviewWindowWidthDip = 640.0f;
     return false;
 }
 
-[[nodiscard]] bool IsSpecialVirtualViewPath(std::wstring_view path) noexcept {
+[[nodiscard]] bool IsThisPcVirtualPath(std::wstring_view path) noexcept {
     return path == shell_view::kVirtualPathThisPc ||
            path == shell_view::kClsidThisPc ||
            path == L"shell:ThisPCDesktopFolder" ||
            path == L"此电脑" ||
            path == L"本機" ||
            path == L"此電腦" ||
-           path == L"This PC" ||
-           path == shell_view::kVirtualPathRecycleBin ||
+           path == L"This PC";
+}
+
+[[nodiscard]] bool IsRecycleBinVirtualPath(std::wstring_view path) noexcept {
+    return path == shell_view::kVirtualPathRecycleBin ||
            path == shell_view::kClsidRecycleBin ||
            path == L"回收站" ||
            path == L"資源回收筒" ||
            path == L"Recycle Bin";
+}
+
+[[nodiscard]] bool IsSpecialVirtualViewPath(std::wstring_view path) noexcept {
+    return IsThisPcVirtualPath(path) || IsRecycleBinVirtualPath(path);
 }
 
 void StampWindowAumid(HWND hwnd) noexcept {
@@ -1322,6 +1329,7 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
     on_preview_target_changed_ = nullptr;
     special_view_router_ = nullptr;
     on_search_dispatched_ = nullptr;
+    on_search_sort_override_changed_ = nullptr;
     on_device_change_ = nullptr;
     on_custom_view_refresh_ = nullptr;
     on_custom_view_actions_menu_ = nullptr;
@@ -1571,7 +1579,7 @@ void FileExplorerWindow::BuildUiTree() {
         if (on_search_dispatched_) {
             on_search_dispatched_(active->current_path, query, false, false);
         }
-        if (IsValid() && !IsSpecialVirtualViewPath(active->current_path)) {
+        if (IsValid() && !IsRecycleBinVirtualPath(active->current_path)) {
             if (::SetTimer(
                     GetHwnd(),
                     kSearchTrack2DebounceTimerId,
@@ -1732,6 +1740,44 @@ void FileExplorerWindow::BuildUiTree() {
     });
     command_bar_->SetOnFolderSortChanged([this](shell_view::ShellSortField field, bool asc) {
         ApplyFolderSortOrder(field, asc);
+    });
+    command_bar_->SetOnFolderSortRelevance([this]() {
+        ApplySearchRelevanceOrder();
+    });
+    command_bar_->SetOnSearchQueryModified([this](std::wstring next_query) {
+        CancelSearchTrack2DebounceTimer();
+        auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+        if (active == nullptr) {
+            return;
+        }
+        active->search_query = next_query;
+        if (address_bar_) {
+            address_bar_->SetSearchQueryText(next_query, false);
+        }
+        if (on_search_dispatched_) {
+            on_search_dispatched_(active->current_path, next_query, true, false);
+        }
+        SyncCommandBarState();
+    });
+    command_bar_->SetOnCloseSearchClicked([this]() {
+        CancelSearchTrack2DebounceTimer();
+        auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+        if (active == nullptr) {
+            return;
+        }
+        active->search_query.clear();
+        if (address_bar_) {
+            address_bar_->SetSearchQueryText(L"", false);
+        }
+        if (on_search_dispatched_) {
+            on_search_dispatched_(active->current_path, L"", false, false);
+        }
+        if (custom_center_view_ && custom_center_view_->IsVisible()) {
+            custom_center_view_->RequestFocus(false);
+        } else if (file_list_viewport_) {
+            file_list_viewport_->RequestFocus(false);
+        }
+        SyncCommandBarState();
     });
     command_bar_->SetOnRecycleSortChanged([this](RecycleBinSortColumn col, bool asc) {
         if (custom_cmd_adapter_.set_recycle_sort) {
@@ -2417,6 +2463,11 @@ void FileExplorerWindow::OnActiveTabSwitched(
     bool restore_viewport_anchor) {
     LockProcessWorkingDirectoryToSystem32();
     CancelSearchTrack2DebounceTimer();
+    search_sort_generation_.fetch_add(1, std::memory_order_acq_rel);
+    active_search_in_progress_ = false;
+    if (on_search_sort_override_changed_) {
+        on_search_sort_override_changed_(std::nullopt);
+    }
     if (file_list_viewport_) {
         file_list_viewport_->CancelSlowRenameTimer();
     }
@@ -2446,7 +2497,7 @@ void FileExplorerWindow::OnActiveTabSwitched(
     // Check if Part B special view router (This PC / Recycle Bin) handles this path
     if (special_view_router_ && special_view_router_(this, active_tab.current_path)) {
         enumerator_.StopWatchingAndCancel();
-        if (file_list_viewport_) {
+        if (file_list_viewport_ && custom_center_view_ && custom_center_view_->IsVisible()) {
             file_list_viewport_->BindSnapshot(nullptr, false);
         }
         ArrangeFiveZones();
@@ -2569,17 +2620,78 @@ void FileExplorerWindow::OnActiveTabSwitched(
     SyncCommandBarState();
 }
 
+void FileExplorerWindow::OnSearchSnapshotDelivered(
+    std::shared_ptr<const DirectorySnapshot> search_snap,
+    bool is_complete) {
+    if (!search_snap) {
+        if (is_complete && active_search_in_progress_) {
+            active_search_in_progress_ = false;
+            if (file_list_viewport_) {
+                if (const auto cur = file_list_viewport_->GetSnapshot();
+                    cur && cur->is_search_result && cur->search_in_progress && cur->entries.empty()) {
+                    auto done_empty = std::make_shared<DirectorySnapshot>();
+                    done_empty->generation_id = cur->generation_id + 1;
+                    done_empty->folder_path = cur->folder_path;
+                    done_empty->status = EnumerationStatus::Empty;
+                    done_empty->is_search_result = true;
+                    done_empty->search_in_progress = false;
+                    done_empty->search_using_relevance_order = cur->search_using_relevance_order;
+                    done_empty->sort_field = cur->sort_field;
+                    done_empty->sort_ascending = cur->sort_ascending;
+                    file_list_viewport_->BindSnapshot(std::move(done_empty), true);
+                }
+            }
+            UpdateStatusBarSummary(latest_selection_summary_);
+            RenderFrame();
+        }
+        return;
+    }
+
+    const bool preserve_anchor = search_snap->is_incremental_watcher_update;
+    search_sort_generation_.fetch_add(1, std::memory_order_acq_rel);
+    active_search_in_progress_ = search_snap->search_in_progress && !is_complete;
+    SetCustomCenterViewWidget(nullptr);
+    if (file_list_viewport_) {
+        file_list_viewport_->BindSnapshot(std::move(search_snap), preserve_anchor);
+    }
+    UpdateStatusBarSummary(
+        file_list_viewport_ ? file_list_viewport_->ComputeSelectionSummary()
+                            : latest_selection_summary_);
+    RenderFrame();
+}
+
+void FileExplorerWindow::ApplySearchRelevanceOrder() {
+    search_sort_generation_.fetch_add(1, std::memory_order_acq_rel);
+    if (on_search_sort_override_changed_) {
+        on_search_sort_override_changed_(std::nullopt);
+    }
+    if (const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+        active_tab != nullptr && !active_tab->search_query.empty() && on_search_dispatched_) {
+        on_search_dispatched_(active_tab->current_path, active_tab->search_query, true, true);
+    }
+}
+
 void FileExplorerWindow::ApplyFolderSortOrder(shell_view::ShellSortField field, bool asc) {
     if (file_list_viewport_) {
         const auto cur_snap = file_list_viewport_->GetSnapshot();
         if (cur_snap && cur_snap->is_search_result) {
+            if (on_search_sort_override_changed_) {
+                on_search_sort_override_changed_(std::make_pair(field, asc));
+            }
             auto next_snap = std::make_shared<DirectorySnapshot>();
             next_snap->generation_id = cur_snap->generation_id + 1;
             next_snap->folder_path = cur_snap->folder_path;
             next_snap->status = cur_snap->status;
             next_snap->win32_error_code = cur_snap->win32_error_code;
             next_snap->is_search_result = true;
+            next_snap->search_in_progress = active_search_in_progress_;
+            next_snap->search_results_truncated = cur_snap->search_results_truncated;
+            next_snap->search_using_relevance_order = false;
             next_snap->is_downloads_root = cur_snap->is_downloads_root;
+            next_snap->is_zip_archive_view = cur_snap->is_zip_archive_view;
+            next_snap->is_portable_device_view = cur_snap->is_portable_device_view;
+            next_snap->is_portable_device_root = cur_snap->is_portable_device_root;
+            next_snap->is_read_only_volume = cur_snap->is_read_only_volume;
             next_snap->is_cloud_sync_scope = cur_snap->is_cloud_sync_scope;
             next_snap->cloud_sync_provider_name = cur_snap->cloud_sync_provider_name;
             next_snap->is_incremental_watcher_update = true;
@@ -2631,6 +2743,7 @@ void FileExplorerWindow::ApplyFolderSortOrder(shell_view::ShellSortField field, 
                         });
                     });
             } else {
+                search_sort_generation_.fetch_add(1, std::memory_order_acq_rel);
                 DirectoryEnumerator::SortEntryIndices(
                     next_snap->entries, next_snap->sorted_indices, field, asc, folders_first);
                 file_list_viewport_->BindSnapshot(next_snap, true);
@@ -3029,6 +3142,14 @@ void FileExplorerWindow::RefreshActiveView() {
             return;
         }
     }
+    if (const auto* active_tab = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
+        active_tab != nullptr &&
+        HasNonWhitespace(active_tab->search_query) &&
+        IsThisPcVirtualPath(active_tab->current_path) &&
+        on_search_dispatched_) {
+        on_search_dispatched_(active_tab->current_path, active_tab->search_query, true, true);
+        return;
+    }
     if (host_ctx_.iconPipeline != nullptr && file_list_viewport_) {
         if (auto snap = file_list_viewport_->GetSnapshot()) {
             size_t invalidated_dirs = 0;
@@ -3080,12 +3201,21 @@ void FileExplorerWindow::ShowPropertiesForActiveView() {
 void FileExplorerWindow::UpdateStatusBarSummary(const ViewportSelectionSummary& summary) {
     latest_selection_summary_ = summary;
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-    wchar_t buf[160]{};
+    const auto cur_snap = file_list_viewport_ ? file_list_viewport_->GetSnapshot() : nullptr;
+    const bool is_search_view =
+        (cur_snap && cur_snap->is_search_result) &&
+        !(custom_center_view_ && custom_center_view_->IsVisible());
+    const bool is_truncated = is_search_view && cur_snap->search_results_truncated;
+    const bool is_searching = is_search_view && active_search_in_progress_ && !is_truncated;
+
+    wchar_t buf[192]{};
     if (summary.selected_count == 0) {
         std::swprintf(
             buf,
             std::size(buf),
-            is_en ? L"%zu items" : ZhUiC(L"%zu 个项目"),
+            is_truncated
+                ? (is_en ? L"%zu+ items" : ZhUiC(L"%zu+ 个项目"))
+                : (is_en ? L"%zu items" : ZhUiC(L"%zu 个项目")),
             summary.total_items);
     } else if (summary.selected_files_bytes > 0) {
         const std::wstring size_str =
@@ -3093,8 +3223,11 @@ void FileExplorerWindow::UpdateStatusBarSummary(const ViewportSelectionSummary& 
         std::swprintf(
             buf,
             std::size(buf),
-            is_en ? L"%zu items  |  %zu item(s) selected (%ls)"
-                  : ZhUiC(L"%zu 个项目  |  已选择 %zu 个项目 (%ls)"),
+            is_truncated
+                ? (is_en ? L"%zu+ items  |  %zu item(s) selected (%ls)"
+                         : ZhUiC(L"%zu+ 个项目  |  已选择 %zu 个项目 (%ls)"))
+                : (is_en ? L"%zu items  |  %zu item(s) selected (%ls)"
+                         : ZhUiC(L"%zu 个项目  |  已选择 %zu 个项目 (%ls)")),
             summary.total_items,
             summary.selected_count,
             size_str.c_str());
@@ -3102,13 +3235,28 @@ void FileExplorerWindow::UpdateStatusBarSummary(const ViewportSelectionSummary& 
         std::swprintf(
             buf,
             std::size(buf),
-            is_en ? L"%zu items  |  %zu item(s) selected"
-                  : ZhUiC(L"%zu 个项目  |  已选择 %zu 个项目"),
+            is_truncated
+                ? (is_en ? L"%zu+ items  |  %zu item(s) selected"
+                         : ZhUiC(L"%zu+ 个项目  |  已选择 %zu 个项目"))
+                : (is_en ? L"%zu items  |  %zu item(s) selected"
+                         : ZhUiC(L"%zu 个项目  |  已选择 %zu 个项目")),
             summary.total_items,
             summary.selected_count);
     }
-    if (status_bar_left_text_ != std::wstring_view(buf)) {
-        status_bar_left_text_ = buf;
+
+    std::wstring next_status(buf);
+    if (is_truncated) {
+        next_status += is_en
+            ? L"  ·  Results truncated (refine query)"
+            : ZhUiC(L"  ·  结果已截断，请缩小范围");
+    } else if (is_searching) {
+        next_status += is_en
+            ? L"  ·  Searching subfolders..."
+            : ZhUiC(L"  ·  正在搜索子文件夹...");
+    }
+
+    if (status_bar_left_text_ != next_status) {
+        status_bar_left_text_ = std::move(next_status);
         if (root_widget_) {
             root_widget_->InvalidateLocalRect(status_bar_rect_dip_);
         }
@@ -3266,6 +3414,12 @@ void FileExplorerWindow::SyncCommandBarState() {
     const ExplorerLocationKind loc =
         ExplorerCommandBar::ClassifyLocationPath(current_path, is_search);
 
+    if (address_bar_) {
+        const bool search_supported =
+            (loc != ExplorerLocationKind::ThisPc) || IsThisPcVirtualPath(current_path);
+        address_bar_->SetSearchControlsEnabled(search_supported);
+    }
+
     const bool show_status_view_btns =
         (loc == ExplorerLocationKind::NormalFolder ||
          loc == ExplorerLocationKind::SearchResults);
@@ -3285,6 +3439,10 @@ void FileExplorerWindow::SyncCommandBarState() {
     st.current_path = current_path;
     st.total_items = latest_selection_summary_.total_items;
     st.selected_count = latest_selection_summary_.selected_count;
+    st.recycle_bin_has_any_items =
+        (loc == ExplorerLocationKind::RecycleBin && custom_cmd_adapter_.has_any_recycle_items)
+            ? custom_cmd_adapter_.has_any_recycle_items()
+            : (st.total_items > 0);
     st.is_zip_archive = is_zip;
     st.is_portable_device = is_wpd;
     st.is_read_only_volume = is_read_only;
@@ -3310,6 +3468,8 @@ void FileExplorerWindow::SyncCommandBarState() {
     if (snap && !custom_center_view_) {
         st.sort_field = snap->sort_field;
         st.sort_ascending = snap->sort_ascending;
+        st.search_using_relevance_order = is_search && snap->search_using_relevance_order;
+        st.search_query = (is_search && active_tab) ? active_tab->search_query : std::wstring{};
     } else if (state_store_ != nullptr) {
         const auto sort_pref = state_store_->GetSortOrderForFolder(current_path);
         st.sort_field = sort_pref.sort_by;
@@ -4318,7 +4478,7 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
                 if (const auto* active = tab_bar_ ? tab_bar_->GetActiveTab() : nullptr;
                     active != nullptr &&
                     HasNonWhitespace(active->search_query) &&
-                    !IsSpecialVirtualViewPath(active->current_path) &&
+                    !IsRecycleBinVirtualPath(active->current_path) &&
                     on_search_dispatched_) {
                     on_search_dispatched_(
                         active->current_path,

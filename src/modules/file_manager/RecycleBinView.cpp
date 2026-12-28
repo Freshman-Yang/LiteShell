@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "modules/file_manager/RecycleBinView.h"
+#include "modules/file_manager/DualTrackSearchEngine.h"
 #include "modules/file_manager/ExplorerSurfacePalette.h"
 #include "ui/controls/ItemCheckboxPainter.h"
 #include "common/Hash.h"
@@ -915,34 +916,76 @@ void RecycleBinView::RefreshRecycleBinAsync() {
                         return;
                     }
                     auto* self = static_cast<RecycleBinView*>(locked.get());
-                    self->items_ = std::move(final_items);
-                    self->SortEntriesInPlace();
-
-                    // Prune stale selection hashes
-                    std::unordered_set<uint64_t> valid_hashes;
-                    for (const auto& item : self->items_) {
-                        if (self->selected_hashes_.contains(item.id_hash)) {
-                            valid_hashes.insert(item.id_hash);
-                        }
-                    }
-                    self->selected_hashes_ = std::move(valid_hashes);
-                    if (self->focused_index_.has_value() && *self->focused_index_ >= self->items_.size()) {
-                        self->focused_index_.reset();
-                    }
-                    if (self->anchor_index_.has_value() && *self->anchor_index_ >= self->items_.size()) {
-                        self->anchor_index_.reset();
-                    }
-
-                    if (self->viewport_) {
-                        self->viewport_->SetItemCount(self->items_.size());
-                    }
-                    self->SyncHorizontalScrollBar();
-                    self->UpdateToolbarButtonsState();
-                    self->NotifySelectionSummary();
-                    self->Invalidate();
+                    self->all_items_ = std::move(final_items);
+                    self->RebuildVisibleItems();
                 });
         });
     });
+}
+
+bool RecycleBinView::HasActiveSearchQuery() const noexcept {
+    for (wchar_t ch : search_query_) {
+        if (ch != L' ' && ch != L'\t' && ch != L'\r' && ch != L'\n') {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RecycleBinView::SetSearchQuery(std::wstring query) {
+    if (search_query_ == query) {
+        return;
+    }
+    search_query_ = std::move(query);
+    RebuildVisibleItems();
+}
+
+void RecycleBinView::RebuildVisibleItems() {
+    if (!HasActiveSearchQuery()) {
+        items_ = all_items_;
+    } else {
+        const SearchQuerySpec spec = DualTrackSearchEngine::ParseQuery(search_query_);
+        items_.clear();
+        items_.reserve(all_items_.size());
+        for (const auto& entry : all_items_) {
+            if (DualTrackSearchEngine::MatchesQuerySpec(
+                    spec,
+                    entry.display_name,
+                    entry.extension,
+                    entry.original_location,
+                    entry.original_full_path,
+                    entry.is_directory,
+                    entry.original_size_bytes,
+                    entry.deleted_time_100ns)) {
+                items_.push_back(entry);
+            }
+        }
+    }
+
+    SortEntriesInPlace();
+
+    // Prune stale selection hashes
+    std::unordered_set<uint64_t> valid_hashes;
+    for (const auto& item : items_) {
+        if (selected_hashes_.contains(item.id_hash)) {
+            valid_hashes.insert(item.id_hash);
+        }
+    }
+    selected_hashes_ = std::move(valid_hashes);
+    if (focused_index_.has_value() && *focused_index_ >= items_.size()) {
+        focused_index_.reset();
+    }
+    if (anchor_index_.has_value() && *anchor_index_ >= items_.size()) {
+        anchor_index_.reset();
+    }
+
+    if (viewport_) {
+        viewport_->SetItemCount(items_.size());
+    }
+    SyncHorizontalScrollBar();
+    UpdateToolbarButtonsState();
+    NotifySelectionSummary();
+    Invalidate();
 }
 
 void RecycleBinView::SortEntriesInPlace() {
@@ -1273,7 +1316,7 @@ ViewportSelectionSummary RecycleBinView::ComputeSelectionSummary() const {
 void RecycleBinView::UpdateToolbarButtonsState() {
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
     if (btn_empty_recycle_bin_) {
-        btn_empty_recycle_bin_->SetEnabled(!items_.empty());
+        btn_empty_recycle_bin_->SetEnabled(!all_items_.empty());
     }
     if (btn_restore_selected_) {
         btn_restore_selected_->SetEnabled(!items_.empty());
@@ -1466,15 +1509,18 @@ void RecycleBinView::OnPaintOverlay(const ui::PaintContext& ctx) {
                 center_y - 44.0f,
                 48.0f,
                 40.0f);
+            const bool has_search = HasActiveSearchQuery();
             ctx.brushes->DrawIconGlyph(
                 ctx.dc,
-                FluentIconGlyph::RecycleBinEmpty,
+                has_search ? FluentIconGlyph::Search : FluentIconGlyph::RecycleBinEmpty,
                 glyph_rc,
                 ThemeBrushRole::TextDisabled,
                 34.0f);
 
             const bool is_en = (I18n::GetLanguage() == Language::EnUS);
-            const std::wstring hint = is_en ? L"Recycle Bin is empty." : ZhUiC(L"回收站为空");
+            const std::wstring hint = has_search
+                ? (is_en ? L"No items match your search." : ZhUiC(L"没有找到与搜索条件匹配的项目"))
+                : (is_en ? L"Recycle Bin is empty." : ZhUiC(L"回收站为空"));
             const float box_w = (std::min)(360.0f, local.Width() - 32.0f);
             auto* body_base = ctx.brushes->GetTextFormat(TextFormatRole::Body);
             auto* empty_fmt = ctx.brushes->GetOrCreateTextFormat(
@@ -1581,24 +1627,8 @@ void RecycleBinView::PaintColumnHeaderBar(const ui::PaintContext& ctx) {
                 !items_.empty() ? 1.0f : 0.45f);
         }
         if (text_rc.Width() > 4.0f) {
-            Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-            if (i == 3) {
-                auto* cap_base = ctx.brushes->GetTextFormat(TextFormatRole::Caption);
-                auto* trail_fmt = ctx.brushes->GetOrCreateTextFormat(
-                    L"Segoe UI Variable Text",
-                    cap_base ? cap_base->GetFontSize() : 12.0f,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    DWRITE_WORD_WRAPPING_NO_WRAP);
-                layout = ctx.brushes->GetOrCreateTextLayout(
-                    titles[i], trail_fmt, text_rc.Width(), text_rc.Height(), true);
-            } else {
-                layout = ctx.brushes->GetOrCreateTextLayout(
-                    titles[i], TextFormatRole::Caption, text_rc.Width(), text_rc.Height(), true);
-            }
-            if (layout) {
+            if (auto layout = ctx.brushes->GetOrCreateTextLayout(
+                    titles[i], TextFormatRole::Caption, text_rc.Width(), text_rc.Height(), true)) {
                 ctx.dc->DrawTextLayout(
                     D2D1::Point2F(text_rc.left, text_rc.top),
                     layout.Get(),
@@ -1759,20 +1789,43 @@ void RecycleBinView::PaintRowItem(
         entry.type_name,
     };
 
+    auto* cap_base = ctx.brushes->GetTextFormat(TextFormatRole::Caption);
+    IDWriteTextFormat* trailing_caption_fmt = ctx.brushes->GetOrCreateTextFormat(
+        L"Segoe UI Variable Text",
+        cap_base ? cap_base->GetFontSize() : 12.0f,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_WORD_WRAPPING_NO_WRAP);
+
     for (size_t c = 0; c < 4; ++c) {
         const float w = widths[c + 1];
-        const RectF cell_rc = RectF::FromXYWH(col_x + 10.0f, item_local_rect_dip.top, (std::max)(8.0f, w - 16.0f), item_local_rect_dip.Height());
+        const bool is_size_col = (c == 2);
+        const RectF cell_rc = RectF::FromXYWH(
+            col_x + 10.0f,
+            item_local_rect_dip.top,
+            (std::max)(8.0f, w - (is_size_col ? 20.0f : 16.0f)),
+            item_local_rect_dip.Height());
         col_x += w;
 
         if (sub_texts[c].empty()) {
             continue;
         }
-        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
-                sub_texts[c],
-                TextFormatRole::Caption,
-                cell_rc.Width(),
-                cell_rc.Height(),
-                true)) {
+        auto layout = (is_size_col && trailing_caption_fmt != nullptr)
+            ? ctx.brushes->GetOrCreateTextLayout(
+                  sub_texts[c],
+                  trailing_caption_fmt,
+                  cell_rc.Width(),
+                  cell_rc.Height(),
+                  true)
+            : ctx.brushes->GetOrCreateTextLayout(
+                  sub_texts[c],
+                  TextFormatRole::Caption,
+                  cell_rc.Width(),
+                  cell_rc.Height(),
+                  true);
+        if (layout) {
             ctx.dc->DrawTextLayout(
                 D2D1::Point2F(cell_rc.left, cell_rc.top),
                 layout.Get(),
@@ -2745,7 +2798,8 @@ void RecycleBinView::HandleItemContextMenu(
         menu_items.push_back(ui::PopupMenuItem::Separator());
 
         // 4. Empty Recycle Bin & Restore all items
-        const bool bin_non_empty = !items_.empty();
+        const bool bin_non_empty = !all_items_.empty();
+        const bool has_visible_items = !items_.empty();
         {
             ui::PopupMenuItem empty_it{};
             empty_it.label = is_en ? L"Empty Recycle Bin" : ZhUiC(L"清空回收站");
@@ -2763,7 +2817,7 @@ void RecycleBinView::HandleItemContextMenu(
             ui::PopupMenuItem restore_all{};
             restore_all.label = is_en ? L"Restore all items" : ZhUiC(L"还原所有项目");
             restore_all.icon = core::FluentIconGlyph::Revert;
-            restore_all.is_enabled = bin_non_empty;
+            restore_all.is_enabled = has_visible_items;
             restore_all.on_invoke = [weak_self]() {
                 if (auto locked = weak_self.lock()) {
                     static_cast<RecycleBinView*>(locked.get())->RestoreAllItemsAsync();

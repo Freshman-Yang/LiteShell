@@ -34,6 +34,7 @@ enum class ShellSortField : uint8_t {
     DateModified,
     DateAdded,
     CloudStatus,
+    Location,
 };
 
 [[nodiscard]] constexpr ShellSortField ParseShellSortField(std::string_view str) noexcept {
@@ -52,6 +53,9 @@ enum class ShellSortField : uint8_t {
     if (str == "cloud_status") {
         return ShellSortField::CloudStatus;
     }
+    if (str == "location") {
+        return ShellSortField::Location;
+    }
     return ShellSortField::Name;
 }
 
@@ -67,6 +71,8 @@ enum class ShellSortField : uint8_t {
             return "date_added";
         case ShellSortField::CloudStatus:
             return "cloud_status";
+        case ShellSortField::Location:
+            return "location";
         case ShellSortField::Name:
         default:
             return "name";
