@@ -294,6 +294,7 @@ void InlineEditBox::SetMaxLength(size_t max_length) {
 
 void InlineEditBox::SetText(std::wstring text, bool notify_callback) {
     std::wstring sanitized = SanitizeSingleLineUtf16(text, max_length_);
+    session_settled_ = false;
     if (!notify_callback) {
         ClearUndoHistory();
     }

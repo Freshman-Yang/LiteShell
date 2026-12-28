@@ -52,6 +52,8 @@ public:
     void BindPopupOverlayContainer(ui::Widget* root_overlay_container);
     void DismissSubfolderPopup(bool return_keyboard_focus = false);
     [[nodiscard]] bool IsSubfolderPopupOpen() const noexcept;
+    void DismissAutocompletePopup(bool restore_original_text = false);
+    [[nodiscard]] bool IsAutocompletePopupOpen() const noexcept;
 
     // ------------------------------------------------------------------------
     // Path, Navigation State & Preview Pane State Sync
@@ -141,6 +143,22 @@ public:
 
 private:
     class SubfolderDropdownOverlay;
+    class AutocompleteDropdownOverlay;
+
+    struct AutocompleteSuggestion {
+        std::wstring display_text;
+        std::wstring target_path;
+        size_t match_start = 0;
+        size_t match_length = 0;
+        bool is_directory = true;
+    };
+
+    struct AutocompleteParentCacheEntry {
+        uint64_t normalized_path_hash = 0;
+        std::wstring normalized_parent_path;
+        std::vector<std::pair<std::wstring, std::wstring>> subfolders;
+        uint64_t populated_tick_ms = 0;
+    };
 
     enum class FocusStopKind : uint8_t {
         Button = 0,
@@ -165,19 +183,31 @@ private:
     void RebuildSegmentLayout(BrushAndFontCache* brushes = nullptr);
     void UpdateRecycleBinActionTexts();
     void UpdateEjectActionText();
-    void CommitAddressInput(const std::wstring& raw_input);
+    void CommitAddressInput(const std::wstring& raw_input, bool open_in_new_tab = false);
     void OpenOverflowPopup(bool from_keyboard = false);
     void RequestChevronSubfolderPopup(size_t segment_index, bool from_keyboard = false);
     void ShowSubfolderPopupOverlay(
         size_t segment_index,
         std::vector<std::pair<std::wstring, std::wstring>> subfolders,
         bool from_keyboard = false);
+    void ResetAutocompleteState() noexcept;
+    void UpdateAddressAutocomplete(const std::wstring& raw_text, bool open_dropdown);
+    void ApplyAutocompleteResults(
+        const std::wstring& typed_text,
+        std::vector<AutocompleteSuggestion> items,
+        bool allow_inline_prediction,
+        bool open_dropdown);
+    void ShowAutocompleteOverlay();
+    void RepositionAutocompleteOverlay();
+    void ApplyAutocompleteSelectionIndex(std::optional<size_t> next_index);
+    bool HandleAddressEditAutocompleteKeyDown(ui::KeyEvent& event);
 
     std::shared_ptr<std::atomic<bool>> alive_token_;
     DirectoryEnumerator* enumerator_ = nullptr;
     shell_view::IconExtractionPipeline* icon_pipeline_ = nullptr;
     ui::Widget* overlay_container_ = nullptr;
     std::shared_ptr<SubfolderDropdownOverlay> subfolder_overlay_;
+    std::shared_ptr<AutocompleteDropdownOverlay> autocomplete_overlay_;
     std::wstring current_path_;
     std::wstring current_title_;
 
@@ -218,6 +248,15 @@ private:
     bool hovered_overflow_capsule_ = false;
     std::optional<FocusStop> focused_stop_;
     uint64_t pending_chevron_request_id_ = 0;
+
+    // Session-scoped address bar path autocomplete state (cleared on ExitAddressEditMode)
+    uint64_t autocomplete_request_id_ = 0;
+    uint64_t autocomplete_in_flight_parent_hash_ = 0;
+    bool autocomplete_suppressed_ = false;
+    std::wstring autocomplete_original_text_;
+    std::vector<AutocompleteSuggestion> autocomplete_items_;
+    std::optional<size_t> autocomplete_selected_index_;
+    std::vector<AutocompleteParentCacheEntry> autocomplete_parent_cache_;
 
     SimpleActionCallback on_back_;
     SimpleActionCallback on_forward_;

@@ -167,7 +167,9 @@ public:
         const PointF local_pt = WindowToLocal(window_pos_dip);
         if (owner_ != nullptr && ContainsLocalPoint(local_pt)) {
             const bool popup_open =
-                owner_->address_bar_ && owner_->address_bar_->IsSubfolderPopupOpen();
+                owner_->address_bar_ &&
+                (owner_->address_bar_->IsSubfolderPopupOpen() ||
+                 owner_->address_bar_->IsAutocompletePopupOpen());
             if (!popup_open) {
                 if (owner_->left_splitter_rect_dip_.Contains(local_pt) ||
                     (owner_->IsPreviewEffectivelyVisible() &&
@@ -185,7 +187,9 @@ public:
                 return ui::CursorType::SizeWE;
             }
             const bool popup_open =
-                owner_->address_bar_ && owner_->address_bar_->IsSubfolderPopupOpen();
+                owner_->address_bar_ &&
+                (owner_->address_bar_->IsSubfolderPopupOpen() ||
+                 owner_->address_bar_->IsAutocompletePopupOpen());
             if (!popup_open &&
                 (owner_->left_splitter_rect_dip_.Contains(local_pos_dip) ||
                  (owner_->IsPreviewEffectivelyVisible() &&
@@ -1286,6 +1290,7 @@ void FileExplorerWindow::CloseAndDestroy() noexcept {
 
     if (address_bar_) {
         address_bar_->DismissSubfolderPopup();
+        address_bar_->DismissAutocompletePopup();
         address_bar_->BindPopupOverlayContainer(nullptr);
         address_bar_->BindEnumerator(nullptr);
         address_bar_->BindIconPipeline(nullptr);
@@ -3992,7 +3997,8 @@ bool FileExplorerWindow::HandleWindowAcceleratorKey(uint32_t vk, ui::KeyModifier
     const bool shift = ui::HasKeyModifier(mods, ui::KeyModifiers::Shift);
     const bool alt = ui::HasKeyModifier(mods, ui::KeyModifiers::Alt);
     const bool editing_text =
-        (dynamic_cast<ui::InlineEditBox*>(widget_host_.GetFocusedWidget()) != nullptr);
+        (dynamic_cast<ui::InlineEditBox*>(widget_host_.GetFocusedWidget()) != nullptr) ||
+        (address_bar_ != nullptr && address_bar_->IsInAddressEditMode());
 
     // F6 / Shift+F6: Standard Explorer major pane cycling (Tabs -> Address -> Command -> Nav -> Content)
     if (vk == VK_F6 && !ctrl && !alt) {
@@ -4147,6 +4153,10 @@ bool FileExplorerWindow::HandleWindowAcceleratorKey(uint32_t vk, ui::KeyModifier
             }
             if (address_bar_ && address_bar_->IsSubfolderPopupOpen()) {
                 address_bar_->DismissSubfolderPopup(true);
+                return true;
+            }
+            if (address_bar_ && address_bar_->IsAutocompletePopupOpen()) {
+                address_bar_->DismissAutocompletePopup(true);
                 return true;
             }
             if (address_bar_ && address_bar_->IsInAddressEditMode()) {
@@ -4408,6 +4418,9 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
             const bool is_max = (wparam == SIZE_MAXIMIZED);
             if (address_bar_ && address_bar_->IsSubfolderPopupOpen()) {
                 address_bar_->DismissSubfolderPopup();
+            }
+            if (wparam == SIZE_MINIMIZED && address_bar_ && address_bar_->IsAutocompletePopupOpen()) {
+                address_bar_->DismissAutocompletePopup();
             }
             if (tab_bar_) {
                 tab_bar_->SetWindowMaximizedState(is_max);
