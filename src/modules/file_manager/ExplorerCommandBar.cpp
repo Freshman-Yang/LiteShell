@@ -239,6 +239,7 @@ ExplorerCommandBar::ExplorerCommandBar() {
 void ExplorerCommandBar::SyncState(const ExplorerCommandBarState& state) {
     const bool layout_changed =
         (state_.location_kind != state.location_kind) ||
+        (state_.is_search_active != state.is_search_active) ||
         ((state_.location_kind == ExplorerLocationKind::RecycleBin) &&
          ((state_.selected_count > 0) != (state.selected_count > 0))) ||
         (state_.ejectable_drive_letter != state.ejectable_drive_letter) ||
@@ -256,8 +257,7 @@ void ExplorerCommandBar::SyncState(const ExplorerCommandBarState& state) {
         ((state_.location_kind == ExplorerLocationKind::RecycleBin) &&
          (((state_.total_items > 0) != (state.total_items > 0)) ||
           (state_.recycle_bin_has_any_items != state.recycle_bin_has_any_items))) ||
-        ((state_.location_kind == ExplorerLocationKind::SearchResults ||
-          state.location_kind == ExplorerLocationKind::SearchResults) &&
+        ((state_.is_search_active || state.is_search_active) &&
          (state_.search_query != state.search_query)) ||
         (state_.preview_pane_open != state.preview_pane_open);
     state_ = state;
@@ -417,10 +417,11 @@ void ExplorerCommandBar::ApplyStateToButtons() {
                 ? (is_en ? L"Restore selected" : ZhUiC(L"还原选定项目"))
                 : (is_en ? L"Restore all items" : ZhUiC(L"还原所有项目")));
     }
+    const bool has_search_actions = is_search || (is_recycle && state_.is_search_active);
     if (btn_search_options_) {
-        btn_search_options_->SetEnabled(is_search);
-        const auto summary = is_search
-            ? DualTrackSearchEngine::SummarizeFiltersForUi(state_.search_query)
+        btn_search_options_->SetEnabled(has_search_actions);
+        const auto summary = has_search_actions
+            ? DualTrackSearchEngine::SummarizeFiltersForUi(state_.search_query, is_recycle)
             : SearchFilterUiSummary{};
         const bool active = summary.HasAnyFilter();
         btn_search_options_->SetChecked(active);
@@ -433,13 +434,22 @@ void ExplorerCommandBar::ApplyStateToButtons() {
                     : (std::wstring(ZhUiC(L"搜索选项（已启用 ")) +
                        std::to_wstring(summary.active_filter_count) +
                        ZhUiC(L" 项）")));
+        } else if (is_recycle) {
+            btn_search_options_->SetTooltipText(
+                is_en
+                    ? L"Filter by kind, date deleted, and size"
+                    : ZhUiC(L"按类型、删除日期与大小筛选结果"));
         } else {
             btn_search_options_->SetTooltipText(
                 is_en ? L"Filter search results" : ZhUiC(L"按范围、类型、日期与大小筛选结果"));
         }
     }
     if (btn_close_search_) {
-        btn_close_search_->SetEnabled(is_search);
+        btn_close_search_->SetEnabled(has_search_actions);
+        btn_close_search_->SetTooltipText(
+            is_recycle
+                ? (is_en ? L"Clear search and return to Recycle Bin" : ZhUiC(L"清除搜索并返回回收站"))
+                : (is_en ? L"Clear search and return to folder" : ZhUiC(L"清除搜索并返回当前位置")));
     }
 
     if (btn_details_pane_) {
@@ -833,8 +843,9 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildViewMenuItems() {
 
 std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSearchOptionsMenuItems() {
     const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+    const bool is_recycle = (state_.location_kind == ExplorerLocationKind::RecycleBin);
     const SearchFilterUiSummary summary =
-        DualTrackSearchEngine::SummarizeFiltersForUi(state_.search_query);
+        DualTrackSearchEngine::SummarizeFiltersForUi(state_.search_query, is_recycle);
     std::weak_ptr<ui::Widget> weak_self = weak_from_this();
 
     auto make_token_item =
@@ -857,10 +868,10 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSearchOptionsMenuItems()
         };
 
     std::vector<ui::PopupMenuItem> root_items;
-    root_items.reserve(6);
+    root_items.reserve(7);
 
-    // 1. Search scope
-    {
+    // 1. Search scope (normal folders & This PC only; Recycle Bin is a flat virtual list)
+    if (!is_recycle) {
         ui::PopupMenuItem scope_sub{};
         scope_sub.label = is_en ? L"Search scope" : ZhUiC(L"搜索范围");
         scope_sub.icon = FluentIconGlyph::Folder;
@@ -916,10 +927,12 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSearchOptionsMenuItems()
         root_items.push_back(std::move(kind_sub));
     }
 
-    // 3. Date modified
+    // 3. Date (Date deleted in Recycle Bin; Date modified in normal folders)
     {
         ui::PopupMenuItem date_sub{};
-        date_sub.label = is_en ? L"Date modified" : ZhUiC(L"修改日期");
+        date_sub.label = is_recycle
+            ? (is_en ? L"Date deleted" : ZhUiC(L"删除日期"))
+            : (is_en ? L"Date modified" : ZhUiC(L"修改日期"));
         date_sub.icon = FluentIconGlyph::Calendar;
         date_sub.submenu_items.push_back(make_token_item(
             is_en ? L"Any time" : ZhUiC(L"不限"),
@@ -985,6 +998,37 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSearchOptionsMenuItems()
                 summary.active_size_preset == opt.preset));
         }
         root_items.push_back(std::move(size_sub));
+    }
+
+    // 4b. Original drive (Recycle Bin only, when items span multiple drives or a path: filter is active)
+    if (is_recycle &&
+        (state_.recycle_bin_original_drives.size() >= 2 || summary.has_path_filter)) {
+        ui::PopupMenuItem orig_sub{};
+        orig_sub.label = is_en ? L"Original drive" : ZhUiC(L"原驱动器");
+        orig_sub.icon = FluentIconGlyph::Folder;
+        orig_sub.submenu_items.push_back(make_token_item(
+            is_en ? L"Any location" : ZhUiC(L"不限"),
+            L"path",
+            L"",
+            !summary.has_path_filter));
+        if (!state_.recycle_bin_original_drives.empty()) {
+            orig_sub.submenu_items.push_back(ui::PopupMenuItem::Separator());
+            for (wchar_t drv : state_.recycle_bin_original_drives) {
+                std::wstring drv_tok;
+                drv_tok.push_back(drv);
+                drv_tok.append(L":\\");
+                std::wstring drv_lower;
+                drv_lower.push_back(static_cast<wchar_t>(
+                    (drv >= L'A' && drv <= L'Z') ? (drv - L'A' + L'a') : drv));
+                drv_lower.append(L":\\");
+                orig_sub.submenu_items.push_back(make_token_item(
+                    drv_tok,
+                    L"path",
+                    drv_tok,
+                    summary.active_path_filter_lower == drv_lower));
+            }
+        }
+        root_items.push_back(std::move(orig_sub));
     }
 
     root_items.push_back(ui::PopupMenuItem::Separator());
@@ -1357,6 +1401,10 @@ void ExplorerCommandBar::Arrange(const RectF& final_rect_dip) {
             push_item(CommandSlot::View, 2, btn_view_, false);
             push_item(CommandSlot::EmptyBin, 3, btn_empty_bin_, false);
             push_item(CommandSlot::RestoreBin, 3, btn_restore_bin_, false);
+            if (state_.is_search_active) {
+                push_item(CommandSlot::SearchOptions, 4, btn_search_options_, false);
+                push_item(CommandSlot::CloseSearch, 4, btn_close_search_, false);
+            }
             break;
 
         case ExplorerLocationKind::ThisPc:
@@ -1607,6 +1655,12 @@ std::vector<ui::ButtonControl*> ExplorerCommandBar::CollectNavigableButtons() co
             out.push_back(btn);
         }
     }
+    std::stable_sort(
+        out.begin(),
+        out.end(),
+        [](const ui::ButtonControl* a, const ui::ButtonControl* b) noexcept {
+            return a->GetBounds().left < b->GetBounds().left;
+        });
     return out;
 }
 

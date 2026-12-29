@@ -2843,6 +2843,11 @@ private:
         cmd_adapter.has_any_recycle_items = [raw_bundle]() -> bool {
             return raw_bundle->recycle_bin_view && raw_bundle->recycle_bin_view->HasAnyItems();
         };
+        cmd_adapter.get_recycle_original_drives = [raw_bundle]() -> std::wstring {
+            return raw_bundle->recycle_bin_view
+                ? raw_bundle->recycle_bin_view->GetDistinctOriginalDrives()
+                : std::wstring{};
+        };
         cmd_adapter.can_rename_custom_selection = [raw_bundle]() -> bool {
             return raw_bundle->this_pc_view && raw_bundle->this_pc_view->CanRenameSelectedDrive();
         };

@@ -940,6 +940,29 @@ void RecycleBinView::SetSearchQuery(std::wstring query) {
     RebuildVisibleItems();
 }
 
+std::wstring RecycleBinView::GetDistinctOriginalDrives() const {
+    uint32_t drive_mask = 0;
+    for (const auto& entry : all_items_) {
+        const std::wstring& loc = entry.original_location;
+        if (loc.size() >= 2 && loc[1] == L':') {
+            wchar_t ch = loc[0];
+            if (ch >= L'a' && ch <= L'z') {
+                ch = static_cast<wchar_t>(ch - L'a' + L'A');
+            }
+            if (ch >= L'A' && ch <= L'Z') {
+                drive_mask |= (1u << static_cast<uint32_t>(ch - L'A'));
+            }
+        }
+    }
+    std::wstring drives;
+    for (uint32_t i = 0; i < 26; ++i) {
+        if ((drive_mask & (1u << i)) != 0) {
+            drives.push_back(static_cast<wchar_t>(L'A' + i));
+        }
+    }
+    return drives;
+}
+
 void RecycleBinView::RebuildVisibleItems() {
     if (!HasActiveSearchQuery()) {
         items_ = all_items_;
@@ -948,16 +971,23 @@ void RecycleBinView::RebuildVisibleItems() {
         items_.clear();
         items_.reserve(all_items_.size());
         for (const auto& entry : all_items_) {
-            if (DualTrackSearchEngine::MatchesQuerySpec(
-                    spec,
-                    entry.display_name,
-                    entry.extension,
-                    entry.original_location,
-                    entry.original_full_path,
-                    entry.is_directory,
-                    entry.original_size_bytes,
-                    entry.deleted_time_100ns)) {
-                items_.push_back(entry);
+            const SearchHitResult hit = DualTrackSearchEngine::EvaluateQuerySpec(
+                spec,
+                entry.display_name,
+                entry.extension,
+                entry.original_location,
+                entry.is_directory,
+                entry.original_size_bytes,
+                entry.deleted_time_100ns);
+            if (hit.IsMatched()) {
+                RecycleBinItemEntry matched = entry;
+                matched.highlight_start = hit.highlight_start;
+                matched.highlight_length = hit.highlight_length;
+                matched.highlight_start_2 = hit.highlight_start_2;
+                matched.highlight_length_2 = hit.highlight_length_2;
+                matched.highlight_start_3 = hit.highlight_start_3;
+                matched.highlight_length_3 = hit.highlight_length_3;
+                items_.push_back(std::move(matched));
             }
         }
     }
@@ -1767,12 +1797,48 @@ void RecycleBinView::PaintRowItem(
             col0_rc.top,
             (std::max)(10.0f, col0_rc.right - (icon_rc.right + 12.0f)),
             col0_rc.Height());
-        if (auto layout = ctx.brushes->GetOrCreateTextLayout(
-                entry.display_name,
-                TextFormatRole::Body,
-                name_rc.Width(),
-                name_rc.Height(),
-                true)) {
+        const size_t name_len = entry.display_name.size();
+        const bool has_highlight =
+            (entry.highlight_length > 0 && static_cast<size_t>(entry.highlight_start) < name_len) ||
+            (entry.highlight_length_2 > 0 && static_cast<size_t>(entry.highlight_start_2) < name_len) ||
+            (entry.highlight_length_3 > 0 && static_cast<size_t>(entry.highlight_start_3) < name_len);
+        auto layout = has_highlight
+            ? ctx.brushes->CreateTextLayout(
+                  entry.display_name,
+                  TextFormatRole::Body,
+                  name_rc.Width(),
+                  name_rc.Height(),
+                  true)
+            : ctx.brushes->GetOrCreateTextLayout(
+                  entry.display_name,
+                  TextFormatRole::Body,
+                  name_rc.Width(),
+                  name_rc.Height(),
+                  true);
+        if (layout) {
+            if (has_highlight) {
+                ID2D1SolidColorBrush* accent_brush = ctx.brushes->GetBrush(ThemeBrushRole::Accent);
+                auto apply_span = [&](uint16_t start, uint16_t length) {
+                    if (length == 0 || static_cast<size_t>(start) >= name_len) {
+                        return;
+                    }
+                    const size_t clamped_len =
+                        (std::min)(static_cast<size_t>(length), name_len - static_cast<size_t>(start));
+                    if (clamped_len == 0) {
+                        return;
+                    }
+                    const DWRITE_TEXT_RANGE range{
+                        static_cast<UINT32>(start),
+                        static_cast<UINT32>(clamped_len)};
+                    (void)layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+                    if (accent_brush != nullptr) {
+                        (void)layout->SetDrawingEffect(accent_brush, range);
+                    }
+                };
+                apply_span(entry.highlight_start, entry.highlight_length);
+                apply_span(entry.highlight_start_2, entry.highlight_length_2);
+                apply_span(entry.highlight_start_3, entry.highlight_length_3);
+            }
             ctx.dc->DrawTextLayout(
                 D2D1::Point2F(name_rc.left, name_rc.top),
                 layout.Get(),

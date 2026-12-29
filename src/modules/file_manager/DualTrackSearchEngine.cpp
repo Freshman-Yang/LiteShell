@@ -1013,7 +1013,8 @@ size_t FindSubstringCaseFoldedAvx2(
     if (lower_key == L"ext") return L"ext";
     if (lower_key == L"kind" || lower_key == L"type") return L"kind";
     if (lower_key == L"size") return L"size";
-    if (lower_key == L"date" || lower_key == L"dm" || lower_key == L"modified") return L"date";
+    if (lower_key == L"date" || lower_key == L"dm" || lower_key == L"modified" ||
+        lower_key == L"deleted" || lower_key == L"dd") return L"date";
     if (lower_key == L"path" || lower_key == L"in" || lower_key == L"folder") return L"path";
     if (lower_key == L"scope") return L"scope";
     return {};
@@ -1789,11 +1790,13 @@ SearchQuerySpec DualTrackSearchEngine::ParseQuery(std::wstring_view raw_query) {
     return spec;
 }
 
-SearchFilterUiSummary DualTrackSearchEngine::SummarizeFiltersForUi(std::wstring_view raw_query) {
+SearchFilterUiSummary DualTrackSearchEngine::SummarizeFiltersForUi(
+    std::wstring_view raw_query,
+    bool ignore_scope) {
     SearchFilterUiSummary summary{};
     const SearchQuerySpec spec = ParseQuery(raw_query);
 
-    summary.scope_current_only = spec.scope_current_only;
+    summary.scope_current_only = !ignore_scope && spec.scope_current_only;
     if (summary.scope_current_only) {
         ++summary.active_filter_count;
     }
@@ -1831,6 +1834,12 @@ SearchFilterUiSummary DualTrackSearchEngine::SummarizeFiltersForUi(std::wstring_
     }
 
     summary.has_path_filter = !spec.path_predicates.empty();
+    for (const auto& pp : spec.path_predicates) {
+        if (!pp.is_negated && !pp.pattern_lower.empty()) {
+            summary.active_path_filter_lower = pp.pattern_lower;
+            break;
+        }
+    }
     if (summary.has_path_filter) {
         ++summary.active_filter_count;
     }
@@ -1971,17 +1980,18 @@ std::wstring DualTrackSearchEngine::ComputeRelativeParentLocation(
     return parent;
 }
 
-bool DualTrackSearchEngine::MatchesQuerySpec(
+SearchHitResult DualTrackSearchEngine::EvaluateQuerySpec(
     const SearchQuerySpec& spec,
     std::wstring_view display_name,
     std::wstring_view extension_lower,
     std::wstring_view parent_location,
-    std::wstring_view full_path,
     bool is_directory,
     uint64_t file_size_bytes,
     uint64_t timestamp_100ns) noexcept {
     if (!spec.has_effective_criteria) {
-        return true;
+        SearchHitResult passthrough{};
+        passthrough.rank = SearchMatchRank::SubstringMatch;
+        return passthrough;
     }
 
     if (!EvaluateMetadataFilters(
@@ -1992,19 +2002,14 @@ bool DualTrackSearchEngine::MatchesQuerySpec(
             timestamp_100ns,
             parent_location,
             parent_location)) {
-        return false;
+        return SearchHitResult{};
     }
 
-    if (EvaluateNameTermsOnCandidate(display_name, spec, 0, is_directory).IsMatched()) {
-        return true;
+    SearchHitResult hit = EvaluateNameTermsOnCandidate(display_name, spec, 0, is_directory);
+    if (hit.IsMatched()) {
+        ClampAllHighlightSpans(hit, display_name.size());
     }
-
-    if (!full_path.empty() && full_path != display_name &&
-        EvaluateNameTermsOnCandidate(full_path, spec, 0, is_directory).IsMatched()) {
-        return true;
-    }
-
-    return false;
+    return hit;
 }
 
 // ============================================================================

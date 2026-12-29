@@ -29,6 +29,8 @@ struct ExplorerCommandBarState {
     size_t total_items = 0;
     size_t selected_count = 0;
     bool recycle_bin_has_any_items = false;
+    std::wstring recycle_bin_original_drives;
+    bool is_search_active = false;
     bool can_paste = false;
     bool can_rename = false;
     bool is_zip_archive = false;

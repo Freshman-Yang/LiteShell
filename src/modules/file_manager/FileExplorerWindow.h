@@ -78,6 +78,7 @@ public:
         std::function<std::pair<RecycleBinSortColumn, bool>()> get_recycle_sort;
         std::function<void(RecycleBinSortColumn column, bool ascending)> set_recycle_sort;
         std::function<bool()> has_any_recycle_items;
+        std::function<std::wstring()> get_recycle_original_drives;
         std::function<bool()> can_rename_custom_selection;
         std::function<wchar_t()> get_selected_ejectable_drive_letter;
         std::function<wchar_t()> get_selected_formattable_drive_letter;

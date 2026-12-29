@@ -144,6 +144,7 @@ struct SearchFilterUiSummary {
     SearchSizePreset active_size_preset = SearchSizePreset::Any;
     bool has_ext_filter = false;
     bool has_path_filter = false;
+    std::wstring active_path_filter_lower;
     bool has_wildcard = false;
     uint32_t active_filter_count = 0;
 
@@ -236,7 +237,9 @@ public:
 
     [[nodiscard]] static SearchQuerySpec ParseQuery(std::wstring_view raw_query);
 
-    [[nodiscard]] static SearchFilterUiSummary SummarizeFiltersForUi(std::wstring_view raw_query);
+    [[nodiscard]] static SearchFilterUiSummary SummarizeFiltersForUi(
+        std::wstring_view raw_query,
+        bool ignore_scope = false);
 
     // Replaces or inserts a `key:value` filter token in raw_query (empty value removes the key).
     // Recognizes key aliases (kind/type, date/dm, path/in) so duplicates never accumulate.
@@ -254,12 +257,12 @@ public:
         std::wstring_view root_folder_path);
 
     // Evaluates a parsed SearchQuerySpec against an arbitrary item (used by RecycleBinView in-memory search).
-    [[nodiscard]] static bool MatchesQuerySpec(
+    // Matches name terms strictly against display_name (never full_path) and returns highlight spans.
+    [[nodiscard]] static SearchHitResult EvaluateQuerySpec(
         const SearchQuerySpec& spec,
         std::wstring_view display_name,
         std::wstring_view extension_lower,
         std::wstring_view parent_location,
-        std::wstring_view full_path,
         bool is_directory,
         uint64_t file_size_bytes,
         uint64_t timestamp_100ns) noexcept;

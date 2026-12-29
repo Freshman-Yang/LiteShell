@@ -1571,6 +1571,7 @@ void FileExplorerWindow::BuildUiTree() {
             if (on_search_dispatched_) {
                 on_search_dispatched_(active->current_path, L"", false, false);
             }
+            SyncCommandBarState();
             return;
         }
 
@@ -1578,12 +1579,14 @@ void FileExplorerWindow::BuildUiTree() {
             if (on_search_dispatched_) {
                 on_search_dispatched_(active->current_path, active->search_query, true, false);
             }
+            SyncCommandBarState();
             return;
         }
 
         if (on_search_dispatched_) {
             on_search_dispatched_(active->current_path, query, false, false);
         }
+        SyncCommandBarState();
         if (IsValid() && !IsRecycleBinVirtualPath(active->current_path)) {
             if (::SetTimer(
                     GetHwnd(),
@@ -3470,11 +3473,18 @@ void FileExplorerWindow::SyncCommandBarState() {
         st.view_mode = state_store_->GetLayoutState().view_mode;
     }
 
+    const bool is_recycle_search =
+        (loc == ExplorerLocationKind::RecycleBin) &&
+        (active_tab != nullptr) &&
+        HasNonWhitespace(active_tab->search_query);
+    st.is_search_active = is_search || is_recycle_search;
+    st.search_query =
+        (st.is_search_active && active_tab != nullptr) ? active_tab->search_query : std::wstring{};
+
     if (snap && !custom_center_view_) {
         st.sort_field = snap->sort_field;
         st.sort_ascending = snap->sort_ascending;
         st.search_using_relevance_order = is_search && snap->search_using_relevance_order;
-        st.search_query = (is_search && active_tab) ? active_tab->search_query : std::wstring{};
     } else if (state_store_ != nullptr) {
         const auto sort_pref = state_store_->GetSortOrderForFolder(current_path);
         st.sort_field = sort_pref.sort_by;
@@ -3488,6 +3498,9 @@ void FileExplorerWindow::SyncCommandBarState() {
             const auto [rb_col, rb_asc] = custom_cmd_adapter_.get_recycle_sort();
             st.recycle_sort_column = rb_col;
             st.sort_ascending = rb_asc;
+        }
+        if (custom_cmd_adapter_.get_recycle_original_drives) {
+            st.recycle_bin_original_drives = custom_cmd_adapter_.get_recycle_original_drives();
         }
     } else if (loc == ExplorerLocationKind::ThisPc) {
         st.can_paste = false;

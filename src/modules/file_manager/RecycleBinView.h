@@ -40,6 +40,12 @@ struct RecycleBinItemEntry {
 
     uint64_t original_size_bytes = 0;
     uint64_t deleted_time_100ns = 0; // FILETIME packed as uint64_t
+    uint16_t highlight_start = 0;
+    uint16_t highlight_length = 0;
+    uint16_t highlight_start_2 = 0;
+    uint16_t highlight_length_2 = 0;
+    uint16_t highlight_start_3 = 0;
+    uint16_t highlight_length_3 = 0;
     bool is_directory = false;
     bool is_shell_fallback_item = false; // True if populated via IShellFolder2::GetDetailsEx fallback
 };
@@ -98,6 +104,7 @@ public:
     void ClearSelection();
     void InvertSelection();
     [[nodiscard]] bool HasAnyItems() const noexcept { return !all_items_.empty(); }
+    [[nodiscard]] std::wstring GetDistinctOriginalDrives() const;
     [[nodiscard]] ViewportSelectionSummary ComputeSelectionSummary() const;
 
     void OpenToolbarActionsMenu(const ui::PopupMenuPlacement& placement);
