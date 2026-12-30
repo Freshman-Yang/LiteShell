@@ -1250,25 +1250,24 @@ private:
 
             // Softly elevate the entire card when hovering/pressing the right drill-in zone (zero boxy inner patches)
             const ColorRgba card_bg = qs_style::ResolveCardFill(is_dark, r_hov, r_prs, op);
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(card_bg)) {
-                ctx.dc->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(pill_rc.left, pill_rc.top, pill_rc.right, pill_rc.bottom),
-                        kBentoConnCardRadiusDip,
-                        kBentoConnCardRadiusDip),
-                    br);
-            }
+            ctx.brushes->FillRoundedRectZeroCurve(
+                ctx.dc,
+                ctx.scale_factor,
+                D2D1::RectF(pill_rc.left, pill_rc.top, pill_rc.right, pill_rc.bottom),
+                kBentoConnCardRadiusDip,
+                card_bg);
 
             // Left 40x40 circular toggle button
             const RectF badge_rc = GetConnBadgeRect(pill_rc);
             const ColorRgba c_bg = is_on
                 ? qs_style::ResolveActiveFill(accent_raw, c_hov, c_prs, op)
                 : qs_style::ResolveCircleOffFill(is_dark, c_hov, c_prs, op);
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(c_bg)) {
-                const PointF ctr = badge_rc.Center();
-                const float r = badge_rc.Width() * 0.5f;
-                ctx.dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ctr.x, ctr.y), r, r), br);
-            }
+            ctx.brushes->FillRoundedRectZeroCurve(
+                ctx.dc,
+                ctx.scale_factor,
+                D2D1::RectF(badge_rc.left, badge_rc.top, badge_rc.right, badge_rc.bottom),
+                badge_rc.Width() * 0.5f,
+                c_bg);
             const ColorRgba c_fg = is_on ? accent_txt_raw.WithAlpha(op) : text_pri_raw.WithAlpha(op);
             if (auto* br = ctx.brushes->GetOrCreateSolidBrush(c_fg)) {
                 ctx.brushes->DrawIconGlyph(ctx.dc, icon, badge_rc, br, 17.0f);
@@ -1384,14 +1383,12 @@ private:
             const ColorRgba body_bg = info.is_active
                 ? qs_style::ResolveActiveFill(accent_raw, body_hov, body_prs, active_bg_op)
                 : qs_style::ResolveCardFill(is_dark, body_hov, body_prs, body_op);
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(body_bg)) {
-                ctx.dc->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(body_rc.left, body_rc.top, body_rc.right, body_rc.bottom),
-                        kBentoTileBodyRadiusDip,
-                        kBentoTileBodyRadiusDip),
-                    br);
-            }
+            ctx.brushes->FillRoundedRectZeroCurve(
+                ctx.dc,
+                ctx.scale_factor,
+                D2D1::RectF(body_rc.left, body_rc.top, body_rc.right, body_rc.bottom),
+                kBentoTileBodyRadiusDip,
+                body_bg);
 
             // Pure centered icon inside the soft tile
             const ColorRgba glyph_col = info.is_active
@@ -1411,20 +1408,18 @@ private:
             // Subtle full-pill hover feedback on split-tile label zone (indicates subview entry cleanly)
             if (info.split_toggle_and_subview && (sub_hov || sub_prs)) {
                 const ColorRgba sub_bg = qs_style::ResolveSubtleHoverFill(is_dark, sub_hov, sub_prs, op);
-                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(sub_bg)) {
-                    const RectF lbl_pill = RectF::FromXYWH(
-                        cell.left + 2.0f,
-                        label_rc.top - 1.0f,
-                        (std::max)(8.0f, cell.Width() - 4.0f),
-                        label_rc.Height() + 2.0f);
-                    const float pill_r = lbl_pill.Height() * 0.5f;
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(lbl_pill.left, lbl_pill.top, lbl_pill.right, lbl_pill.bottom),
-                            pill_r,
-                            pill_r),
-                        br);
-                }
+                const RectF lbl_pill = RectF::FromXYWH(
+                    cell.left + 2.0f,
+                    label_rc.top - 1.0f,
+                    (std::max)(8.0f, cell.Width() - 4.0f),
+                    label_rc.Height() + 2.0f);
+                const float pill_r = lbl_pill.Height() * 0.5f;
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    D2D1::RectF(lbl_pill.left, lbl_pill.top, lbl_pill.right, lbl_pill.bottom),
+                    pill_r,
+                    sub_bg);
             }
 
             const float lbl_alpha = info.is_active
@@ -1488,14 +1483,12 @@ private:
             if (is_dragging_tile_ && drag_tile_.has_value() && *drag_tile_ == id) {
                 const ColorRgba slot_bg = ColorRgba{
                     accent_raw.r, accent_raw.g, accent_raw.b, (is_dark ? 0.18f : 0.14f) * op};
-                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(slot_bg)) {
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(cell.left, cell.top, cell.right, cell.top + kBentoTileBodyHeightDip),
-                            kBentoTileBodyRadiusDip,
-                            kBentoTileBodyRadiusDip),
-                        br);
-                }
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    D2D1::RectF(cell.left, cell.top, cell.right, cell.top + kBentoTileBodyHeightDip),
+                    kBentoTileBodyRadiusDip,
+                    slot_bg);
                 continue;
             }
             paint_bento_mini_card(id, cell, false, conn_count + static_cast<int>(i));
@@ -1546,10 +1539,7 @@ private:
                                        bool kb_focused) {
             const float eff_op = op * (is_enabled ? (floating_drag ? 0.96f : 1.0f) : 0.48f);
             const RectF body = RectF::FromXYWH(cell.left, cell.top, cell.Width(), kWin11PillHeightDip);
-            const D2D1_ROUNDED_RECT body_rr = D2D1::RoundedRect(
-                D2D1::RectF(body.left, body.top, body.right, body.bottom),
-                kWin11PillRadiusDip,
-                kWin11PillRadiusDip);
+            const D2D1_RECT_F body_rect = D2D1::RectF(body.left, body.top, body.right, body.bottom);
 
             auto resolve_zone_bg = [&](bool hov, bool prs) noexcept -> ColorRgba {
                 if (is_active) {
@@ -1561,9 +1551,12 @@ private:
             if (!split_zones || (!left_hov && !left_prs && !right_hov && !right_prs)) {
                 const bool any_hov = left_hov || right_hov || floating_drag;
                 const bool any_prs = left_prs || right_prs;
-                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(resolve_zone_bg(any_hov, any_prs))) {
-                    ctx.dc->FillRoundedRectangle(body_rr, br);
-                }
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    body_rect,
+                    kWin11PillRadiusDip,
+                    resolve_zone_bg(any_hov, any_prs));
             } else {
                 const float chev_w = (std::min)(kWin11ChevronZoneWidthDip, body.Width() * 0.40f);
                 const float split_x = body.right - chev_w;
@@ -1574,18 +1567,24 @@ private:
                     ctx.dc,
                     D2D1::RectF(body.left, body.top, split_x, body.bottom),
                     ctx.scale_factor);
-                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(left_bg)) {
-                    ctx.dc->FillRoundedRectangle(body_rr, br);
-                }
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    body_rect,
+                    kWin11PillRadiusDip,
+                    left_bg);
                 ctx.dc->PopAxisAlignedClip();
 
                 core::PushPixelSnappedClip(
                     ctx.dc,
                     D2D1::RectF(split_x, body.top, body.right, body.bottom),
                     ctx.scale_factor);
-                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(right_bg)) {
-                    ctx.dc->FillRoundedRectangle(body_rr, br);
-                }
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    body_rect,
+                    kWin11PillRadiusDip,
+                    right_bg);
                 ctx.dc->PopAxisAlignedClip();
             }
 
@@ -1690,14 +1689,12 @@ private:
             if (is_dragging_tile_ && drag_tile_.has_value() && *drag_tile_ == id) {
                 const ColorRgba slot_bg = ColorRgba{
                     accent_raw.r, accent_raw.g, accent_raw.b, (is_dark ? 0.18f : 0.14f) * op};
-                if (auto* br = ctx.brushes->GetOrCreateSolidBrush(slot_bg)) {
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(cell.left, cell.top, cell.right, cell.top + kWin11PillHeightDip),
-                            kWin11PillRadiusDip,
-                            kWin11PillRadiusDip),
-                        br);
-                }
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    D2D1::RectF(cell.left, cell.top, cell.right, cell.top + kWin11PillHeightDip),
+                    kWin11PillRadiusDip,
+                    slot_bg);
                 continue;
             }
             const TileVisualInfo info = ResolveTileVisualInfo(id);
@@ -1754,14 +1751,12 @@ private:
                     ? accent_raw.WithAlpha(op)
                     : (is_hov ? text_pri_raw.WithAlpha(op)
                               : text_sec_raw.WithAlpha(0.68f * op));
-                if (auto* db = ctx.brushes->GetOrCreateSolidBrush(dot_col)) {
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(cx - half_w, cy - half_h, cx + half_w, cy + half_h),
-                            half_w,
-                            half_w),
-                        db);
-                }
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    D2D1::RectF(cx - half_w, cy - half_h, cx + half_w, cy + half_h),
+                    half_w,
+                    dot_col);
             }
         }
 
@@ -2273,9 +2268,12 @@ public:
                     ctx.dc,
                     D2D1::RectF(1.0f, tray_y, (std::max)(2.0f, local.Width() - 1.0f), (std::max)(tray_y + 1.0f, local.Height() - 1.0f)),
                     ctx.scale_factor);
-                if (auto* tray_b = ctx.brushes->GetOrCreateSolidBrush(tray_col)) {
-                    ctx.dc->FillRoundedRectangle(outer_rr, tray_b);
-                }
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    outer_rr.rect,
+                    r,
+                    tray_col);
                 ctx.dc->PopAxisAlignedClip();
 
                 if (auto* sep_b = ctx.brushes->GetOrCreateSolidBrush(border_raw.WithAlpha(border_raw.a * op))) {

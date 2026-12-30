@@ -487,6 +487,17 @@ public:
         DrawIconGlyph(render_target, static_cast<wchar_t>(glyph), bounds_dip, GetBrush(brush_role), icon_size_dip);
     }
 
+    // Zero-curve 9-slice rounded rectangle (and full circle when radius >= half min side) using
+    // cached 4x4-SSAA premultiplied corner-disk sprites + aliased FillRectangle interior.
+    // Eliminates D2D curve tessellation so panels with many pills/sliders stay well below
+    // Qualcomm Adreno's ~20-curve dynamic VB cliff (which otherwise pins 64 MB of UMA VidMm slabs).
+    void FillRoundedRectZeroCurve(
+        ID2D1DeviceContext* dc,
+        float scale_factor,
+        const D2D1_RECT_F& rect_dip,
+        float radius_dip,
+        ColorRgba color) noexcept;
+
     // Only enables DirectWrite color-font glyph enumeration when text may contain color emoji/symbols;
     // plain ASCII, numbers, CJK, and monochrome UI glyphs take the fast monochrome D2D path.
     [[nodiscard]] static D2D1_DRAW_TEXT_OPTIONS ResolveDrawTextOptions(std::wstring_view text) noexcept {
@@ -563,6 +574,14 @@ private:
     std::array<Microsoft::WRL::ComPtr<ID2D1PathGeometry>, kCustomVectorGlyphCount> custom_vector_geometries_{};
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> launcher_search_gradient_brush_;
     uint32_t launcher_search_gradient_accent_key_{0};
+
+    inline static constexpr size_t kMaxCachedCornerDisks = 64;
+    struct CornerDiskCacheEntry {
+        uint32_t r_px{0};
+        uint32_t premul_bgra{0};
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    };
+    std::vector<CornerDiskCacheEntry> corner_disk_cache_;
 };
 
 } // namespace liteshell::core

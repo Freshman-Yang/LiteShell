@@ -246,14 +246,12 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
                            ? ColorRgba{1.0f, 1.0f, 1.0f, base_alpha * disabled_dim * op}
                            : ColorRgba{0.0f, 0.0f, 0.0f, base_alpha * disabled_dim * op};
         }
-        if (auto* base_brush = ctx.brushes->GetOrCreateSolidBrush(base_col)) {
-            ctx.dc->FillRoundedRectangle(
-                D2D1::RoundedRect(
-                    D2D1::RectF(track_rc.left, track_rc.top, track_rc.right, track_rc.bottom),
-                    radius,
-                    radius),
-                base_brush);
-        }
+        ctx.brushes->FillRoundedRectZeroCurve(
+            ctx.dc,
+            ctx.scale_factor,
+            D2D1::RectF(track_rc.left, track_rc.top, track_rc.right, track_rc.bottom),
+            radius,
+            base_col);
 
         // 2. Filled capsule (solid Accent when active; subtle neutral memory bar when muted so level stays visible)
         const bool muted_memory_fill = is_track_enabled && muted_appearance_ && (norm > 0.001f);
@@ -270,43 +268,38 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
                                ? ColorRgba{1.0f, 1.0f, 1.0f, 0.15f * op}
                                : ColorRgba{0.0f, 0.0f, 0.0f, 0.11f * op};
             }
-            if (auto* fill_brush = ctx.brushes->GetOrCreateSolidBrush(fill_col)) {
-                const D2D1_ROUNDED_RECT fill_rrect = D2D1::RoundedRect(
-                    D2D1::RectF(track_rc.left, track_rc.top, track_rc.left + fill_w, track_rc.bottom),
-                    radius,
-                    radius);
-                ctx.dc->FillRoundedRectangle(fill_rrect, fill_brush);
+            const D2D1_RECT_F fill_rect = D2D1::RectF(
+                track_rc.left, track_rc.top, track_rc.left + fill_w, track_rc.bottom);
+            ctx.brushes->FillRoundedRectZeroCurve(
+                ctx.dc, ctx.scale_factor, fill_rect, radius, fill_col);
 
-                // 2b. Embedded real-time audio peak meter shimmer inside the active capsule
-                // (direct FillRoundedRectangle when wide enough; pixel-snapped ALIASED scissor clip otherwise)
-                if (active_fill && peak_meter_level_ > 0.005f) {
-                    const float peak_w = std::clamp(fill_w * peak_meter_level_, 0.0f, fill_w);
-                    if (peak_w > 0.5f) {
-                        const ColorRgba peak_col{1.0f, 1.0f, 1.0f, 0.22f * op};
-                        if (auto* peak_brush = ctx.brushes->GetOrCreateSolidBrush(peak_col)) {
-                            if (peak_w >= radius * 2.0f) {
-                                ctx.dc->FillRoundedRectangle(
-                                    D2D1::RoundedRect(
-                                        D2D1::RectF(track_rc.left, track_rc.top, track_rc.left + peak_w, track_rc.bottom),
-                                        radius,
-                                        radius),
-                                    peak_brush);
-                            } else {
-                                const float scale = (ctx.scale_factor > 0.1f) ? ctx.scale_factor : 1.0f;
-                                D2D1_MATRIX_3X2_F xf{};
-                                ctx.dc->GetTransform(&xf);
-                                const float cl = (std::floor((xf.dx + track_rc.left) * scale) / scale) - xf.dx;
-                                const float ct = (std::floor((xf.dy + track_rc.top) * scale) / scale) - xf.dy;
-                                const float cr = (std::round((xf.dx + track_rc.left + peak_w) * scale) / scale) - xf.dx;
-                                const float cb = (std::ceil((xf.dy + track_rc.bottom) * scale) / scale) - xf.dy;
-                                if (cr > cl) {
-                                    ctx.dc->PushAxisAlignedClip(
-                                        D2D1::RectF(cl, ct, cr, cb),
-                                        D2D1_ANTIALIAS_MODE_ALIASED);
-                                    ctx.dc->FillRoundedRectangle(fill_rrect, peak_brush);
-                                    ctx.dc->PopAxisAlignedClip();
-                                }
-                            }
+            // 2b. Embedded real-time audio peak meter shimmer inside the active capsule
+            if (active_fill && peak_meter_level_ > 0.005f) {
+                const float peak_w = std::clamp(fill_w * peak_meter_level_, 0.0f, fill_w);
+                if (peak_w > 0.5f) {
+                    const ColorRgba peak_col{1.0f, 1.0f, 1.0f, 0.22f * op};
+                    if (peak_w >= radius * 2.0f) {
+                        ctx.brushes->FillRoundedRectZeroCurve(
+                            ctx.dc,
+                            ctx.scale_factor,
+                            D2D1::RectF(track_rc.left, track_rc.top, track_rc.left + peak_w, track_rc.bottom),
+                            radius,
+                            peak_col);
+                    } else {
+                        const float scale = (ctx.scale_factor > 0.1f) ? ctx.scale_factor : 1.0f;
+                        D2D1_MATRIX_3X2_F xf{};
+                        ctx.dc->GetTransform(&xf);
+                        const float cl = (std::floor((xf.dx + track_rc.left) * scale) / scale) - xf.dx;
+                        const float ct = (std::floor((xf.dy + track_rc.top) * scale) / scale) - xf.dy;
+                        const float cr = (std::round((xf.dx + track_rc.left + peak_w) * scale) / scale) - xf.dx;
+                        const float cb = (std::ceil((xf.dy + track_rc.bottom) * scale) / scale) - xf.dy;
+                        if (cr > cl) {
+                            ctx.dc->PushAxisAlignedClip(
+                                D2D1::RectF(cl, ct, cr, cb),
+                                D2D1_ANTIALIAS_MODE_ALIASED);
+                            ctx.brushes->FillRoundedRectZeroCurve(
+                                ctx.dc, ctx.scale_factor, fill_rect, radius, peak_col);
+                            ctx.dc->PopAxisAlignedClip();
                         }
                     }
                 }
@@ -497,15 +490,16 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
             return;
         }
         if (clickable && btn_enabled && (hovered || pressed)) {
-            const D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(
-                D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), 6.0f, 6.0f);
             ColorRgba ov = pressed
                                ? ctx.brushes->GetBrushColor(ThemeBrushRole::PressedOverlay)
                                : ctx.brushes->GetBrushColor(ThemeBrushRole::HoverOverlay);
             ov.a *= ctx.accumulated_opacity;
-            if (auto* b = ctx.brushes->GetOrCreateSolidBrush(ov)) {
-                ctx.dc->FillRoundedRectangle(rrect, b);
-            }
+            ctx.brushes->FillRoundedRectZeroCurve(
+                ctx.dc,
+                ctx.scale_factor,
+                D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom),
+                6.0f,
+                ov);
         }
         if (auto* fg_brush = ctx.brushes->GetOrCreateSolidBrush(icon_fg)) {
             ctx.brushes->DrawIconGlyph(ctx.dc, glyph, rc, fg_brush, 16.0f);
@@ -544,10 +538,6 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
 
     if (thumb_center.x < track_rc.right - 0.5f) {
         const float inactive_left = (thumb_center.x > track_rc.left + 0.5f) ? thumb_center.x : track_rc.left;
-        const D2D1_ROUNDED_RECT inactive_rrect = D2D1::RoundedRect(
-            D2D1::RectF(inactive_left, track_top, track_rc.right, track_bottom),
-            track_radius,
-            track_radius);
         const bool active_hover = is_track_enabled && (is_thumb_hovered_ || is_dragging_);
         float inactive_alpha = is_dark_theme
                                    ? (active_hover ? 0.20f : 0.15f)
@@ -558,23 +548,25 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
         const ColorRgba inactive_col = is_dark_theme
                                            ? ColorRgba{1.0f, 1.0f, 1.0f, inactive_alpha * ctx.accumulated_opacity}
                                            : ColorRgba{0.0f, 0.0f, 0.0f, inactive_alpha * ctx.accumulated_opacity};
-        if (auto* inactive_brush = ctx.brushes->GetOrCreateSolidBrush(inactive_col)) {
-            ctx.dc->FillRoundedRectangle(inactive_rrect, inactive_brush);
-        }
+        ctx.brushes->FillRoundedRectZeroCurve(
+            ctx.dc,
+            ctx.scale_factor,
+            D2D1::RectF(inactive_left, track_top, track_rc.right, track_bottom),
+            track_radius,
+            inactive_col);
     }
 
     if (thumb_center.x > track_rc.left + 0.5f) {
-        const D2D1_ROUNDED_RECT active_rrect = D2D1::RoundedRect(
-            D2D1::RectF(track_rc.left, track_top, thumb_center.x, track_bottom),
-            track_radius,
-            track_radius);
         const bool show_accent = is_track_enabled && !muted_appearance_;
         ColorRgba active_col = ctx.brushes->GetBrushColor(
             show_accent ? ThemeBrushRole::Accent : ThemeBrushRole::TextDisabled)
                                    .WithAlpha(ctx.accumulated_opacity);
-        if (auto* active_brush = ctx.brushes->GetOrCreateSolidBrush(active_col)) {
-            ctx.dc->FillRoundedRectangle(active_rrect, active_brush);
-        }
+        ctx.brushes->FillRoundedRectZeroCurve(
+            ctx.dc,
+            ctx.scale_factor,
+            D2D1::RectF(track_rc.left, track_top, thumb_center.x, track_bottom),
+            track_radius,
+            active_col);
 
         // Embedded real-time audio peak meter pulse inside the active 4 DIP track (FillRectangle: zero extra curve tessellation)
         if (show_accent && peak_meter_level_ > 0.005f) {
@@ -605,11 +597,17 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
     if (is_track_enabled && is_dragging_) {
         const ColorRgba halo_col = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent)
                                        .WithAlpha(0.18f * ctx.accumulated_opacity);
-        if (auto* halo_brush = ctx.brushes->GetOrCreateSolidBrush(halo_col)) {
-            ctx.dc->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(thumb_center.x, thumb_center.y), thumb_r + 3.5f, thumb_r + 3.5f),
-                halo_brush);
-        }
+        const float halo_r = thumb_r + 3.5f;
+        ctx.brushes->FillRoundedRectZeroCurve(
+            ctx.dc,
+            ctx.scale_factor,
+            D2D1::RectF(
+                thumb_center.x - halo_r,
+                thumb_center.y - halo_r,
+                thumb_center.x + halo_r,
+                thumb_center.y + halo_r),
+            halo_r,
+            halo_col);
     }
 
     if (is_track_enabled) {
@@ -618,14 +616,17 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
             0.0f,
             0.0f,
             (is_dark_theme ? 0.28f : 0.10f) * ctx.accumulated_opacity};
-        if (auto* shadow_brush = ctx.brushes->GetOrCreateSolidBrush(shadow_col)) {
-            ctx.dc->FillEllipse(
-                D2D1::Ellipse(
-                    D2D1::Point2F(thumb_center.x, thumb_center.y + 1.0f),
-                    thumb_r + 0.5f,
-                    thumb_r + 0.5f),
-                shadow_brush);
-        }
+        const float sh_r = thumb_r + 0.5f;
+        ctx.brushes->FillRoundedRectZeroCurve(
+            ctx.dc,
+            ctx.scale_factor,
+            D2D1::RectF(
+                thumb_center.x - sh_r,
+                thumb_center.y + 1.0f - sh_r,
+                thumb_center.x + sh_r,
+                thumb_center.y + 1.0f + sh_r),
+            sh_r,
+            shadow_col);
     }
 
     // CircleFill (0xEA3B) glyph-atlas thumb (zero FillEllipse/DrawEllipse tessellation so

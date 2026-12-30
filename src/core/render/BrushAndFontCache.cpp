@@ -267,6 +267,7 @@ void BrushAndFontCache::Shutdown() noexcept {
     }
     launcher_search_gradient_brush_.Reset();
     launcher_search_gradient_accent_key_ = 0;
+    corner_disk_cache_.clear();
 }
 
 void BrushAndFontCache::ComputeRoleColors(
@@ -443,6 +444,7 @@ bool BrushAndFontCache::RecreateDeviceResources() {
     }
     launcher_search_gradient_brush_.Reset();
     launcher_search_gradient_accent_key_ = 0;
+    corner_disk_cache_.clear();
 
     return true;
 }
@@ -1170,6 +1172,7 @@ void BrushAndFontCache::TrimTransientCaches() noexcept {
     std::unordered_map<uint32_t, ComPtr<ID2D1SolidColorBrush>> old_prev_brushes;
     std::array<ComPtr<IDWriteTextFormat>, static_cast<size_t>(TextFormatRole::Count)> old_prev_semantic_formats{};
     std::unordered_map<uint64_t, ComPtr<IDWriteTextFormat>> old_prev_formats;
+    std::vector<CornerDiskCacheEntry> old_corner_disks;
     {
         std::unique_lock lock(cache_mutex_);
         old_lru.swap(text_layout_lru_);
@@ -1178,6 +1181,188 @@ void BrushAndFontCache::TrimTransientCaches() noexcept {
         old_prev_brushes.swap(previous_solid_brushes_);
         old_prev_semantic_formats.swap(previous_semantic_formats_);
         old_prev_formats.swap(previous_formats_);
+        old_corner_disks.swap(corner_disk_cache_);
+    }
+}
+
+void BrushAndFontCache::FillRoundedRectZeroCurve(
+    ID2D1DeviceContext* dc,
+    float scale_factor,
+    const D2D1_RECT_F& rect_dip,
+    float radius_dip,
+    ColorRgba color) noexcept {
+    if (dc == nullptr || color.a <= 0.002f ||
+        rect_dip.right <= rect_dip.left || rect_dip.bottom <= rect_dip.top) {
+        return;
+    }
+
+    const float scale = (std::max)(0.5f, scale_factor);
+    D2D1_MATRIX_3X2_F tf{};
+    dc->GetTransform(&tf);
+    const bool pure_translation =
+        (std::abs(tf.m11 - 1.0f) < 1e-4f) &&
+        (std::abs(tf.m22 - 1.0f) < 1e-4f) &&
+        (std::abs(tf.m12) < 1e-4f) &&
+        (std::abs(tf.m21) < 1e-4f);
+    if (!pure_translation) {
+        if (auto* br = GetOrCreateSolidBrush(color)) {
+            dc->FillRoundedRectangle(D2D1::RoundedRect(rect_dip, radius_dip, radius_dip), br);
+        }
+        return;
+    }
+
+    const int px_l = static_cast<int>(std::lround((rect_dip.left + tf.dx) * scale));
+    const int px_t = static_cast<int>(std::lround((rect_dip.top + tf.dy) * scale));
+    const int px_r = static_cast<int>(std::lround((rect_dip.right + tf.dx) * scale));
+    const int px_b = static_cast<int>(std::lround((rect_dip.bottom + tf.dy) * scale));
+    const int px_w = px_r - px_l;
+    const int px_h = px_b - px_t;
+    if (px_w <= 0 || px_h <= 0) {
+        return;
+    }
+
+    const float inv_s = 1.0f / scale;
+    const float x0 = static_cast<float>(px_l) * inv_s - tf.dx;
+    const float y0 = static_cast<float>(px_t) * inv_s - tf.dy;
+    const float x1 = static_cast<float>(px_r) * inv_s - tf.dx;
+    const float y1 = static_cast<float>(px_b) * inv_s - tf.dy;
+
+    const int max_r_px = (std::min)(px_w, px_h) / 2;
+    const int r_px = std::clamp(static_cast<int>(std::lround(radius_dip * scale)), 0, max_r_px);
+    if (r_px <= 0) {
+        if (auto* br = GetOrCreateSolidBrush(color)) {
+            const auto prev_aa = dc->GetAntialiasMode();
+            dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br);
+            dc->SetAntialiasMode(prev_aa);
+        }
+        return;
+    }
+
+    const float cr = std::clamp(color.r, 0.0f, 1.0f);
+    const float cg = std::clamp(color.g, 0.0f, 1.0f);
+    const float cb = std::clamp(color.b, 0.0f, 1.0f);
+    const float ca = std::clamp(color.a, 0.0f, 1.0f);
+    const uint32_t ab = static_cast<uint32_t>(std::lround(ca * 255.0f));
+    const uint32_t rb = static_cast<uint32_t>(std::lround(cr * ca * 255.0f));
+    const uint32_t gb = static_cast<uint32_t>(std::lround(cg * ca * 255.0f));
+    const uint32_t bb = static_cast<uint32_t>(std::lround(cb * ca * 255.0f));
+    const uint32_t premul_key = (ab << 24) | (rb << 16) | (gb << 8) | bb;
+
+    ComPtr<ID2D1Bitmap1> bmp;
+    {
+        std::shared_lock lock(cache_mutex_);
+        for (const auto& e : corner_disk_cache_) {
+            if (e.r_px == static_cast<uint32_t>(r_px) && e.premul_bgra == premul_key) {
+                bmp = e.bitmap;
+                break;
+            }
+        }
+    }
+
+    if (!bmp) {
+        const int dim = r_px * 2;
+        std::vector<uint32_t> pixels(static_cast<size_t>(dim) * static_cast<size_t>(dim), 0u);
+        const float rf = static_cast<float>(r_px);
+        const float r2 = rf * rf;
+        for (int py = 0; py < dim; ++py) {
+            for (int px = 0; px < dim; ++px) {
+                int hits = 0;
+                for (int sy = 0; sy < 4; ++sy) {
+                    const float dy =
+                        (static_cast<float>(py) + (static_cast<float>(sy) + 0.5f) * 0.25f) - rf;
+                    for (int sx = 0; sx < 4; ++sx) {
+                        const float dx =
+                            (static_cast<float>(px) + (static_cast<float>(sx) + 0.5f) * 0.25f) - rf;
+                        if (dx * dx + dy * dy <= r2) {
+                            ++hits;
+                        }
+                    }
+                }
+                if (hits > 0) {
+                    const float cov = static_cast<float>(hits) * (1.0f / 16.0f);
+                    const float a = std::clamp(ca * cov, 0.0f, 1.0f);
+                    const uint32_t pab = static_cast<uint32_t>(std::lround(a * 255.0f));
+                    const uint32_t prb = static_cast<uint32_t>(std::lround(cr * a * 255.0f));
+                    const uint32_t pgb = static_cast<uint32_t>(std::lround(cg * a * 255.0f));
+                    const uint32_t pbb = static_cast<uint32_t>(std::lround(cb * a * 255.0f));
+                    pixels[static_cast<size_t>(py) * static_cast<size_t>(dim) +
+                           static_cast<size_t>(px)] =
+                        (pab << 24) | (prb << 16) | (pgb << 8) | pbb;
+                }
+            }
+        }
+
+        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f,
+            96.0f);
+        ComPtr<ID2D1Bitmap1> created;
+        if (SUCCEEDED(dc->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT32>(dim), static_cast<UINT32>(dim)),
+                pixels.data(),
+                static_cast<UINT32>(dim * 4),
+                &props,
+                &created)) &&
+            created != nullptr) {
+            std::unique_lock lock(cache_mutex_);
+            for (const auto& e : corner_disk_cache_) {
+                if (e.r_px == static_cast<uint32_t>(r_px) && e.premul_bgra == premul_key) {
+                    bmp = e.bitmap;
+                    break;
+                }
+            }
+            if (!bmp) {
+                if (corner_disk_cache_.size() >= kMaxCachedCornerDisks) {
+                    corner_disk_cache_.erase(corner_disk_cache_.begin());
+                }
+                bmp = created;
+                corner_disk_cache_.push_back(
+                    CornerDiskCacheEntry{static_cast<uint32_t>(r_px), premul_key, std::move(created)});
+            }
+        }
+    }
+
+    if (!bmp) {
+        if (auto* br = GetOrCreateSolidBrush(color)) {
+            dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br);
+        }
+        return;
+    }
+
+    const float r_dip = static_cast<float>(r_px) * inv_s;
+    const float r_src = static_cast<float>(r_px);
+    const float d_src = static_cast<float>(r_px * 2);
+
+    const D2D1_RECT_F s_tl = D2D1::RectF(0.0f, 0.0f, r_src, r_src);
+    const D2D1_RECT_F s_tr = D2D1::RectF(r_src, 0.0f, d_src, r_src);
+    const D2D1_RECT_F s_bl = D2D1::RectF(0.0f, r_src, r_src, d_src);
+    const D2D1_RECT_F s_br = D2D1::RectF(r_src, r_src, d_src, d_src);
+
+    const D2D1_RECT_F d_tl = D2D1::RectF(x0, y0, x0 + r_dip, y0 + r_dip);
+    const D2D1_RECT_F d_tr = D2D1::RectF(x1 - r_dip, y0, x1, y0 + r_dip);
+    const D2D1_RECT_F d_bl = D2D1::RectF(x0, y1 - r_dip, x0 + r_dip, y1);
+    const D2D1_RECT_F d_br = D2D1::RectF(x1 - r_dip, y1 - r_dip, x1, y1);
+
+    dc->DrawBitmap(bmp.Get(), &d_tl, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_tl);
+    dc->DrawBitmap(bmp.Get(), &d_tr, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_tr);
+    dc->DrawBitmap(bmp.Get(), &d_bl, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_bl);
+    dc->DrawBitmap(bmp.Get(), &d_br, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_br);
+
+    if (px_w > r_px * 2 || px_h > r_px * 2) {
+        if (auto* br = GetOrCreateSolidBrush(color)) {
+            const auto prev_aa = dc->GetAntialiasMode();
+            dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            if (px_w > r_px * 2) {
+                dc->FillRectangle(D2D1::RectF(x0 + r_dip, y0, x1 - r_dip, y0 + r_dip), br);
+                dc->FillRectangle(D2D1::RectF(x0 + r_dip, y1 - r_dip, x1 - r_dip, y1), br);
+            }
+            if (px_h > r_px * 2) {
+                dc->FillRectangle(D2D1::RectF(x0, y0 + r_dip, x1, y1 - r_dip), br);
+            }
+            dc->SetAntialiasMode(prev_aa);
+        }
     }
 }
 
