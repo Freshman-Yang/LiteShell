@@ -31,6 +31,7 @@ public:
     using TrayPopupActiveQueryCallback = std::function<bool()>;
     using TrayYieldTickCallback = std::function<void()>;
     using NonTrayInteractionCallback = std::function<void()>;
+    using ActiveSecondaryQueryCallback = std::function<bool()>;
 
     struct PinOpenStateInputs {
         os::TaskbarVisibilityMode visibility_mode = os::TaskbarVisibilityMode::AlwaysVisible;
@@ -80,7 +81,7 @@ public:
     inline static constexpr float kPillHandleCornerRadiusDip = 2.0f;
     inline static constexpr float kShowDesktopSliceWidthDip = 0.0f;
     inline static constexpr float kPrimaryStatusReservedDip = 236.0f;
-    inline static constexpr float kSecondaryStatusReservedDip = 98.0f;
+    inline static constexpr float kSecondaryStatusReservedDip = 188.0f;
     inline static constexpr float kMinAppStripWidthForPinnedTrayDip = 200.0f;
     inline static constexpr float kAbsoluteMinAppStripWidthDip = 52.0f;
     inline static constexpr float kMaxStatusAreaWidthRatio = 0.45f;
@@ -131,6 +132,21 @@ public:
         const os::PrivacyUsageSnapshot& snapshot,
         bool allow_repaint = true);
 
+    // Applies centrally probed system status snapshots (zero redundant OS probes on secondary monitors).
+    void ApplySystemStatusSnapshots(
+        const StatusAreaStripView::SystemStatusSnapshots& snapshots,
+        bool include_ime = false,
+        bool allow_repaint = true);
+    void ApplyAudioSnapshot(
+        const os::AudioEndpointSnapshot& audio,
+        bool allow_repaint = true);
+    void ApplyBatterySnapshot(
+        const os::BatteryStatusSnapshot& battery,
+        bool allow_repaint = true);
+    void ApplyImeSnapshot(
+        const StatusAreaStripView::ImeStateSnapshot& ime,
+        bool allow_repaint = true);
+
     // Toggles visibility of the taskbar unread notification dot.
     void SetShowUnreadNotificationDot(bool show, bool allow_repaint = true);
 
@@ -143,6 +159,7 @@ public:
 
     [[nodiscard]] HMONITOR GetMonitorHandle() const noexcept { return monitor_info_.handle; }
     [[nodiscard]] bool IsPrimaryMonitor() const noexcept { return monitor_info_.is_primary; }
+    [[nodiscard]] bool IsFullscreenRetreated() const noexcept { return is_fullscreen_retreated_; }
     [[nodiscard]] bool IsExpanded() const noexcept { return is_expanded_; }
     [[nodiscard]] int32_t GetExpandedTopScreenY() const noexcept;
     [[nodiscard]] float GetStatusReservedWidthDip() const noexcept;
@@ -181,6 +198,9 @@ public:
     }
     void SetGeometryChangedCallback(GeometryChangedCallback cb) {
         geometry_changed_cb_ = std::move(cb);
+    }
+    void SetActiveSecondaryQueryCallback(ActiveSecondaryQueryCallback cb) {
+        active_secondary_query_cb_ = std::move(cb);
     }
 
     // Returns the right-side notification area rectangle in client physical pixels (for TrayNotifyWnd).
@@ -231,6 +251,7 @@ private:
     TrayPopupActiveQueryCallback tray_popup_active_query_cb_;
     TrayYieldTickCallback tray_yield_tick_cb_;
     NonTrayInteractionCallback non_tray_interaction_cb_;
+    ActiveSecondaryQueryCallback active_secondary_query_cb_;
 
     os::TaskbarVisibilityMode visibility_mode_ = os::TaskbarVisibilityMode::AlwaysVisible;
     bool center_aligned_ = true;

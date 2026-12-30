@@ -774,7 +774,11 @@ void TaskbarWindow::ArmMinuteAlignedClockTimer() noexcept {
 }
 
 void TaskbarWindow::ScheduleDebouncedImeProbes() noexcept {
-    if (!IsValid() || !monitor_info_.is_primary || is_fullscreen_retreated_ || is_display_off_) {
+    if (!IsValid() || !monitor_info_.is_primary || is_display_off_) {
+        return;
+    }
+    if (is_fullscreen_retreated_ &&
+        !(active_secondary_query_cb_ && active_secondary_query_cb_())) {
         return;
     }
     // Two-stage one-shot confirmation (60ms fast response + 180ms laggy-app confirmation);
@@ -971,6 +975,80 @@ void TaskbarWindow::OnPrivacyUsageChanged(
     }
 }
 
+void TaskbarWindow::ApplySystemStatusSnapshots(
+    const StatusAreaStripView::SystemStatusSnapshots& snapshots,
+    bool include_ime,
+    bool allow_repaint) {
+    if (!status_strip_) {
+        return;
+    }
+    status_strip_->ApplySystemStatusSnapshots(
+        snapshots.net,
+        snapshots.audio,
+        &snapshots.battery,
+        /*notify_width_change=*/allow_repaint);
+    if (include_ime) {
+        (void)status_strip_->ApplyImeSnapshot(
+            snapshots.ime,
+            /*notify_width_change=*/allow_repaint);
+    }
+    if (!allow_repaint || !IsValid() || is_fullscreen_retreated_) {
+        return;
+    }
+    if (surface_.HasDirtyRegion()) {
+        RequestCoalescedPaint();
+    }
+}
+
+void TaskbarWindow::ApplyAudioSnapshot(
+    const os::AudioEndpointSnapshot& audio,
+    bool allow_repaint) {
+    if (!status_strip_) {
+        return;
+    }
+    status_strip_->ApplyAudioSnapshot(audio);
+    if (!allow_repaint || !IsValid() || is_fullscreen_retreated_) {
+        return;
+    }
+    if (surface_.HasDirtyRegion()) {
+        RequestCoalescedPaint();
+    }
+}
+
+void TaskbarWindow::ApplyBatterySnapshot(
+    const os::BatteryStatusSnapshot& battery,
+    bool allow_repaint) {
+    if (!status_strip_) {
+        return;
+    }
+    const bool changed = status_strip_->ApplyBatterySnapshot(
+        battery,
+        /*notify_width_change=*/allow_repaint);
+    if (!allow_repaint || !changed || !IsValid() || is_fullscreen_retreated_) {
+        return;
+    }
+    if (surface_.HasDirtyRegion()) {
+        RequestCoalescedPaint();
+    }
+}
+
+void TaskbarWindow::ApplyImeSnapshot(
+    const StatusAreaStripView::ImeStateSnapshot& ime,
+    bool allow_repaint) {
+    if (!status_strip_) {
+        return;
+    }
+    const bool changed = status_strip_->ApplyImeSnapshot(
+        ime,
+        /*notify_width_change=*/allow_repaint);
+    if (!allow_repaint || !changed || !IsValid() || is_fullscreen_retreated_) {
+        return;
+    }
+    if (surface_.HasDirtyRegion()) {
+        RequestCoalescedPaint();
+    }
+}
+
 void TaskbarWindow::SetShowUnreadNotificationDot(bool show, bool allow_repaint) {
     if (!status_strip_) {
         return;
@@ -1039,8 +1117,10 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
             is_mouse_inside_ = false;
             widget_host_.GetAnimations().CancelByOwnerTag(kTaskbarExpandAnimTag, false);
             ::KillTimer(GetHwnd(), kTimerIdClockMinuteAlign);
-            ::KillTimer(GetHwnd(), kTimerIdImeProbeStage1);
-            ::KillTimer(GetHwnd(), kTimerIdImeProbeStage2);
+            if (!(active_secondary_query_cb_ && active_secondary_query_cb_())) {
+                ::KillTimer(GetHwnd(), kTimerIdImeProbeStage1);
+                ::KillTimer(GetHwnd(), kTimerIdImeProbeStage2);
+            }
             if (tray_z_order_yielded_ || tray_yield_timer_running_) {
                 if (non_tray_interaction_cb_) {
                     non_tray_interaction_cb_();
@@ -1121,8 +1201,12 @@ void TaskbarWindow::OnAutoHideEdgePollTick() {
                 SetZOrder(HWND_TOPMOST);
             }
             is_mouse_inside_ = true;
-            if (monitor_info_.is_primary && status_strip_) {
-                (void)status_strip_->RefreshImeState();
+            if (status_strip_) {
+                if (monitor_info_.is_primary) {
+                    (void)status_strip_->RefreshImeState();
+                } else {
+                    status_strip_->RequestImeProbe(/*immediate=*/true);
+                }
             }
             ExpandTaskbarOverlay();
         }
@@ -1647,7 +1731,7 @@ void TaskbarWindow::PaintBuiltInStatusFallback(const ui::PaintContext& ctx) {
         }
     }
 
-    if (monitor_info_.is_primary) {
+    {
         const float icon_size = 15.5f;
         const float cell_w = is_compact ? 20.0f : 22.0f;
         const float icon_gap = is_compact ? 5.0f : 6.0f;
@@ -1878,8 +1962,12 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
         }
         if (!is_mouse_inside_) {
             is_mouse_inside_ = true;
-            if (monitor_info_.is_primary && status_strip_) {
-                (void)status_strip_->RefreshImeState();
+            if (status_strip_) {
+                if (monitor_info_.is_primary) {
+                    (void)status_strip_->RefreshImeState();
+                } else {
+                    status_strip_->RequestImeProbe(/*immediate=*/true);
+                }
             }
             if (!is_expanded_) {
                 ExpandTaskbarOverlay();

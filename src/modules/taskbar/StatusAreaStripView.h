@@ -52,6 +52,31 @@ public:
     using TrayPopupActiveQueryCallback = std::function<bool()>;
     using TrayPopupBeforeClickCallback = std::function<void(uint64_t click_tick_ms)>;
 
+    enum class ImeSlotMode : uint8_t {
+        Hidden = 0,
+        ChineseIme,
+        EnglishKeyboard,
+    };
+
+    struct ImeStateSnapshot {
+        ImeSlotMode mode = ImeSlotMode::Hidden;
+        bool is_chinese = false;
+
+        [[nodiscard]] bool operator==(const ImeStateSnapshot&) const noexcept = default;
+    };
+
+    struct SystemStatusSnapshots {
+        os::RadioNetworkSnapshot net{};
+        os::AudioEndpointSnapshot audio{};
+        os::BatteryStatusSnapshot battery{};
+        ImeStateSnapshot ime{};
+    };
+
+    using ImeStateChangedCallback = std::function<void(const ImeStateSnapshot&)>;
+    using BatteryStateChangedCallback = std::function<void(const os::BatteryStatusSnapshot&)>;
+    using ImeProbeRequestedCallback =
+        std::function<void(bool immediate, std::optional<ImeStateSnapshot> optimistic_snapshot)>;
+
     enum class ClockDateFormat : uint8_t {
         YyyyMmDdSlash = 0, // "yyyy/MM/dd"
         YyyyMmDdDash,      // "yyyy-MM-dd"
@@ -159,7 +184,22 @@ public:
 
     void SetMonitor(HMONITOR monitor, bool is_primary_monitor) noexcept {
         monitor_ = monitor;
-        is_primary_monitor_ = is_primary_monitor;
+        if (is_primary_monitor_ != is_primary_monitor) {
+            is_primary_monitor_ = is_primary_monitor;
+            if (!is_primary_monitor_) {
+                show_touch_keyboard_button_ = false;
+                pinned_tray_entries_.clear();
+                pinned_tray_rects_dip_.clear();
+                external_tray_drag_active_ = false;
+                chevron_expanded_ = false;
+                if (hovered_zone_ == HitZone::Chevron ||
+                    hovered_zone_ == HitZone::PinnedTrayIcon ||
+                    hovered_zone_ == HitZone::TouchKeyboard) {
+                    hovered_zone_ = HitZone::None;
+                    hovered_tray_index_.reset();
+                }
+            }
+        }
         RecalculateSlotRects();
     }
 
@@ -245,6 +285,41 @@ public:
     void SetTrayPopupBeforeClickCallback(TrayPopupBeforeClickCallback cb) {
         tray_popup_before_click_cb_ = std::move(cb);
     }
+
+    void SetImeStateChangedCallback(ImeStateChangedCallback cb) {
+        ime_state_changed_cb_ = std::move(cb);
+    }
+
+    void SetBatteryStateChangedCallback(BatteryStateChangedCallback cb) {
+        battery_state_changed_cb_ = std::move(cb);
+    }
+
+    void SetImeProbeRequestedCallback(ImeProbeRequestedCallback cb) {
+        ime_probe_requested_cb_ = std::move(cb);
+    }
+
+    void RequestImeProbe(bool immediate = false) const {
+        if (ime_probe_requested_cb_) {
+            ime_probe_requested_cb_(immediate, std::nullopt);
+        }
+    }
+
+    [[nodiscard]] ImeStateSnapshot GetImeSnapshot() const noexcept {
+        return ImeStateSnapshot{ime_slot_mode_, ime_is_chinese_};
+    }
+
+    void ApplySystemStatusSnapshots(
+        const os::RadioNetworkSnapshot& net,
+        const os::AudioEndpointSnapshot& audio,
+        const os::BatteryStatusSnapshot* battery = nullptr,
+        bool notify_width_change = true);
+    void ApplyAudioSnapshot(const os::AudioEndpointSnapshot& audio);
+    bool ApplyBatterySnapshot(
+        const os::BatteryStatusSnapshot& battery,
+        bool notify_width_change = true) noexcept;
+    bool ApplyImeSnapshot(
+        const ImeStateSnapshot& snapshot,
+        bool notify_width_change = true) noexcept;
 
     [[nodiscard]] RectI GetChevronScreenRect() const noexcept;
     [[nodiscard]] RectI GetSystemPillScreenRect() const noexcept;
@@ -360,12 +435,6 @@ private:
         Network,
         Volume,
         Battery,
-    };
-
-    enum class ImeSlotMode : uint8_t {
-        Hidden = 0,
-        ChineseIme,
-        EnglishKeyboard,
     };
 
     [[nodiscard]] float GetImeSlotWidthDip(bool is_compact) const noexcept;
@@ -528,6 +597,9 @@ private:
     PinnedTrayInvokeCallback pinned_tray_invoke_cb_;
     TrayPopupActiveQueryCallback tray_popup_active_query_cb_;
     TrayPopupBeforeClickCallback tray_popup_before_click_cb_;
+    ImeStateChangedCallback ime_state_changed_cb_;
+    BatteryStateChangedCallback battery_state_changed_cb_;
+    ImeProbeRequestedCallback ime_probe_requested_cb_;
 };
 
 } // namespace liteshell::modules::taskbar

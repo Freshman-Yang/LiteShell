@@ -155,10 +155,10 @@ public:
             for (auto& [mon, window] : taskbar_windows_) {
                 if (window) {
                     window->RefreshAppGroups();
-                    if (window->GetStatusAreaStrip()) {
-                        (void)window->GetStatusAreaStrip()->RefreshImeState();
-                    }
                 }
+            }
+            if (primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
+                (void)primary_taskbar_->GetStatusAreaStrip()->RefreshImeState();
             }
             thumbnail_peek_flyout_.OnTrackedWindowsChanged();
             alt_tab_switcher_.OnTrackedWindowsChanged();
@@ -980,7 +980,50 @@ private:
                     context_menus_.ShowStatusAreaMenu(mapped, anchor_rect, screen_pt, mon);
                 });
 
+            status_strip->SetImeProbeRequestedCallback(
+                [this](
+                    bool immediate,
+                    std::optional<taskbar::StatusAreaStripView::ImeStateSnapshot> optimistic_snapshot) {
+                    if (shutting_down_ || !primary_taskbar_) {
+                        return;
+                    }
+                    if (optimistic_snapshot.has_value()) {
+                        primary_taskbar_->ApplyImeSnapshot(
+                            *optimistic_snapshot,
+                            /*allow_repaint=*/true);
+                        BroadcastImeSnapshotToSecondaryTaskbars(*optimistic_snapshot);
+                    }
+                    if (immediate) {
+                        if (auto* primary_strip = primary_taskbar_->GetStatusAreaStrip()) {
+                            (void)primary_strip->RefreshImeState();
+                        }
+                    } else {
+                        primary_taskbar_->ScheduleDebouncedImeProbes();
+                    }
+                });
+
             if (window->IsPrimaryMonitor()) {
+                window->SetActiveSecondaryQueryCallback([this]() -> bool {
+                    if (shutting_down_) {
+                        return false;
+                    }
+                    for (const auto& [mon, tb] : taskbar_windows_) {
+                        (void)mon;
+                        if (tb && tb->IsValid() && !tb->IsPrimaryMonitor() &&
+                            !tb->IsFullscreenRetreated()) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+                status_strip->SetImeStateChangedCallback(
+                    [this](const taskbar::StatusAreaStripView::ImeStateSnapshot& snap) {
+                        BroadcastImeSnapshotToSecondaryTaskbars(snap);
+                    });
+                status_strip->SetBatteryStateChangedCallback(
+                    [this](const os::BatteryStatusSnapshot& bat) {
+                        BroadcastBatterySnapshotToSecondaryTaskbars(bat);
+                    });
                 status_strip->SetPinnedTrayStateStore(&pinned_tray_store_);
                 status_strip->SetPinnedTrayInvokeCallback(
                     [this](
@@ -1062,12 +1105,113 @@ private:
                     }
                 });
             } else {
+                status_strip->SetImeStateChangedCallback(nullptr);
+                status_strip->SetBatteryStateChangedCallback(nullptr);
                 status_strip->SetPinnedTrayStateStore(nullptr);
                 status_strip->SetPinnedTrayInvokeCallback(nullptr);
                 status_strip->SetTrayPopupActiveQueryCallback(nullptr);
                 status_strip->SetTrayPopupBeforeClickCallback(nullptr);
                 status_strip->SetPinnedTrayDragCallbacks(nullptr, nullptr);
                 window->SetGeometryChangedCallback(nullptr);
+            }
+        }
+    }
+
+    [[nodiscard]] taskbar::StatusAreaStripView::SystemStatusSnapshots QuerySystemStatusSnapshotsOnce(
+        bool refresh_primary_ime) {
+        taskbar::StatusAreaStripView::SystemStatusSnapshots snaps{};
+        if (ctx_.radioService) {
+            snaps.net = ctx_.radioService->GetSnapshot();
+        }
+        if (ctx_.audioService) {
+            snaps.audio = ctx_.audioService->GetSnapshot();
+        } else {
+            snaps.audio.has_available_endpoint = true;
+            snaps.audio.volume_percent = 50;
+            snaps.audio.is_muted = false;
+        }
+        snaps.battery = os::PowerAndSession::QueryBatteryStatus();
+        if (primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
+            if (refresh_primary_ime) {
+                (void)primary_taskbar_->GetStatusAreaStrip()->RefreshImeState();
+            }
+            snaps.ime = primary_taskbar_->GetStatusAreaStrip()->GetImeSnapshot();
+        }
+        return snaps;
+    }
+
+    void BroadcastSystemStatusSnapshotsToAllTaskbars(
+        bool refresh_primary_ime,
+        bool include_ime = false,
+        bool allow_repaint = true) {
+        if (shutting_down_) {
+            return;
+        }
+        const auto snaps = QuerySystemStatusSnapshotsOnce(refresh_primary_ime);
+        for (auto& [mon, window] : taskbar_windows_) {
+            if (window && window->IsValid()) {
+                window->ApplySystemStatusSnapshots(snaps, include_ime, allow_repaint);
+            }
+        }
+    }
+
+    void BroadcastAudioSnapshotToAllTaskbars() {
+        if (shutting_down_) {
+            return;
+        }
+        os::AudioEndpointSnapshot audio{};
+        if (ctx_.audioService) {
+            audio = ctx_.audioService->GetSnapshot();
+        } else {
+            audio.has_available_endpoint = true;
+            audio.volume_percent = 50;
+            audio.is_muted = false;
+        }
+        for (auto& [mon, window] : taskbar_windows_) {
+            if (window && window->IsValid()) {
+                window->ApplyAudioSnapshot(audio);
+            }
+        }
+    }
+
+    void BroadcastImeSnapshotToSecondaryTaskbars(
+        const taskbar::StatusAreaStripView::ImeStateSnapshot& snap) {
+        if (shutting_down_) {
+            return;
+        }
+        for (auto& [mon, window] : taskbar_windows_) {
+            if (window && window->IsValid() && window.get() != primary_taskbar_) {
+                window->ApplyImeSnapshot(snap);
+            }
+        }
+    }
+
+    void BroadcastBatterySnapshotToSecondaryTaskbars(
+        const os::BatteryStatusSnapshot& bat) {
+        if (shutting_down_) {
+            return;
+        }
+        for (auto& [mon, window] : taskbar_windows_) {
+            if (window && window->IsValid() && window.get() != primary_taskbar_) {
+                window->ApplyBatterySnapshot(bat);
+            }
+        }
+    }
+
+    void SyncInitialSystemStatusToAllTaskbars() {
+        if (shutting_down_) {
+            return;
+        }
+        BroadcastSystemStatusSnapshotsToAllTaskbars(
+            /*refresh_primary_ime=*/true,
+            /*include_ime=*/true,
+            /*allow_repaint=*/true);
+        if (ctx_.privacyService != nullptr) {
+            const auto privacy_snap = ctx_.privacyService->GetUsageSnapshot();
+            for (auto& [mon, window] : taskbar_windows_) {
+                if (window && window->IsValid()) {
+                    window->OnPrivacyUsageChanged(privacy_snap, /*allow_repaint=*/true);
+                }
             }
         }
     }
@@ -1099,27 +1243,22 @@ private:
                 for (auto& [mon, window] : taskbar_windows_) {
                     if (window) {
                         window->OnFlyoutVisibilityChanged(ev);
-                        if (window->GetStatusAreaStrip()) {
-                            window->GetStatusAreaStrip()->RefreshStatusSnapshots();
-                        }
                     }
                 }
+                BroadcastSystemStatusSnapshotsToAllTaskbars(/*refresh_primary_ime=*/true);
             });
 
         mini_osd_sub_ = ctx_.eventBus->SubscribeScoped<events::ShowMiniOsdEvent>(
             [this](const events::ShowMiniOsdEvent& ev) {
-                if ((ev.kind == events::MiniOsdKind::Volume ||
-                     ev.kind == events::MiniOsdKind::Muted) &&
-                    primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
-                    primary_taskbar_->GetStatusAreaStrip()->RefreshStatusSnapshots();
+                if (ev.kind == events::MiniOsdKind::Volume ||
+                    ev.kind == events::MiniOsdKind::Muted) {
+                    BroadcastAudioSnapshotToAllTaskbars();
                 }
             });
 
         system_status_sub_ = ctx_.eventBus->SubscribeScoped<events::SystemStatusChangedEvent>(
             [this](const events::SystemStatusChangedEvent&) {
-                if (primary_taskbar_ && primary_taskbar_->GetStatusAreaStrip()) {
-                    primary_taskbar_->GetStatusAreaStrip()->RefreshStatusSnapshots();
-                }
+                BroadcastSystemStatusSnapshotsToAllTaskbars(/*refresh_primary_ime=*/false);
                 for (auto& [mon, window] : taskbar_windows_) {
                     if (window) {
                         window->SyncFrameTimerForPowerState();
@@ -1148,8 +1287,10 @@ private:
                     return;
                 }
                 const auto snap = ctx_.privacyService->GetUsageSnapshot();
-                if (primary_taskbar_) {
-                    primary_taskbar_->OnPrivacyUsageChanged(snap);
+                for (auto& [mon, window] : taskbar_windows_) {
+                    if (window && window->IsValid()) {
+                        window->OnPrivacyUsageChanged(snap);
+                    }
                 }
             });
 
@@ -1309,10 +1450,6 @@ private:
                 ConfigureTaskbarWindowCallbacks(it->second.get());
                 if (mon.is_primary) {
                     primary_taskbar_ = it->second.get();
-                    if (ctx_.privacyService != nullptr) {
-                        it->second->OnPrivacyUsageChanged(
-                            ctx_.privacyService->GetUsageSnapshot(), /*allow_repaint=*/true);
-                    }
                 }
                 continue;
             }
@@ -1334,10 +1471,6 @@ private:
                     notif_total_count_);
                 if (mon.is_primary) {
                     primary_taskbar_ = window.get();
-                    if (ctx_.privacyService != nullptr) {
-                        window->OnPrivacyUsageChanged(
-                            ctx_.privacyService->GetUsageSnapshot(), /*allow_repaint=*/true);
-                    }
                 }
                 taskbar_windows_[mon.handle] = std::move(window);
             }
@@ -1347,6 +1480,7 @@ private:
             tray_parser_.UpdateAnchorBounds(primary_taskbar_->GetNotificationAreaClientRectPx());
         }
         SyncPinnedTrayIconsToPrimaryTaskbar();
+        SyncInitialSystemStatusToAllTaskbars();
     }
 
     void SyncTouchKeyboardButtonVisibility() noexcept {

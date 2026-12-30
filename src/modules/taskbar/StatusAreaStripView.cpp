@@ -313,11 +313,11 @@ void StatusAreaStripView::Initialize(
     if (is_primary_monitor_) {
         SuppressSystemFloatingLanguageBar();
         show_touch_keyboard_button_ = ime_compat::IsTabletPosture();
+        RefreshStatusSnapshots();
     } else {
         show_touch_keyboard_button_ = false;
     }
 
-    RefreshStatusSnapshots();
     RecomputeClockWidthDip();
     (void)RefreshClockText(false);
     RecalculateSlotRects();
@@ -417,7 +417,7 @@ StatusAreaStripView::NotificationIndicatorUpdateResult StatusAreaStripView::SetN
     const bool new_has_dot = ShouldShowUnreadNotificationDot();
     const bool dnd_changed = (prev_dnd != notification_dnd_active_);
     const bool dot_changed = (prev_has_dot != new_has_dot);
-    res.width_changed = is_primary_monitor_ && dnd_changed;
+    res.width_changed = dnd_changed;
     res.visual_changed = res.width_changed || dot_changed;
 
     if (res.width_changed) {
@@ -434,7 +434,7 @@ StatusAreaStripView::NotificationIndicatorUpdateResult StatusAreaStripView::SetN
 }
 
 float StatusAreaStripView::GetDndSlotWidthDip(bool is_compact) const noexcept {
-    if (!is_primary_monitor_ || !notification_dnd_active_) {
+    if (!notification_dnd_active_) {
         return 0.0f;
     }
     return is_compact ? kCompactDndIndicatorWidthDip : kDndIndicatorWidthDip;
@@ -481,7 +481,7 @@ bool StatusAreaStripView::SetPrivacyUsageSnapshot(
     clear_stale_interaction(HitZone::PrivacyCamera, new_cam);
 
     const bool width_changed =
-        is_primary_monitor_ && (prev_loc != new_loc || prev_mic != new_mic || prev_cam != new_cam);
+        (prev_loc != new_loc || prev_mic != new_mic || prev_cam != new_cam);
 
     if (width_changed) {
         RecalculateSlotRects();
@@ -496,9 +496,6 @@ bool StatusAreaStripView::SetPrivacyUsageSnapshot(
 }
 
 float StatusAreaStripView::GetPrivacyClusterWidthDip(bool is_compact) const noexcept {
-    if (!is_primary_monitor_) {
-        return 0.0f;
-    }
     int active_count = 0;
     for (size_t i = 0; i < os::PrivacyUsageSnapshot::kCapCount; ++i) {
         if (!privacy_usage_snapshot_.active_apps[i].empty()) {
@@ -1157,30 +1154,157 @@ void StatusAreaStripView::RefreshStatusSnapshots() {
     }
 }
 
+void StatusAreaStripView::ApplySystemStatusSnapshots(
+    const os::RadioNetworkSnapshot& net,
+    const os::AudioEndpointSnapshot& audio,
+    const os::BatteryStatusSnapshot* battery,
+    bool notify_width_change) {
+    const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
+    const float prev_pref_w = GetPreferredWidthDip();
+    const auto prev_net_glyph = ResolveNetworkGlyph();
+    const auto prev_vol_glyph = ResolveVolumeGlyph();
+    const bool prev_mic_muted =
+        audio_snapshot_.has_capture_endpoint && audio_snapshot_.is_mic_muted;
+    const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
+
+    net_snapshot_ = net;
+    audio_snapshot_ = audio;
+    if (battery != nullptr) {
+        battery_snapshot_ = *battery;
+    }
+
+    const bool bat_changed = (battery != nullptr) && (battery_snapshot_ != prev_bat);
+    const bool bat_presence_changed =
+        (battery != nullptr) && (battery_snapshot_.has_battery != prev_bat.has_battery);
+    if (bat_presence_changed) {
+        RecalculateSlotRects();
+    }
+
+    const bool width_changed =
+        bat_presence_changed ||
+        (std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
+         std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f);
+    if (width_changed) {
+        Invalidate();
+        if (notify_width_change && preferred_width_changed_cb_) {
+            preferred_width_changed_cb_();
+        }
+        return;
+    }
+
+    const bool cur_mic_muted =
+        audio_snapshot_.has_capture_endpoint && audio_snapshot_.is_mic_muted;
+    if ((cur_mic_muted != prev_mic_muted) &&
+        privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Microphone)) {
+        InvalidateZone(HitZone::PrivacyMicrophone);
+    }
+    if (ResolveNetworkGlyph() != prev_net_glyph) {
+        InvalidateLocalRect(net_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : net_icon_rect_dip_);
+    }
+    if (ResolveVolumeGlyph() != prev_vol_glyph) {
+        InvalidateLocalRect(vol_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : vol_icon_rect_dip_);
+    }
+    if (bat_changed) {
+        InvalidateLocalRect(bat_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : bat_icon_rect_dip_);
+    }
+}
+
+void StatusAreaStripView::ApplyAudioSnapshot(const os::AudioEndpointSnapshot& audio) {
+    const auto prev_vol_glyph = ResolveVolumeGlyph();
+    const bool prev_mic_muted =
+        audio_snapshot_.has_capture_endpoint && audio_snapshot_.is_mic_muted;
+
+    audio_snapshot_ = audio;
+
+    const bool cur_mic_muted =
+        audio_snapshot_.has_capture_endpoint && audio_snapshot_.is_mic_muted;
+    if ((cur_mic_muted != prev_mic_muted) &&
+        privacy_usage_snapshot_.IsActive(os::PrivacyCapability::Microphone)) {
+        InvalidateZone(HitZone::PrivacyMicrophone);
+    }
+    if (ResolveVolumeGlyph() != prev_vol_glyph) {
+        InvalidateLocalRect(vol_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : vol_icon_rect_dip_);
+    }
+}
+
+bool StatusAreaStripView::ApplyBatterySnapshot(
+    const os::BatteryStatusSnapshot& battery,
+    bool notify_width_change) noexcept {
+    const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
+    battery_snapshot_ = battery;
+    const bool presence_changed = (battery_snapshot_.has_battery != prev_bat.has_battery);
+    if (presence_changed) {
+        RecalculateSlotRects();
+        Invalidate();
+        if (notify_width_change && preferred_width_changed_cb_) {
+            preferred_width_changed_cb_();
+            return true;
+        }
+        return true;
+    }
+    if (battery_snapshot_ != prev_bat) {
+        InvalidateLocalRect(
+            bat_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : bat_icon_rect_dip_);
+        return true;
+    }
+    return false;
+}
+
+bool StatusAreaStripView::ApplyImeSnapshot(
+    const ImeStateSnapshot& snapshot,
+    bool notify_width_change) noexcept {
+    const ImeSlotMode prev_mode = ime_slot_mode_;
+    const bool prev_state = ime_is_chinese_;
+    const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
+    const float prev_pref_w = GetPreferredWidthDip();
+
+    ime_slot_mode_ = snapshot.mode;
+    ime_is_chinese_ = snapshot.is_chinese;
+
+    const bool mode_changed = (ime_slot_mode_ != prev_mode);
+    const bool visual_changed = mode_changed || (ime_is_chinese_ != prev_state);
+
+    if (mode_changed) {
+        if (ime_slot_mode_ == ImeSlotMode::Hidden && hovered_zone_ == HitZone::ImeIndicator) {
+            hovered_zone_ = HitZone::None;
+            if (hover_tooltip_cb_) {
+                hover_tooltip_cb_({});
+            }
+        }
+        RecalculateSlotRects();
+        Invalidate();
+        if (notify_width_change &&
+            (std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
+             std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) &&
+            preferred_width_changed_cb_) {
+            preferred_width_changed_cb_();
+            return true;
+        }
+        return true;
+    }
+
+    if (visual_changed) {
+        if (ime_rect_dip_.IsEmpty()) {
+            Invalidate();
+        } else {
+            InvalidateLocalRect(ime_rect_dip_);
+        }
+        return true;
+    }
+    return false;
+}
+
 bool StatusAreaStripView::RefreshBatteryState() noexcept {
     if (!is_primary_monitor_) {
         return false;
     }
 
-    const os::BatteryStatusSnapshot prev_bat = battery_snapshot_;
-    battery_snapshot_ = os::PowerAndSession::QueryBatteryStatus();
-    const bool presence_changed = (battery_snapshot_.has_battery != prev_bat.has_battery);
-    if (presence_changed) {
-        RecalculateSlotRects();
-        if (preferred_width_changed_cb_) {
-            preferred_width_changed_cb_();
-        }
+    const os::BatteryStatusSnapshot next_bat = os::PowerAndSession::QueryBatteryStatus();
+    const bool changed = ApplyBatterySnapshot(next_bat, /*notify_width_change=*/true);
+    if (changed && battery_state_changed_cb_) {
+        battery_state_changed_cb_(battery_snapshot_);
     }
-    if (battery_snapshot_ != prev_bat) {
-        if (presence_changed) {
-            Invalidate();
-        } else {
-            InvalidateLocalRect(
-                bat_icon_rect_dip_.IsEmpty() ? system_pill_rect_dip_ : bat_icon_rect_dip_);
-        }
-        return true;
-    }
-    return false;
+    return changed;
 }
 
 bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
@@ -1315,6 +1439,9 @@ bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
             Invalidate();
         } else {
             InvalidateLocalRect(ime_rect_dip_);
+        }
+        if (ime_state_changed_cb_) {
+            ime_state_changed_cb_(GetImeSnapshot());
         }
         return true;
     }
@@ -1581,10 +1708,6 @@ float StatusAreaStripView::GetBaseWidthWithoutPinnedTrayDip() const noexcept {
     const float trailing_pad = compact ? kCompactTrailingMarginDip : kTrailingMarginDip;
     const float clock_w = compact ? kClockWidthCompactDip : full_clock_width_dip_;
 
-    if (!is_primary_monitor_) {
-        return leading_pad + clock_w + trailing_pad;
-    }
-
     const int icon_count = battery_snapshot_.has_battery ? 3 : 2;
     const float pill_pad_x = compact ? kCompactSystemPillPadXDip : kSystemPillPadXDip;
     const float pill_cell_w = compact ? kCompactSystemPillIconCellDip : kSystemPillIconCellDip;
@@ -1608,12 +1731,11 @@ float StatusAreaStripView::GetBaseWidthWithoutPinnedTrayDip() const noexcept {
         (battery_snapshot_.has_battery ? bat_cell_w : 0.0f) +
         static_cast<float>(icon_count - 1) * pill_icon_gap;
 
-    if (compact) {
-        // Half-hidden mode: compact right cluster [Privacy?] [DND?] [TouchKbd?] [IME?] [SystemPill] [HH:mm] without tray icons or chevron
-        return leading_pad + privacy_cluster_w + dnd_cluster_w + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
-    }
+    // Tray overflow chevron is strictly primary-monitor + full-height only.
+    const float chevron_cluster_w =
+        (is_primary_monitor_ && !compact) ? (kChevronWidthDip + gap) : 0.0f;
 
-    return leading_pad + kChevronWidthDip + gap +
+    return leading_pad + chevron_cluster_w +
            privacy_cluster_w + dnd_cluster_w + touch_kbd_cluster_w + ime_cluster_w + pill_w + gap + clock_w + trailing_pad;
 }
 
@@ -1672,23 +1794,7 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         }
     }
 
-    if (!is_primary_monitor_) {
-        system_pill_rect_dip_ = {};
-        net_icon_rect_dip_ = {};
-        vol_icon_rect_dip_ = {};
-        bat_icon_rect_dip_ = {};
-        ime_rect_dip_ = {};
-        dnd_rect_dip_ = {};
-        touch_kbd_rect_dip_ = {};
-        privacy_rects_dip_.fill({});
-        pinned_tray_strip_rect_dip_ = {};
-        pinned_tray_rects_dip_.clear();
-        chevron_rect_dip_ = {};
-        chevron_anchor_rect_dip_ = {};
-        return;
-    }
-
-    // 3. System Status Pill (Wi-Fi + Volume + optional Battery)
+    // 3. System Status Pill (Wi-Fi + Volume + optional Battery) — shown on all monitors
     const int icon_count = battery_snapshot_.has_battery ? 3 : 2;
     const float pill_pad_x = is_compact ? kCompactSystemPillPadXDip : kSystemPillPadXDip;
     const float pill_cell_w = is_compact ? kCompactSystemPillIconCellDip : kSystemPillIconCellDip;
@@ -1792,9 +1898,9 @@ void StatusAreaStripView::RecalculateSlotRects() noexcept {
         tray_right = (std::max)(0.0f, tray_right - gap);
     }
 
-    // 5. Inline Pinned Tray Icons & 6. Tray Overflow Chevron ('^') — hidden in half-hidden mode
+    // 5. Inline Pinned Tray Icons & 6. Tray Overflow Chevron ('^') — primary monitor + full-height only
     pinned_tray_rects_dip_.clear();
-    if (is_compact) {
+    if (!is_primary_monitor_ || is_compact) {
         pinned_tray_strip_rect_dip_ = {};
         chevron_rect_dip_ = {};
         chevron_anchor_rect_dip_ = {};
@@ -1939,70 +2045,68 @@ StatusAreaStripView::HitZone StatusAreaStripView::HitTestZone(
         local_pos_dip.x <= (show_desktop_rect_dip_.IsEmpty() ? local.Width() : clock_rect_dip_.right)) {
         return HitZone::ClockBox;
     }
-    if (is_primary_monitor_) {
-        if (!system_pill_rect_dip_.IsEmpty() &&
-            local_pos_dip.x >= system_pill_rect_dip_.left &&
-            local_pos_dip.x <= system_pill_rect_dip_.right) {
-            if (out_pill_sub) {
-                const float mid_net_vol =
-                    (net_icon_rect_dip_.right + vol_icon_rect_dip_.left) * 0.5f;
-                if (local_pos_dip.x <= mid_net_vol) {
-                    *out_pill_sub = PillSubZone::Network;
-                } else if (battery_snapshot_.has_battery && !bat_icon_rect_dip_.IsEmpty()) {
-                    const float mid_vol_bat =
-                        (vol_icon_rect_dip_.right + bat_icon_rect_dip_.left) * 0.5f;
-                    *out_pill_sub = (local_pos_dip.x <= mid_vol_bat)
-                                        ? PillSubZone::Volume
-                                        : PillSubZone::Battery;
-                } else {
-                    *out_pill_sub = PillSubZone::Volume;
+    if (!system_pill_rect_dip_.IsEmpty() &&
+        local_pos_dip.x >= system_pill_rect_dip_.left &&
+        local_pos_dip.x <= system_pill_rect_dip_.right) {
+        if (out_pill_sub) {
+            const float mid_net_vol =
+                (net_icon_rect_dip_.right + vol_icon_rect_dip_.left) * 0.5f;
+            if (local_pos_dip.x <= mid_net_vol) {
+                *out_pill_sub = PillSubZone::Network;
+            } else if (battery_snapshot_.has_battery && !bat_icon_rect_dip_.IsEmpty()) {
+                const float mid_vol_bat =
+                    (vol_icon_rect_dip_.right + bat_icon_rect_dip_.left) * 0.5f;
+                *out_pill_sub = (local_pos_dip.x <= mid_vol_bat)
+                                    ? PillSubZone::Volume
+                                    : PillSubZone::Battery;
+            } else {
+                *out_pill_sub = PillSubZone::Volume;
+            }
+        }
+        return HitZone::SystemPill;
+    }
+    if (!ime_rect_dip_.IsEmpty() &&
+        local_pos_dip.x >= ime_rect_dip_.left &&
+        local_pos_dip.x <= ime_rect_dip_.right) {
+        return HitZone::ImeIndicator;
+    }
+    if (!dnd_rect_dip_.IsEmpty() &&
+        local_pos_dip.x >= dnd_rect_dip_.left &&
+        local_pos_dip.x <= dnd_rect_dip_.right) {
+        return HitZone::DndIndicator;
+    }
+    if (!touch_kbd_rect_dip_.IsEmpty() &&
+        local_pos_dip.x >= touch_kbd_rect_dip_.left &&
+        local_pos_dip.x <= touch_kbd_rect_dip_.right) {
+        return HitZone::TouchKeyboard;
+    }
+    if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Microphone)];
+        !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
+        return HitZone::PrivacyMicrophone;
+    }
+    if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Camera)];
+        !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
+        return HitZone::PrivacyCamera;
+    }
+    if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Location)];
+        !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
+        return HitZone::PrivacyLocation;
+    }
+    const bool is_compact = is_half_hidden_mode_ || (local.Height() <= 30.0f);
+    if (is_primary_monitor_ && !is_compact) {
+        for (size_t i = 0; i < pinned_tray_rects_dip_.size(); ++i) {
+            if (local_pos_dip.x >= pinned_tray_rects_dip_[i].left &&
+                local_pos_dip.x <= pinned_tray_rects_dip_[i].right) {
+                if (out_tray_index) {
+                    *out_tray_index = i;
                 }
+                return HitZone::PinnedTrayIcon;
             }
-            return HitZone::SystemPill;
         }
-        if (!ime_rect_dip_.IsEmpty() &&
-            local_pos_dip.x >= ime_rect_dip_.left &&
-            local_pos_dip.x <= ime_rect_dip_.right) {
-            return HitZone::ImeIndicator;
-        }
-        if (!dnd_rect_dip_.IsEmpty() &&
-            local_pos_dip.x >= dnd_rect_dip_.left &&
-            local_pos_dip.x <= dnd_rect_dip_.right) {
-            return HitZone::DndIndicator;
-        }
-        if (!touch_kbd_rect_dip_.IsEmpty() &&
-            local_pos_dip.x >= touch_kbd_rect_dip_.left &&
-            local_pos_dip.x <= touch_kbd_rect_dip_.right) {
-            return HitZone::TouchKeyboard;
-        }
-        if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Microphone)];
-            !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
-            return HitZone::PrivacyMicrophone;
-        }
-        if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Camera)];
-            !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
-            return HitZone::PrivacyCamera;
-        }
-        if (const auto& r = privacy_rects_dip_[static_cast<size_t>(os::PrivacyCapability::Location)];
-            !r.IsEmpty() && local_pos_dip.x >= r.left && local_pos_dip.x <= r.right) {
-            return HitZone::PrivacyLocation;
-        }
-        const bool is_compact = is_half_hidden_mode_ || (local.Height() <= 30.0f);
-        if (!is_compact) {
-            for (size_t i = 0; i < pinned_tray_rects_dip_.size(); ++i) {
-                if (local_pos_dip.x >= pinned_tray_rects_dip_[i].left &&
-                    local_pos_dip.x <= pinned_tray_rects_dip_[i].right) {
-                    if (out_tray_index) {
-                        *out_tray_index = i;
-                    }
-                    return HitZone::PinnedTrayIcon;
-                }
-            }
-            if (!chevron_rect_dip_.IsEmpty() &&
-                local_pos_dip.x >= chevron_rect_dip_.left &&
-                local_pos_dip.x <= chevron_rect_dip_.right) {
-                return HitZone::Chevron;
-            }
+        if (!chevron_rect_dip_.IsEmpty() &&
+            local_pos_dip.x >= chevron_rect_dip_.left &&
+            local_pos_dip.x <= chevron_rect_dip_.right) {
+            return HitZone::Chevron;
         }
     }
     return HitZone::None;
@@ -2597,10 +2701,9 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
         }
     };
 
-    if (is_primary_monitor_) {
-        // 1. Tray Overflow Chevron ('^') & 2. Inline Pinned System Tray Icons — visible only in full-height mode
-        if (!is_compact) {
-            if (!chevron_rect_dip_.IsEmpty() && intersects_clip(chevron_rect_dip_)) {
+    // 1. Tray Overflow Chevron ('^') & 2. Inline Pinned System Tray Icons — primary monitor + full-height only
+    if (is_primary_monitor_ && !is_compact) {
+        if (!chevron_rect_dip_.IsEmpty() && intersects_clip(chevron_rect_dip_)) {
                 draw_hover_plate(
                     chevron_rect_dip_,
                     HitZone::Chevron,
@@ -2844,7 +2947,6 @@ void StatusAreaStripView::OnPaint(const ui::PaintContext& ctx) {
                     ctx.dpi);
             }
         }
-    }
 
     // 5. Clock & Date (Cached TextLayouts; unified inline rendering with dirty-rect partial redraw)
     if (!clock_rect_dip_.IsEmpty() && intersects_clip(clock_rect_dip_)) {
@@ -3639,7 +3741,7 @@ void StatusAreaStripView::OnMouseDoubleClick(ui::MouseEvent& event) {
 }
 
 void StatusAreaStripView::OnMouseWheel(ui::MouseEvent& event) {
-    if (!is_primary_monitor_ || event.is_horizontal_wheel) {
+    if (event.is_horizontal_wheel) {
         return;
     }
 
@@ -3758,15 +3860,24 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
                         60,
                         nullptr);
                 }
-                ime_is_chinese_ = target_chinese;
-                if (host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
-                    ::PostMessageW(
-                        host_hwnd_,
-                        os::InputHookThread::kDefaultImeToggleCandidateMessage,
-                        0,
-                        0);
+                if (is_primary_monitor_) {
+                    ime_is_chinese_ = target_chinese;
+                    InvalidateZone(HitZone::ImeIndicator);
+                    if (ime_state_changed_cb_) {
+                        ime_state_changed_cb_(GetImeSnapshot());
+                    }
+                    if (host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
+                        ::PostMessageW(
+                            host_hwnd_,
+                            os::InputHookThread::kDefaultImeToggleCandidateMessage,
+                            0,
+                            0);
+                    }
+                } else if (ime_probe_requested_cb_) {
+                    ime_probe_requested_cb_(
+                        /*immediate=*/false,
+                        ImeStateSnapshot{ImeSlotMode::ChineseIme, target_chinese});
                 }
-                InvalidateZone(HitZone::ImeIndicator);
                 return;
             }
         }
@@ -3796,12 +3907,16 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
                 WM_INPUTLANGCHANGEREQUEST,
                 0,
                 reinterpret_cast<LPARAM>(candidate));
-            if (host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
-                ::PostMessageW(
-                    host_hwnd_,
-                    os::InputHookThread::kDefaultImeToggleCandidateMessage,
-                    0,
-                    0);
+            if (is_primary_monitor_) {
+                if (host_hwnd_ != nullptr && ::IsWindow(host_hwnd_)) {
+                    ::PostMessageW(
+                        host_hwnd_,
+                        os::InputHookThread::kDefaultImeToggleCandidateMessage,
+                        0,
+                        0);
+                }
+            } else if (ime_probe_requested_cb_) {
+                ime_probe_requested_cb_(/*immediate=*/false, std::nullopt);
             }
             break;
         }
