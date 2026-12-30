@@ -868,6 +868,31 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
     std::unordered_set<uint64_t> seen_wrapped_dir_stem;
     std::unordered_map<std::wstring, bool> dir_has_desktop_ini;
 
+    std::wstring public_desktop_dir;
+    std::wstring user_desktop_dir;
+    bool has_desktop_exe_candidate = false;
+    if (!exe_candidates.empty() && !lnk_candidates.empty()) {
+        public_desktop_dir =
+            NormalizeScanRootPath(GetKnownFolderPathString(FOLDERID_PublicDesktop));
+        user_desktop_dir =
+            NormalizeScanRootPath(GetKnownFolderPathString(FOLDERID_Desktop));
+        for (const std::wstring& exe_path : exe_candidates) {
+            const std::wstring_view parent_dir = ExtractParentDirView(exe_path);
+            if (!parent_dir.empty() &&
+                ((!user_desktop_dir.empty() &&
+                  EqualsCaseInsensitive(parent_dir, user_desktop_dir)) ||
+                 (!public_desktop_dir.empty() &&
+                  EqualsCaseInsensitive(parent_dir, public_desktop_dir)))) {
+                has_desktop_exe_candidate = true;
+                break;
+            }
+        }
+    }
+    std::unordered_set<uint64_t> seen_lnk_identity_hashes;
+    if (has_desktop_exe_candidate) {
+        seen_lnk_identity_hashes.reserve(lnk_candidates.size() * 2);
+    }
+
     ComPtr<IShellLinkW> shell_link;
     ComPtr<IPersistFile> persist_file;
     if (!lnk_candidates.empty() &&
@@ -1072,16 +1097,26 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
         item.type = AppItemType::Win32;
         item.action_path = native_path;
 
+        if (has_desktop_exe_candidate) {
+            seen_lnk_identity_hashes.insert(HashStringCaseInsensitiveFNV1a(stem_view));
+            if (!item.name.empty() && !EqualsCaseInsensitive(item.name, stem_view)) {
+                seen_lnk_identity_hashes.insert(HashStringCaseInsensitiveFNV1a(item.name));
+            }
+        }
         if (!target_path.empty() && !target_path.starts_with(L"::{")) {
             const std::wstring_view target_stem = ExtractStemView(target_path);
-            if (!target_stem.empty() &&
-                !EqualsCaseInsensitive(target_stem, stem_view) &&
-                !EqualsCaseInsensitive(target_stem, item.name) &&
-                !IsGenericOrHostExeName(target_stem)) {
-                if (!item.extra_keywords.empty()) {
-                    item.extra_keywords.push_back(L' ');
+            if (!target_stem.empty() && !IsGenericOrHostExeName(target_stem)) {
+                if (has_desktop_exe_candidate && args_view.empty() &&
+                    EndsWithCaseInsensitive(target_path, L".exe")) {
+                    seen_lnk_identity_hashes.insert(HashStringCaseInsensitiveFNV1a(target_stem));
                 }
-                item.extra_keywords.append(target_stem);
+                if (!EqualsCaseInsensitive(target_stem, stem_view) &&
+                    !EqualsCaseInsensitive(target_stem, item.name)) {
+                    if (!item.extra_keywords.empty()) {
+                        item.extra_keywords.push_back(L' ');
+                    }
+                    item.extra_keywords.append(target_stem);
+                }
             }
         }
 
@@ -1115,10 +1150,25 @@ std::vector<SearchItem> Win32Provider::ScanUnifiedRoots(
         if (seen_wrapped_exe_hash.contains(hash_key)) {
             continue;
         }
-        if (!seen_wrapped_dir_stem.empty()) {
-            const std::wstring_view parent_dir = ExtractParentDirView(path_view);
-            if (!parent_dir.empty() &&
-                seen_wrapped_dir_stem.contains(MakeDirStemHash(parent_dir, stem_view))) {
+        const std::wstring_view parent_dir = ExtractParentDirView(path_view);
+        if (!seen_wrapped_dir_stem.empty() && !parent_dir.empty() &&
+            seen_wrapped_dir_stem.contains(MakeDirStemHash(parent_dir, stem_view))) {
+            continue;
+        }
+        // Suppress Desktop stub-launcher .exe files (e.g. Firefox's Desktop\Firefox.exe,
+        // a copy of desktop-launcher.exe) when an already-indexed .lnk shortcut already
+        // represents the same app by shortcut stem, display name, or no-arg target exe stem.
+        // Generic/host exe names (e.g. Setup.exe, Launcher.exe) and standalone portable .exe
+        // tools on Desktop without a matching .lnk remain visible.
+        if (has_desktop_exe_candidate && !parent_dir.empty() &&
+            !IsGenericOrHostExeName(stem_view)) {
+            const bool is_desktop_exe =
+                (!user_desktop_dir.empty() &&
+                 EqualsCaseInsensitive(parent_dir, user_desktop_dir)) ||
+                (!public_desktop_dir.empty() &&
+                 EqualsCaseInsensitive(parent_dir, public_desktop_dir));
+            if (is_desktop_exe &&
+                seen_lnk_identity_hashes.contains(HashStringCaseInsensitiveFNV1a(stem_view))) {
                 continue;
             }
         }
