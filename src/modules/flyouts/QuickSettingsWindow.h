@@ -186,7 +186,7 @@ private:
     void PersistSmallTileOrder();
     [[nodiscard]] MainLayoutMetrics ComputeMainLayoutMetrics() const;
     [[nodiscard]] float ComputeDesiredCardHeightDip(HMONITOR monitor_override = nullptr) const;
-    void RepositionOnActiveMonitorImpl(bool render_if_visible);
+    void RepositionOnActiveMonitorImpl(bool render_if_visible, uint32_t dpi_override = 0);
     void SyncDynamicLayoutAndHeight(bool render_if_visible = true);
     void StartOutsideWatchTimer() noexcept;
     void StopOutsideWatchTimer() noexcept;
@@ -206,7 +206,8 @@ private:
 
     [[nodiscard]] RectI ComputeMainCardBoundsPx(
         HMONITOR target_monitor,
-        uint32_t& out_dpi) const noexcept;
+        uint32_t& out_dpi,
+        uint32_t dpi_override = 0) const noexcept;
     [[nodiscard]] static FluentIconGlyph SelectVolumeGlyph(int32_t volume_percent, bool is_muted, bool has_endpoint) noexcept;
 
     ShellHostContext ctx_{};
@@ -216,6 +217,7 @@ private:
 
     bool is_flyout_visible_ = false;
     bool is_opening_ = false;
+    bool is_repositioning_ = false;
     bool holding_radio_full_mode_ = false;
     bool backdrop_active_ = false;
     bool text_input_active_ = false;

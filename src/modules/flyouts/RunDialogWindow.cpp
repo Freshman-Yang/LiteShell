@@ -1575,18 +1575,18 @@ RectI RunDialogWindow::ComputeDraggedFlyoutBoundsForHeightDip(
     float desired_height_dip,
     uint32_t& out_dpi) const noexcept {
     const RectI cur_bounds = GetWindowBounds();
-    out_dpi = GetDpi();
-
     const RECT win_rc = ToWin32Rect(cur_bounds);
     HMONITOR drag_mon = ::MonitorFromRect(&win_rc, MONITOR_DEFAULTTONEAREST);
     if (drag_mon == nullptr) {
         drag_mon = active_monitor_;
     }
 
+    out_dpi = (drag_mon != nullptr) ? GetDpiForMonitorSafe(drag_mon) : GetDpi();
     RectI work_rect{};
     if (ctx_.workAreaMgr != nullptr && drag_mon != nullptr) {
         if (const MonitorInfo* mon = ctx_.workAreaMgr->FindMonitor(drag_mon)) {
             work_rect = mon->work_area_rect;
+            out_dpi = mon->dpi;
         }
     }
     if (work_rect.IsEmpty() && drag_mon != nullptr) {
@@ -1662,9 +1662,13 @@ void RunDialogWindow::ApplyWindowGeometryForCurrentState() {
 
     if (growing) {
         resize_and_paint();
+        is_applying_geometry_ = true;
         SetBounds(frame_bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        is_applying_geometry_ = false;
     } else {
+        is_applying_geometry_ = true;
         SetBounds(frame_bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        is_applying_geometry_ = false;
         resize_and_paint();
     }
 }
@@ -1734,8 +1738,10 @@ void RunDialogWindow::ShowFlyout(HMONITOR target_monitor, bool from_keyboard) {
 
     UpdateControlsState();
 
+    is_applying_geometry_ = true;
     SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    is_applying_geometry_ = false;
 
     if (surface_.IsSuspended() ||
         surface_.GetSizePx() != bounds_px.Size() ||
@@ -2398,6 +2404,7 @@ bool RunDialogWindow::AcceptPredictionSuffixIfPresent() {
 void RunDialogWindow::NavigateInLiteShell(
     std::wstring_view raw_cmd,
     std::wstring folder_or_virtual_path) {
+    const HMONITOR launch_mon = active_monitor_;
     const std::wstring cmd_copy(raw_cmd);
     HideFlyout(true, true);
     RecordMruEntry(cmd_copy);
@@ -2406,6 +2413,7 @@ void RunDialogWindow::NavigateInLiteShell(
         events::RequestNavigateAndSelectEvent nav{};
         nav.folderOrVirtualPath = std::move(folder_or_virtual_path);
         nav.openInNewTab = true;
+        nav.preferredMonitor = launch_mon;
         ctx_.eventBus->Publish(nav);
     }
 }
@@ -2469,11 +2477,13 @@ void RunDialogWindow::ExecuteCurrentInput(bool run_as_admin) {
         const std::wstring rest_unquoted = UnquoteSingleToken(rest_expanded);
 
         if (shell_view::IsControlPanelVirtualPath(rest_unquoted)) {
+            const HMONITOR launch_mon = active_monitor_;
             HideFlyout(true, true);
             os::LaunchRequest cp_req{};
             cp_req.target = rest_unquoted;
             cp_req.working_dir = user_home;
             cp_req.run_as_admin = run_as_admin;
+            cp_req.target_monitor = launch_mon;
             os::ProcessLauncher::LaunchAsync(
                 std::move(cp_req),
                 [this, alive = alive_token_, bus = ctx_.eventBus, raw_cmd, rest_unquoted](
@@ -2675,6 +2685,7 @@ void RunDialogWindow::ExecuteCurrentInput(bool run_as_admin) {
     }
 
     // Hide & reclaim surface/GPU resources immediately on Enter/OK
+    const HMONITOR launch_mon = active_monitor_;
     HideFlyout(true, true);
 
     os::LaunchRequest req{};
@@ -2682,6 +2693,7 @@ void RunDialogWindow::ExecuteCurrentInput(bool run_as_admin) {
     req.arguments = std::move(args);
     req.working_dir = user_home;
     req.run_as_admin = run_as_admin;
+    req.target_monitor = launch_mon;
 
     os::ProcessLauncher::LaunchAsync(
         std::move(req),
@@ -3125,6 +3137,10 @@ std::optional<LRESULT> RunDialogWindow::HandleMessage(
 }
 
 void RunDialogWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
+    if (is_applying_geometry_) {
+        widget_host_.SetDpi(new_dpi);
+        return;
+    }
     Win32Window::OnDpiChanged(new_dpi, suggested_rect);
     target_bounds_px_ = suggested_rect;
     if (surface_.IsValid()) {

@@ -132,9 +132,22 @@ public:
         std::wstring resolved_exe_path,
         std::wstring aumid)>;
 
+    enum class LaunchRelocateMatcher : uint8_t {
+        None = 0,
+        MmcConsole,
+        ControlPanelCpl,
+        TaskManager,
+        Terminal,
+    };
+
     static uint64_t NotifyUserLaunchStarted(
         uint32_t expected_pid = 0,
         uint32_t timeout_ms = 2500) noexcept;
+    static void ArmLaunchMonitorRelocation(
+        uint64_t token,
+        HMONITOR target_monitor,
+        LaunchRelocateMatcher matcher,
+        uint32_t timeout_ms = 10000) noexcept;
     static void UpdateUserLaunchPid(
         uint64_t token,
         uint32_t child_pid,
@@ -161,7 +174,9 @@ private:
 
     static inline constexpr UINT_PTR kTimerIdCoalescedLocation = 0x53484C43u;
     static inline constexpr UINT_PTR kTimerIdCoalescedTitle = 0x53485454u;
+    static inline constexpr UINT_PTR kTimerIdLaunchRelocateSettle = 0x53484C52u;
     static inline constexpr UINT kCoalesceIntervalMs = 80u;
+    static inline constexpr UINT kLaunchRelocateSettleIntervalMs = 90u;
 
     HWND host_hwnd_ = nullptr;
     UINT shell_hook_msg_id_ = 0;
@@ -170,6 +185,7 @@ private:
     bool initialized_ = false;
     bool location_timer_armed_ = false;
     bool title_timer_armed_ = false;
+    bool relocate_settle_timer_armed_ = false;
     HWND active_move_size_hwnd_ = nullptr;
     std::vector<HWND> pending_location_hwnds_;
     std::vector<HWND> pending_title_hwnds_;

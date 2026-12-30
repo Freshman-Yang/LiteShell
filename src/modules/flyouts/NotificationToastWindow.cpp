@@ -639,19 +639,24 @@ HMONITOR NotificationToastWindow::ResolvePrimaryMonitor() const noexcept {
 void NotificationToastWindow::ResolvePrimaryMonitorMetrics(
     RectI& out_mon_rect,
     int32_t& out_taskbar_top,
-    uint32_t& out_dpi) const noexcept {
+    uint32_t& out_dpi,
+    uint32_t dpi_override) const noexcept {
     HMONITOR mon = ResolvePrimaryMonitor();
-    out_dpi = GetDpiForMonitorSafe(mon);
+    out_dpi = (dpi_override != 0) ? dpi_override : GetDpiForMonitorSafe(mon);
     out_mon_rect = {};
     out_taskbar_top = 0;
 
     if (ctx_.workAreaMgr != nullptr && mon != nullptr) {
         if (const MonitorInfo* info = ctx_.workAreaMgr->FindMonitor(mon)) {
             out_mon_rect = info->monitor_rect;
-            out_dpi = info->dpi;
-            out_taskbar_top = info->taskbar_full_rect.IsEmpty()
-                ? (out_mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi))
-                : info->taskbar_full_rect.top;
+            if (dpi_override == 0 && info->dpi > 0) {
+                out_dpi = info->dpi;
+            }
+            out_taskbar_top =
+                (info->taskbar_full_rect.IsEmpty() || (dpi_override != 0 && info->dpi != out_dpi))
+                    ? (out_mon_rect.bottom -
+                       DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi))
+                    : info->taskbar_full_rect.top;
         }
     }
     if (out_mon_rect.IsEmpty() && mon != nullptr) {
@@ -686,7 +691,7 @@ float NotificationToastWindow::ComputeMaxStackHeightDip(
     return static_cast<float>(avail_h_px) / (scale > 0.0f ? scale : 1.0f);
 }
 
-void NotificationToastWindow::ResizeAndPositionWindow() {
+void NotificationToastWindow::ResizeAndPositionWindow(uint32_t dpi_override) {
     if (!IsValid() || visible_cards_.empty()) {
         return;
     }
@@ -703,7 +708,7 @@ void NotificationToastWindow::ResizeAndPositionWindow() {
     RectI mon_rect{};
     int32_t taskbar_top = 0;
     uint32_t dpi = kDefaultSystemDpi;
-    ResolvePrimaryMonitorMetrics(mon_rect, taskbar_top, dpi);
+    ResolvePrimaryMonitorMetrics(mon_rect, taskbar_top, dpi, dpi_override);
 
     const int32_t width_px = DipToPhysical(win_w_dip, dpi);
     const int32_t height_px = DipToPhysical(stack_h_dip, dpi);
@@ -719,7 +724,7 @@ void NotificationToastWindow::ResizeAndPositionWindow() {
     const int32_t clamped_h_px = (std::max)(1, bottom_px - top_px);
     const RectI bounds{left_px, top_px, left_px + width_px, top_px + clamped_h_px};
 
-    SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    is_applying_geometry_ = true;
     ::SetWindowPos(
         GetHwnd(),
         HWND_TOPMOST,
@@ -728,6 +733,7 @@ void NotificationToastWindow::ResizeAndPositionWindow() {
         bounds.Width(),
         bounds.Height(),
         SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    is_applying_geometry_ = false;
 
     if (surface_.IsValid() &&
         (surface_.GetSizePx() != bounds.Size() || surface_.GetDpi() != dpi)) {
@@ -1455,12 +1461,13 @@ std::optional<LRESULT> NotificationToastWindow::HandleMessage(
 }
 
 void NotificationToastWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
-    Win32Window::OnDpiChanged(new_dpi, suggested_rect);
-    if (surface_.IsValid()) {
-        surface_.Resize(suggested_rect.Width(), suggested_rect.Height(), new_dpi);
-        if (is_window_visible_) {
-            RenderFrame();
-        }
+    (void)suggested_rect;
+    if (is_applying_geometry_) {
+        return;
+    }
+    if (is_window_visible_ && !visible_cards_.empty()) {
+        ResizeAndPositionWindow(new_dpi);
+        RenderFrame();
     }
 }
 

@@ -130,7 +130,7 @@ private:
     [[nodiscard]] bool IsForegroundFullscreenRemoteOrVm() const noexcept;
     [[nodiscard]] bool IsForegroundFullscreenExclusiveGame(HMONITOR active_mon) const noexcept;
 
-    void OpenConfiguredFileManagerWindow();
+    void OpenConfiguredFileManagerWindow(HMONITOR target_monitor = nullptr);
 
     HWND host_message_hwnd_{nullptr};
     os::InputHookThread* input_hook_{nullptr};

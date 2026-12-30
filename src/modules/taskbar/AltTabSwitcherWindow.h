@@ -131,6 +131,12 @@ private:
     void SyncVisibleDwmThumbnails();
     void PaintFrame();
 
+    [[nodiscard]] uint32_t GetEffectiveDpi() const noexcept {
+        if (surface_.IsValid() && surface_.GetDpi() >= 96) {
+            return surface_.GetDpi();
+        }
+        return (GetDpi() >= 96) ? GetDpi() : 96u;
+    }
     [[nodiscard]] bool HasScrollbar() const noexcept {
         return max_top_row_ > 0 && !rows_.empty();
     }
@@ -164,6 +170,7 @@ private:
     bool session_active_ = false;
     bool sticky_session_ = false;
     bool is_shown_ = false;
+    bool is_applying_geometry_ = false;
     bool backdrop_active_ = false;
     HWND initial_foreground_hwnd_ = nullptr;
 

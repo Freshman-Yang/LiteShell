@@ -264,6 +264,7 @@ private:
     WindowTracker* window_tracker_ = nullptr;
 
     bool is_open_ = false;
+    bool is_applying_geometry_ = false;
     bool backdrop_active_ = false;
     bool is_mouse_inside_ = false;
     bool stick_open_ = false;

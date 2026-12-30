@@ -210,6 +210,7 @@ private:
     PopupMenuWindow* parent_menu_ = nullptr;
     bool is_submenu_ = false;
     bool is_open_ = false;
+    bool is_applying_geometry_ = false;
     bool backdrop_active_ = false;
     bool publishing_own_dismiss_ = false;
     bool reconciling_submenu_ = false;

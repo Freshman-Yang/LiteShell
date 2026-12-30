@@ -262,6 +262,11 @@ void StartBottomBarView::TriggerQuickFolderButton(BottomBarFocusStop stop) {
         return;
     }
 
+    HMONITOR launch_mon = nullptr;
+    if (GetHost() != nullptr && GetHost()->GetHwnd() != nullptr) {
+        launch_mon = ::MonitorFromWindow(GetHost()->GetHwnd(), MONITOR_DEFAULTTONEAREST);
+    }
+
     if (on_dismiss_start_menu_) {
         on_dismiss_start_menu_();
     }
@@ -275,6 +280,7 @@ void StartBottomBarView::TriggerQuickFolderButton(BottomBarFocusStop stop) {
         nav.folderOrVirtualPath = target_folder;
         nav.openInNewTab = true;
         nav.forceNewWindow = false;
+        nav.preferredMonitor = launch_mon;
         event_bus_->Publish(nav);
     }
 }

@@ -1367,7 +1367,9 @@ void OpenWithDialogWindow::ApplyWindowGeometryForCurrentState() {
     const RectI bounds_px = ComputeCenteredDialogBounds(active_monitor_, target_dpi);
     target_bounds_px_ = bounds_px;
 
+    is_applying_geometry_ = true;
     SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+    is_applying_geometry_ = false;
     if (surface_.IsSuspended() ||
         surface_.GetSizePx() != bounds_px.Size() ||
         surface_.GetDpi() != target_dpi) {
@@ -1449,8 +1451,10 @@ void OpenWithDialogWindow::ShowForFile(
     UpdateLocalizedStrings();
     UpdateControlsState();
 
+    is_applying_geometry_ = true;
     SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    is_applying_geometry_ = false;
 
     if (surface_.IsSuspended() ||
         surface_.GetSizePx() != bounds_px.Size() ||
@@ -2146,6 +2150,10 @@ std::optional<LRESULT> OpenWithDialogWindow::HandleMessage(
 }
 
 void OpenWithDialogWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
+    if (is_applying_geometry_) {
+        widget_host_.SetDpi(new_dpi);
+        return;
+    }
     Win32Window::OnDpiChanged(new_dpi, suggested_rect);
     target_bounds_px_ = suggested_rect;
     if (surface_.IsValid()) {

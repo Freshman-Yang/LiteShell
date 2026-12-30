@@ -446,6 +446,11 @@ public:
     }
 
 protected:
+    void OnDpiChanged(uint32_t /*new_dpi*/, const RectI& /*suggested_rect*/) override {
+        // Overlay geometry is always computed explicitly from the target monitor in StartPeek().
+        // Suppress Win32Window::OnDpiChanged() so Windows' suggested_rect never shrinks/shifts it.
+    }
+
     std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override {
         if (msg == WM_MOUSEACTIVATE) {
             return MA_NOACTIVATE;
@@ -802,12 +807,21 @@ public:
                 if (ID2D1Bitmap1* snap_bmp =
                         owner_->ResolveOrCaptureSnapshotBitmap(card.instance.hwnd)) {
                     const D2D1_SIZE_U snap_sz = snap_bmp->GetPixelSize();
-                    const RectI box_px = owner_->DipToPxRect(pbox);
+                    const uint32_t paint_dpi = (ctx.dpi >= 96) ? ctx.dpi : owner_->GetDpi();
+                    const RectI box_px{
+                        DipToPhysical(pbox.left, paint_dpi),
+                        DipToPhysical(pbox.top, paint_dpi),
+                        DipToPhysical(pbox.right, paint_dpi),
+                        DipToPhysical(pbox.bottom, paint_dpi)};
                     const RectI fit_px = FitAspectRatioBox(
                         box_px,
                         static_cast<int32_t>(snap_sz.width),
                         static_cast<int32_t>(snap_sz.height));
-                    const RectF fit_dip = owner_->PxToDipRect(fit_px);
+                    const RectF fit_dip{
+                        PhysicalToDip(fit_px.left, paint_dpi),
+                        PhysicalToDip(fit_px.top, paint_dpi),
+                        PhysicalToDip(fit_px.right, paint_dpi),
+                        PhysicalToDip(fit_px.bottom, paint_dpi)};
                     ctx.dc->DrawBitmap(
                         snap_bmp,
                         D2D1::RectF(fit_dip.left, fit_dip.top, fit_dip.right, fit_dip.bottom),
@@ -3224,6 +3238,16 @@ void ThumbnailPeekFlyout::UnregisterAllDwmThumbnails() noexcept {
 }
 
 void ThumbnailPeekFlyout::SyncDwmThumbnailProperties() {
+    const uint32_t eff_dpi = (surface_.IsValid() && surface_.GetDpi() >= 96)
+        ? surface_.GetDpi()
+        : GetDpi();
+    auto dip_rect_to_px = [eff_dpi](const RectF& r) noexcept -> RectI {
+        return RectI{
+            DipToPhysical(r.left, eff_dpi),
+            DipToPhysical(r.top, eff_dpi),
+            DipToPhysical(r.right, eff_dpi),
+            DipToPhysical(r.bottom, eff_dpi)};
+    };
     for (auto& card : cards_) {
         if (card.dwm_thumbnail == nullptr) {
             continue;
@@ -3235,7 +3259,7 @@ void ThumbnailPeekFlyout::SyncDwmThumbnailProperties() {
                 // Keep the thumbnail active with the card's destination rect at 0 opacity so
                 // DWM dispatches WM_DWMSENDICONICTHUMBNAIL at target size without flashing the
                 // synthetic grey placeholder.
-                const RectI box_px = DipToPxRect(card.preview_box_rect_dip);
+                const RectI box_px = dip_rect_to_px(card.preview_box_rect_dip);
                 hide_props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
                 hide_props.rcDestination = os::Win32Window::ToWin32Rect(box_px);
                 hide_props.fVisible = TRUE;
@@ -3252,7 +3276,7 @@ void ThumbnailPeekFlyout::SyncDwmThumbnailProperties() {
             card.dwm_thumb_is_proxy ? card.instance.thumbnail_proxy_clip
                                     : card.instance.thumbnail_clip;
 
-        const RectI box_px = DipToPxRect(card.preview_box_rect_dip);
+        const RectI box_px = dip_rect_to_px(card.preview_box_rect_dip);
         int32_t src_w = card.source_size_px.width;
         int32_t src_h = card.source_size_px.height;
         if (active_clip.has_value() && !active_clip->IsEmpty()) {
@@ -3316,7 +3340,9 @@ void ThumbnailPeekFlyout::UpdateFlyoutPlacement() {
     }
 
     const RectI bounds = RectI::FromXYWH(x_px, y_px, w_px, h_px);
+    is_applying_geometry_ = true;
     SetBounds(bounds, SWP_NOACTIVATE | (is_open_ ? SWP_SHOWWINDOW : 0));
+    is_applying_geometry_ = false;
 
     surface_.Resize(w_px, h_px, dpi);
     const SizeF size_dip = surface_.GetSizeDip();
@@ -3630,8 +3656,11 @@ void ThumbnailPeekFlyout::OnDeviceLostRecovered() {
 // ============================================================================
 
 void ThumbnailPeekFlyout::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
-    os::Win32Window::OnDpiChanged(new_dpi, suggested_rect);
+    (void)suggested_rect;
     widget_host_.SetDpi(new_dpi);
+    if (is_applying_geometry_) {
+        return;
+    }
     if (is_open_) {
         RebuildCardsAndThumbnails();
         PaintFlyoutFrame();

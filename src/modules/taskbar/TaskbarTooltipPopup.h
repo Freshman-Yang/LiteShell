@@ -78,6 +78,7 @@ private:
     PointI suppress_cursor_pt_{-32000, -32000};
     bool is_pending_ = false;
     bool is_visible_ = false;
+    bool is_applying_geometry_ = false;
     bool backdrop_active_ = false;
     float opacity_ = 0.0f;
     int32_t last_painted_alpha_byte_ = -1;

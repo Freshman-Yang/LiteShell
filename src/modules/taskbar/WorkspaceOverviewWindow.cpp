@@ -1605,7 +1605,9 @@ void WorkspaceOverviewWindow::PaintFrame() {
     SyncActiveWorkspaceLiveTile();
 
     const SizeF size_dip = surface_.GetSizeDip();
-    const uint32_t dpi = (GetDpi() >= 96) ? GetDpi() : 96;
+    const uint32_t dpi = (surface_.GetDpi() >= 96)
+        ? surface_.GetDpi()
+        : ((GetDpi() >= 96) ? GetDpi() : 96u);
 
     // 0. Opaque pre-blurred wallpaper backdrop (aspect-fill) + theme-harmonized readability veil
     ID2D1Bitmap1* bg_bmp = ResolveWallpaperBgBitmap();

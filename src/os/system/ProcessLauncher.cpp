@@ -784,7 +784,8 @@ private:
     DWORD& out_err,
     IUnknown* shell_site = nullptr,
     FolderViewSortField sort_field = FolderViewSortField::Name,
-    bool sort_ascending = true) noexcept {
+    bool sort_ascending = true,
+    HMONITOR target_monitor = nullptr) noexcept {
     out_pid = 0;
     out_err = ERROR_SUCCESS;
 
@@ -804,7 +805,9 @@ private:
             sort_ascending,
             bridge_ok,
             out_err,
-            out_pid);
+            out_pid,
+            true,
+            target_monitor);
         if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
             return bridge_ok;
         }
@@ -825,6 +828,10 @@ private:
         if (site_ptr != nullptr && !is_runas) {
             sei.fMask |= SEE_MASK_FLAG_HINST_IS_SITE;
             sei.hInstApp = reinterpret_cast<HINSTANCE>(site_ptr);
+        }
+        if (target_monitor != nullptr) {
+            sei.fMask |= SEE_MASK_HMONITOR;
+            sei.hMonitor = target_monitor;
         }
         sei.hwnd = nullptr;
         sei.lpVerb = verb;
@@ -1461,7 +1468,9 @@ private:
 }
 
 [[nodiscard]] Result<LaunchOutcome> LaunchMsSettingsUri(
-    std::wstring_view raw_uri, [[maybe_unused]] bool caller_is_mta) {
+    std::wstring_view raw_uri,
+    [[maybe_unused]] bool caller_is_mta,
+    HMONITOR target_monitor = nullptr) {
     const std::wstring_view trimmed = TrimWideWhitespace(raw_uri);
     const std::wstring uri_str(trimmed.empty() ? L"ms-settings:" : trimmed);
 
@@ -1481,7 +1490,11 @@ private:
                 nullptr,
                 SW_SHOWNORMAL,
                 shellex_pid,
-                shellex_err)) {
+                shellex_err,
+                nullptr,
+                FolderViewSortField::Name,
+                true,
+                target_monitor)) {
             return Result<LaunchOutcome>::Ok(LaunchOutcome{shellex_pid, false});
         }
         if (auto aam = CreateActivationManager()) {
@@ -1518,7 +1531,11 @@ private:
             sys_dir.empty() ? nullptr : sys_dir.c_str(),
             SW_SHOWNORMAL,
             ctrl_pid,
-            ctrl_err)) {
+            ctrl_err,
+            nullptr,
+            FolderViewSortField::Name,
+            true,
+            target_monitor)) {
         return Result<LaunchOutcome>::Ok(LaunchOutcome{ctrl_pid, false});
     }
 
@@ -1753,7 +1770,8 @@ ProcessLauncher::DiskImageMountResultCallback& GetDiskImageMountResultCallbackSl
     uint32_t& out_pid,
     IUnknown* shell_site = nullptr,
     FolderViewSortField sort_field = FolderViewSortField::Name,
-    bool sort_ascending = true) noexcept {
+    bool sort_ascending = true,
+    HMONITOR target_monitor = nullptr) noexcept {
     out_pid = 0;
     if (clean_doc.empty() || prog_id.empty()) {
         return false;
@@ -1777,7 +1795,9 @@ ProcessLauncher::DiskImageMountResultCallback& GetDiskImageMountResultCallbackSl
             sort_ascending,
             bridge_ok,
             bridge_err,
-            out_pid);
+            out_pid,
+            true,
+            target_monitor);
         if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
             bridge_was_available = true;
             if (bridge_ok) {
@@ -1800,6 +1820,10 @@ ProcessLauncher::DiskImageMountResultCallback& GetDiskImageMountResultCallbackSl
         if (site_ptr != nullptr) {
             sei.fMask |= SEE_MASK_FLAG_HINST_IS_SITE;
             sei.hInstApp = reinterpret_cast<HINSTANCE>(site_ptr);
+        }
+        if (target_monitor != nullptr) {
+            sei.fMask |= SEE_MASK_HMONITOR;
+            sei.hMonitor = target_monitor;
         }
         sei.lpVerb = verb;
         sei.lpClass = prog_id.c_str();
@@ -2658,7 +2682,8 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
             ContainsCaseInsensitive(expanded_target, L"windows.immersivecontrolpanel")) {
             return LaunchMsSettingsUri(
                 expanded_args.empty() ? L"ms-settings:" : expanded_args,
-                com_init.IsMta());
+                com_init.IsMta(),
+                request.target_monitor);
         }
         if (ContainsCaseInsensitive(expanded_target, L"microsoft.sechealthui") &&
             !IsImmersiveShellAvailable()) {
@@ -2708,7 +2733,7 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                 TryInvokeWindowsDefenderFallbackUi()) {
                 return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
             }
-            return LaunchMsSettingsUri(expanded_target, com_init.IsMta());
+            return LaunchMsSettingsUri(expanded_target, com_init.IsMta(), request.target_monitor);
         } else if (StartsWithCaseInsensitive(expanded_target, L"windowsdefender:")) {
             if (!IsImmersiveShellAvailable()) {
                 if (TryInvokeWindowsDefenderFallbackUi()) {
@@ -2724,7 +2749,7 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
             const std::wstring_view suffix =
                 std::wstring_view(expanded_target).substr(17); // strlen("shell:AppsFolder\")
             if (ContainsCaseInsensitive(suffix, L"windows.immersivecontrolpanel")) {
-                return LaunchMsSettingsUri(L"ms-settings:", com_init.IsMta());
+                return LaunchMsSettingsUri(L"ms-settings:", com_init.IsMta(), request.target_monitor);
             }
             if (ContainsCaseInsensitive(suffix, L"microsoft.sechealthui") &&
                 !IsImmersiveShellAvailable()) {
@@ -2760,7 +2785,11 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                     sys_dir.empty() ? nullptr : sys_dir.c_str(),
                     request.show_cmd,
                     uri_pid,
-                    uri_err)) {
+                    uri_err,
+                    nullptr,
+                    FolderViewSortField::Name,
+                    true,
+                    request.target_monitor)) {
                 return Result<LaunchOutcome>::Ok(LaunchOutcome{uri_pid, false});
             }
 
@@ -2789,7 +2818,11 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                 nullptr,
                 request.show_cmd,
                 uri_pid,
-                uri_err)) {
+                uri_err,
+                nullptr,
+                FolderViewSortField::Name,
+                true,
+                request.target_monitor)) {
             return Result<LaunchOutcome>::Ok(LaunchOutcome{uri_pid, false});
         }
 
@@ -2935,7 +2968,11 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                     host_work_dir,
                     request.show_cmd,
                     host_pid,
-                    host_err)) {
+                    host_err,
+                    nullptr,
+                    FolderViewSortField::Name,
+                    true,
+                    request.target_monitor)) {
                 return Result<LaunchOutcome>::Ok(LaunchOutcome{host_pid, false});
             }
             if (host_err == ERROR_CANCELLED) {
@@ -3006,7 +3043,11 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                                             working_dir.empty() ? nullptr : working_dir.c_str(),
                                             request.show_cmd,
                                             ovr_pid,
-                                            ovr_err)) {
+                                            ovr_err,
+                                            nullptr,
+                                            FolderViewSortField::Name,
+                                            true,
+                                            request.target_monitor)) {
                                         return Result<LaunchOutcome>::Ok(LaunchOutcome{ovr_pid, false});
                                     }
                                 }
@@ -3024,7 +3065,8 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                                         cls_pid,
                                         folder_view_site.Get(),
                                         request.folder_sort_field,
-                                        request.folder_sort_ascending)) {
+                                        request.folder_sort_ascending,
+                                        request.target_monitor)) {
                                     return Result<LaunchOutcome>::Ok(LaunchOutcome{cls_pid, false});
                                 }
                                 if (TryInvokeAssocHandlerOnStaWorker(
@@ -3084,7 +3126,8 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
             exec_err,
             folder_view_site.Get(),
             request.folder_sort_field,
-            request.folder_sort_ascending)) {
+            request.folder_sort_ascending,
+            request.target_monitor)) {
         std::wstring resolved_exe;
         if (child_pid != 0) {
             HANDLE hp = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child_pid);
@@ -3142,7 +3185,11 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                     GetCachedSystem32Dir().empty() ? nullptr : GetCachedSystem32Dir().c_str(),
                     request.show_cmd,
                     fb_pid,
-                    fb_err)) {
+                    fb_err,
+                    nullptr,
+                    FolderViewSortField::Name,
+                    true,
+                    request.target_monitor)) {
                 return Result<LaunchOutcome>::Ok(LaunchOutcome{fb_pid, false});
             }
         }
@@ -3174,6 +3221,12 @@ void ProcessLauncher::LaunchAsync(LaunchRequest request, LaunchCallback on_compl
     // WS_EX_NOACTIVATE click, desktop/file manager double-click, Start Menu / Launcher).
     if (wants_foreground) {
         (void)::AllowSetForegroundWindow(ASFW_ANY);
+        if (request.target_monitor == nullptr) {
+            POINT cursor_pt{};
+            if (::GetCursorPos(&cursor_pt) != FALSE) {
+                request.target_monitor = ::MonitorFromPoint(cursor_pt, MONITOR_DEFAULTTONEAREST);
+            }
+        }
     }
 
     static std::mutex s_debounce_mutex;
@@ -3202,6 +3255,43 @@ void ProcessLauncher::LaunchAsync(LaunchRequest request, LaunchCallback on_compl
 
     const uint64_t launch_token =
         wants_foreground ? ShellHooks::NotifyUserLaunchStarted() : 0;
+
+    if (launch_token != 0 && request.target_monitor != nullptr) {
+        const std::wstring_view trimmed_target = TrimWideWhitespace(request.target);
+        const size_t slash = trimmed_target.find_last_of(L"\\/");
+        const std::wstring_view base =
+            (slash != std::wstring_view::npos) ? trimmed_target.substr(slash + 1) : trimmed_target;
+
+        ShellHooks::LaunchRelocateMatcher matcher = ShellHooks::LaunchRelocateMatcher::None;
+        if (EndsWithCaseInsensitive(base, L".msc")) {
+            matcher = ShellHooks::LaunchRelocateMatcher::MmcConsole;
+        } else if (EndsWithCaseInsensitive(base, L".cpl") ||
+                   EqualsCaseInsensitiveWide(base, L"control.exe") ||
+                   EqualsCaseInsensitiveWide(base, L"control") ||
+                   EqualsCaseInsensitiveWide(trimmed_target, L"shell:ControlPanelFolder")) {
+            matcher = ShellHooks::LaunchRelocateMatcher::ControlPanelCpl;
+        } else if (EqualsCaseInsensitiveWide(base, L"taskmgr.exe") ||
+                   EqualsCaseInsensitiveWide(base, L"taskmgr")) {
+            matcher = ShellHooks::LaunchRelocateMatcher::TaskManager;
+        } else if (request.relocate_to_target_monitor &&
+                   (EqualsCaseInsensitiveWide(base, L"wt.exe") ||
+                    EqualsCaseInsensitiveWide(base, L"wt") ||
+                    EqualsCaseInsensitiveWide(base, L"windowsterminal.exe") ||
+                    EqualsCaseInsensitiveWide(base, L"powershell.exe") ||
+                    EqualsCaseInsensitiveWide(base, L"powershell") ||
+                    EqualsCaseInsensitiveWide(base, L"pwsh.exe") ||
+                    EqualsCaseInsensitiveWide(base, L"pwsh") ||
+                    EqualsCaseInsensitiveWide(base, L"cmd.exe") ||
+                    EqualsCaseInsensitiveWide(base, L"cmd"))) {
+            matcher = ShellHooks::LaunchRelocateMatcher::Terminal;
+        }
+
+        if (matcher != ShellHooks::LaunchRelocateMatcher::None) {
+            const uint32_t timeout_ms = request.run_as_admin ? 15000u : 10000u;
+            ShellHooks::ArmLaunchMonitorRelocation(
+                launch_token, request.target_monitor, matcher, timeout_ms);
+        }
+    }
 
     try {
         std::thread([req = std::move(request), cb = std::move(on_complete), launch_token]() mutable {
@@ -3238,18 +3328,26 @@ void ProcessLauncher::LaunchAsync(LaunchRequest request, LaunchCallback on_compl
 }
 
 void ProcessLauncher::LaunchUwpByAumidAsync(
-    std::wstring aumid, std::wstring arguments, LaunchCallback on_complete) {
+    std::wstring aumid,
+    std::wstring arguments,
+    LaunchCallback on_complete,
+    HMONITOR target_monitor) {
     LaunchRequest req{};
     req.target = std::move(aumid);
     req.arguments = std::move(arguments);
     req.kind = LaunchTargetKind::UwpApp;
+    req.target_monitor = target_monitor;
     LaunchAsync(std::move(req), std::move(on_complete));
 }
 
-void ProcessLauncher::OpenUriAsync(std::wstring uri, LaunchCallback on_complete) {
+void ProcessLauncher::OpenUriAsync(
+    std::wstring uri,
+    LaunchCallback on_complete,
+    HMONITOR target_monitor) {
     LaunchRequest req{};
     req.target = std::move(uri);
     req.kind = LaunchTargetKind::UriScheme;
+    req.target_monitor = target_monitor;
     LaunchAsync(std::move(req), std::move(on_complete));
 }
 

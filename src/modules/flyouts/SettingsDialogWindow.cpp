@@ -1093,7 +1093,11 @@ bool SettingsDialogWindow::OpenInternal(
         nc_max_btn_pressed_ = false;
     }
 
-    active_monitor_ = ResolveTargetMonitor(preferred_monitor);
+    if (!was_visible || mode_changed) {
+        active_monitor_ = ResolveTargetMonitor(preferred_monitor);
+    } else if (IsValid()) {
+        active_monitor_ = ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST);
+    }
     uint32_t target_dpi = kDefaultSystemDpi;
     const RectI centered_bounds = ComputeCenteredBounds(active_monitor_, mode_, target_dpi);
 
@@ -2606,7 +2610,12 @@ void SettingsDialogWindow::ApplyWindowGeometryForCurrentState() {
         return;
     }
     target_bounds_px_ = bounds;
+    is_applying_geometry_ = true;
     SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER);
+    if (GetWindowBounds() != bounds) {
+        SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+    is_applying_geometry_ = false;
     surface_.Resize(bounds.Width(), bounds.Height(), dpi);
     widget_host_.SetDpi(dpi);
     widget_host_.UpdateLayout(surface_.GetSizeDip());
@@ -2619,7 +2628,18 @@ void SettingsDialogWindow::RepositionOnActiveMonitor() {
     if (window_is_resizable_mode_ && (::IsZoomed(GetHwnd()) || ::IsIconic(GetHwnd()))) {
         return;
     }
-    active_monitor_ = ResolveTargetMonitor(active_monitor_);
+    if (user_dragged_position_) {
+        const RECT win_rc = ToWin32Rect(GetWindowBounds());
+        HMONITOR cur_mon = ::MonitorFromRect(&win_rc, MONITOR_DEFAULTTONULL);
+        if (cur_mon == nullptr) {
+            user_dragged_position_ = false;
+            active_monitor_ = ResolveTargetMonitor(nullptr);
+        } else {
+            active_monitor_ = cur_mon;
+        }
+    } else {
+        active_monitor_ = ResolveTargetMonitor(active_monitor_);
+    }
     if (!user_dragged_position_) {
         ApplyWindowGeometryForCurrentState();
     }
@@ -2642,7 +2662,8 @@ void SettingsDialogWindow::SaveCurrentWindowGeometry() noexcept {
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
     if (::GetWindowPlacement(hwnd, &wp) != FALSE) {
-        const uint32_t dpi = GetDpi();
+        const HMONITOR norm_mon = ::MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+        const uint32_t dpi = (norm_mon != nullptr) ? GetDpiForMonitorSafe(norm_mon) : GetDpi();
         const int32_t norm_w_px = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
         const int32_t norm_h_px = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
         if (norm_w_px > 0 && norm_h_px > 0) {
@@ -2705,6 +2726,10 @@ LRESULT SettingsDialogWindow::PerformNcHitTest(POINT screen_pt) const noexcept {
 }
 
 void SettingsDialogWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
+    if (is_applying_geometry_) {
+        widget_host_.SetDpi(new_dpi);
+        return;
+    }
     os::Win32Window::OnDpiChanged(new_dpi, suggested_rect);
     target_bounds_px_ = suggested_rect;
     if (surface_.IsValid()) {
@@ -2862,7 +2887,7 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
                 ReleaseAboutWallpaperPreview(false);
                 ReleasePersonalizationWallpaperPreviews(false);
                 surface_.SuspendSurfaceResources();
-            } else if (surface_.IsValid()) {
+            } else if (surface_.IsValid() && !is_applying_geometry_) {
                 const bool was_suspended = surface_.IsSuspended();
                 ID2D1DeviceContext* prev_dc = surface_.GetDeviceContext();
                 surface_.Resize(w_px, h_px, GetDpi());
@@ -2896,7 +2921,8 @@ std::optional<LRESULT> SettingsDialogWindow::HandleMessage(
             return 0;
         } else if (msg == WM_MOVE) {
             active_monitor_ = ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST);
-            if (!is_opening_ && is_visible_ && !::IsIconic(GetHwnd()) && !::IsZoomed(GetHwnd())) {
+            if (!is_opening_ && !is_applying_geometry_ && is_visible_ &&
+                !::IsIconic(GetHwnd()) && !::IsZoomed(GetHwnd())) {
                 user_dragged_position_ = true;
                 target_bounds_px_ = GetWindowBounds();
             }

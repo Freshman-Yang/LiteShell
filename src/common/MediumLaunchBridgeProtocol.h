@@ -14,7 +14,7 @@
 
 namespace liteshell::launch_bridge {
 
-inline constexpr uint32_t kProtocolMagic = 0x4C534C42U; // 'LSLB'
+inline constexpr uint32_t kProtocolMagic = 0x4C534C43U; // 'LSLC'
 inline constexpr uint32_t kMaxPayloadBytes = 128U * 1024U;
 
 enum class LaunchBridgeOp : uint32_t {
@@ -24,6 +24,7 @@ enum class LaunchBridgeOp : uint32_t {
 
 inline constexpr uint32_t kFlagAttachFolderSite = 1U << 0U;
 inline constexpr uint32_t kFlagFolderSortAscending = 1U << 1U;
+inline constexpr uint32_t kFlagHasTargetMonitor = 1U << 2U;
 
 // Whitelist of ShellExecuteExW flags safe to marshal across the Host -> Watchdog pipe.
 inline constexpr uint32_t kSafeShellExecuteMask =
@@ -43,6 +44,8 @@ struct LaunchBridgeRequestHeader {
     uint32_t flags{0};
     uint8_t folder_sort_field{0};
     uint8_t reserved[3]{0, 0, 0};
+    int32_t monitor_pt_x{0};
+    int32_t monitor_pt_y{0};
     uint32_t verb_chars{0};
     uint32_t file_chars{0};
     uint32_t params_chars{0};
@@ -352,7 +355,8 @@ namespace detail {
     bool& out_succeeded,
     DWORD& out_err,
     uint32_t& out_pid,
-    bool grant_foreground_rights = true) noexcept {
+    bool grant_foreground_rights = true,
+    HMONITOR target_monitor = nullptr) noexcept {
     if (!IsCurrentProcessUiAccess() || file == nullptr || file[0] == L'\0') {
         return BridgeCallStatus::NotApplicable;
     }
@@ -381,6 +385,17 @@ namespace detail {
             hdr.flags |= kFlagFolderSortAscending;
         }
         hdr.folder_sort_field = folder_sort_field;
+    }
+    if (target_monitor != nullptr) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(target_monitor, &mi) != FALSE) {
+            hdr.flags |= kFlagHasTargetMonitor;
+            hdr.monitor_pt_x = static_cast<int32_t>(
+                mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left) / 2);
+            hdr.monitor_pt_y = static_cast<int32_t>(
+                mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 2);
+        }
     }
     hdr.verb_chars = static_cast<uint32_t>(verb_sv.size());
     hdr.file_chars = static_cast<uint32_t>(file_sv.size());

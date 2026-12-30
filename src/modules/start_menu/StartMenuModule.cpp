@@ -1392,13 +1392,50 @@ private:
     // Multi-Monitor Positioning, Alignment Linkage & Toggle Race Prevention
     // ------------------------------------------------------------------------
 
-    [[nodiscard]] HMONITOR ResolveTargetMonitor(HMONITOR requested_monitor) const noexcept {
-        if (requested_monitor != nullptr) {
-            return requested_monitor;
+    [[nodiscard]] bool ShouldAllowSecondaryMonitorTaskbar() const noexcept {
+        if (ctx_.configCenter != nullptr) {
+            return ctx_.configCenter->GetConfig().taskbar.show_on_secondary_monitors;
         }
-        POINT cursor_pt{0, 0};
-        ::GetCursorPos(&cursor_pt);
-        return ::MonitorFromPoint(cursor_pt, MONITOR_DEFAULTTONEAREST);
+        if (ctx_.workAreaMgr != nullptr) {
+            return ctx_.workAreaMgr->GetShowOnSecondaryMonitors();
+        }
+        return true;
+    }
+
+    [[nodiscard]] HMONITOR ResolvePrimaryMonitor() const noexcept {
+        if (ctx_.workAreaMgr != nullptr) {
+            if (const os::MonitorInfo* primary = ctx_.workAreaMgr->GetPrimaryMonitor()) {
+                if (primary->handle != nullptr) {
+                    return primary->handle;
+                }
+            }
+        }
+        const POINT origin{0, 0};
+        return ::MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    }
+
+    [[nodiscard]] HMONITOR ResolveTargetMonitor(HMONITOR requested_monitor) const noexcept {
+        HMONITOR mon = requested_monitor;
+        if (mon != nullptr) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (::GetMonitorInfoW(mon, &mi) == FALSE) {
+                mon = nullptr;
+            }
+        }
+        if (mon == nullptr) {
+            POINT cursor_pt{0, 0};
+            ::GetCursorPos(&cursor_pt);
+            mon = ::MonitorFromPoint(cursor_pt, MONITOR_DEFAULTTONEAREST);
+        }
+
+        if (!ShouldAllowSecondaryMonitorTaskbar()) {
+            const HMONITOR primary = ResolvePrimaryMonitor();
+            if (primary != nullptr) {
+                return primary;
+            }
+        }
+        return mon;
     }
 
     void HandleToggleRequest(const events::RequestToggleFlyoutEvent& ev) {
@@ -1728,6 +1765,7 @@ private:
 
     void RepositionOnMonitor(HMONITOR monitor, uint32_t dpi_override = 0) {
         const HMONITOR mon = ResolveTargetMonitor(monitor);
+        active_monitor_ = mon;
         const uint32_t dpi = (dpi_override > 0)
             ? dpi_override
             : os::Win32Window::GetDpiForMonitorSafe(mon);
@@ -1807,11 +1845,13 @@ private:
             return;
         }
 
+        const HMONITOR launch_mon = active_monitor_;
         CloseStartMenu(true, false, true);
         ctx_.pinnedMgr->LaunchPinnedItemWithSelfHealing(
             events::PinTargetArea::StartMenu,
             item,
-            force_admin);
+            force_admin,
+            launch_mon);
     }
 
     // ------------------------------------------------------------------------
@@ -1983,12 +2023,14 @@ private:
                 const std::wstring parent_dir = is_drive_root
                                                     ? L"shell:MyComputerFolder"
                                                     : target_p.parent_path().wstring();
+                const HMONITOR launch_mon = active_monitor_;
                 CloseStartMenu(true, false);
                 if (ctx_.eventBus != nullptr && !parent_dir.empty()) {
                     events::RequestNavigateAndSelectEvent nav{};
                     nav.folderOrVirtualPath = parent_dir;
                     nav.selectItemPaths.push_back(normalized);
                     nav.openInNewTab = true;
+                    nav.preferredMonitor = launch_mon;
                     ctx_.eventBus->Publish(nav);
                 }
             };
@@ -2277,12 +2319,14 @@ private:
                 const std::wstring parent_dir = is_drive_root
                                                     ? L"shell:MyComputerFolder"
                                                     : target_p.parent_path().wstring();
+                const HMONITOR launch_mon = active_monitor_;
                 CloseStartMenu(true, false);
                 if (ctx_.eventBus != nullptr && !parent_dir.empty()) {
                     events::RequestNavigateAndSelectEvent nav{};
                     nav.folderOrVirtualPath = parent_dir;
                     nav.selectItemPaths.push_back(normalized);
                     nav.openInNewTab = true;
+                    nav.preferredMonitor = launch_mon;
                     ctx_.eventBus->Publish(nav);
                 }
             };

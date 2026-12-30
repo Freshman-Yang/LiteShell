@@ -2167,7 +2167,10 @@ bool PinnedItemsManager::SetPinnedItemRunAsAdmin(
     return true;
 }
 
-bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool force_admin) {
+bool PinnedItemsManager::LaunchPinnedItem(
+    const core::PinnedAppItem& item,
+    bool force_admin,
+    HMONITOR target_monitor) {
     if (IsControlPanelVirtualPath(item.target) ||
         (IsControlPanelAumid(item.aumid) &&
          (item.target.empty() ||
@@ -2179,18 +2182,23 @@ bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool 
         req.target = L"control.exe";
         req.arguments = item.args;
         req.run_as_admin = force_admin || item.run_as_admin;
+        req.target_monitor = target_monitor;
         ProcessLauncher::LaunchAsync(std::move(req));
         return true;
     }
 
     if (IsSettingsTargetOrAumid(item.aumid) || IsSettingsTargetOrAumid(item.target)) {
         if (event_bus_ != nullptr) {
-            POINT pt{};
-            ::GetCursorPos(&pt);
+            HMONITOR resolved_mon = target_monitor;
+            if (resolved_mon == nullptr) {
+                POINT pt{};
+                ::GetCursorPos(&pt);
+                resolved_mon = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            }
             events::RequestToggleFlyoutEvent ev{};
             ev.target = events::FlyoutKind::SettingsDialog;
             ev.mode = events::FlyoutToggleMode::OpenOnly;
-            ev.anchorMonitor = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            ev.anchorMonitor = resolved_mon;
             if (event_bus_->IsMainThread()) {
                 event_bus_->Publish(ev);
             } else {
@@ -2213,6 +2221,7 @@ bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool 
                 }
             }
             nav.openInNewTab = true;
+            nav.preferredMonitor = target_monitor;
             if (event_bus_->IsMainThread()) {
                 event_bus_->Publish(nav);
             } else {
@@ -2232,6 +2241,7 @@ bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool 
                 nav.folderOrVirtualPath = item.target;
             }
             nav.openInNewTab = true;
+            nav.preferredMonitor = target_monitor;
             if (event_bus_->IsMainThread()) {
                 event_bus_->Publish(nav);
             } else {
@@ -2250,6 +2260,7 @@ bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool 
     req.arguments = item.args;
     req.working_dir = item.working_dir;
     req.run_as_admin = force_admin || item.run_as_admin;
+    req.target_monitor = target_monitor;
 
     ProcessLauncher::LaunchAsync(std::move(req));
     return true;
@@ -2258,17 +2269,25 @@ bool PinnedItemsManager::LaunchPinnedItem(const core::PinnedAppItem& item, bool 
 void PinnedItemsManager::LaunchPinnedItemWithSelfHealing(
     events::PinTargetArea area,
     const core::PinnedAppItem& item,
-    bool force_admin) {
+    bool force_admin,
+    HMONITOR target_monitor) {
     if (area == events::PinTargetArea::QuickAccess) {
-        (void)LaunchPinnedItem(item, force_admin);
+        (void)LaunchPinnedItem(item, force_admin, target_monitor);
         return;
+    }
+
+    if (target_monitor == nullptr) {
+        POINT pt{};
+        if (::GetCursorPos(&pt) != FALSE) {
+            target_monitor = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        }
     }
 
     auto lifetime = async_lifetime_;
     core::PinnedAppItem item_copy = item;
     core::EventBus* bus = event_bus_;
 
-    auto launch_or_heal = [this, lifetime, area, item_copy = std::move(item_copy), force_admin, bus]() {
+    auto launch_or_heal = [this, lifetime, area, item_copy = std::move(item_copy), force_admin, target_monitor, bus]() {
         if (lifetime == nullptr || !lifetime->alive.load(std::memory_order_acquire) ||
             !initialized_.load(std::memory_order_acquire)) {
             return;
@@ -2298,7 +2317,7 @@ void PinnedItemsManager::LaunchPinnedItemWithSelfHealing(
             return;
         }
 
-        (void)LaunchPinnedItem(item_copy, force_admin);
+        (void)LaunchPinnedItem(item_copy, force_admin, target_monitor);
     };
 
     if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {

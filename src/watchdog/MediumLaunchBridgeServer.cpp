@@ -616,6 +616,28 @@ void ExecuteLaunchPayload(
                     (hdr.flags & kFlagFolderSortAscending) != 0);
             }
 
+            HMONITOR target_monitor = nullptr;
+            if ((hdr.flags & kFlagHasTargetMonitor) != 0) {
+                using FnSetThreadDpiAwarenessContext = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+                static const FnSetThreadDpiAwarenessContext s_set_dpi_ctx = []() noexcept {
+                    HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+                    return (user32 != nullptr)
+                        ? reinterpret_cast<FnSetThreadDpiAwarenessContext>(
+                              ::GetProcAddress(user32, "SetThreadDpiAwarenessContext"))
+                        : nullptr;
+                }();
+                DPI_AWARENESS_CONTEXT prev_dpi_ctx = nullptr;
+                if (s_set_dpi_ctx != nullptr) {
+                    prev_dpi_ctx = s_set_dpi_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                }
+                target_monitor = ::MonitorFromPoint(
+                    POINT{hdr.monitor_pt_x, hdr.monitor_pt_y},
+                    MONITOR_DEFAULTTONEAREST);
+                if (s_set_dpi_ctx != nullptr && prev_dpi_ctx != nullptr) {
+                    (void)s_set_dpi_ctx(prev_dpi_ctx);
+                }
+            }
+
             auto invoke_once = [&](IUnknown* site_ptr, DWORD& err_out, uint32_t& pid_out, bool& has_process) noexcept -> bool {
                 SHELLEXECUTEINFOW sei{};
                 sei.cbSize = sizeof(SHELLEXECUTEINFOW);
@@ -631,6 +653,10 @@ void ExecuteLaunchPayload(
                                 SEE_MASK_FLAG_HINST_IS_SITE |
                                 SEE_MASK_NOASYNC;
                     sei.hInstApp = reinterpret_cast<HINSTANCE>(site_ptr);
+                }
+                if (target_monitor != nullptr) {
+                    sei.fMask |= SEE_MASK_HMONITOR;
+                    sei.hMonitor = target_monitor;
                 }
                 sei.hwnd = nullptr;
                 sei.lpVerb = verb.empty() ? nullptr : verb.c_str();

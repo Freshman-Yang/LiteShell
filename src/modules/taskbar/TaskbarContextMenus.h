@@ -182,7 +182,7 @@ private:
     void PaintMenuFrame();
 
     // Action executors
-    void LaunchPreferredTerminal(bool as_admin);
+    void LaunchPreferredTerminal(bool as_admin, HMONITOR target_monitor = nullptr);
     void LaunchGroupInstance(const TaskbarAppGroup& group, bool as_admin);
     void OpenGroupFileLocation(const TaskbarAppGroup& group);
     void TogglePinGroupToStartMenu(const TaskbarAppGroup& group);

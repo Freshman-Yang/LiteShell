@@ -1102,6 +1102,7 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
         }
         nav_ev.forceNewWindow = true;
         nav_ev.openInNewTab = false;
+        nav_ev.preferredMonitor = monitor_;
         ctx_.eventBus->Publish(nav_ev);
         return;
     }
@@ -1117,13 +1118,15 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
             } else {
                 req.target = std::wstring(shell_view::kVirtualPathControlPanel);
             }
+            req.target_monitor = monitor_;
             os::ProcessLauncher::LaunchAsync(std::move(req));
             return;
         }
         ctx_.pinnedMgr->LaunchPinnedItemWithSelfHealing(
             events::PinTargetArea::Taskbar,
             group.pinned_item,
-            false);
+            false,
+            monitor_);
         return;
     }
 
@@ -1140,12 +1143,13 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
         } else {
             req.target = std::wstring(shell_view::kVirtualPathControlPanel);
         }
+        req.target_monitor = monitor_;
         os::ProcessLauncher::LaunchAsync(std::move(req));
         return;
     }
 
     if (!group.aumid.empty() && group.is_uwp) {
-        os::ProcessLauncher::LaunchUwpByAumidAsync(group.aumid);
+        os::ProcessLauncher::LaunchUwpByAumidAsync(group.aumid, {}, nullptr, monitor_);
         return;
     }
 
@@ -1155,6 +1159,7 @@ void AppButtonsStripView::LaunchGroupNewInstance(const TaskbarAppGroup& group) {
         req.arguments = group.pinned_item.args;
         req.working_dir = group.pinned_item.working_dir;
         req.run_as_admin = group.pinned_item.run_as_admin;
+        req.target_monitor = monitor_;
         os::ProcessLauncher::LaunchAsync(std::move(req));
     }
 }

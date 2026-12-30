@@ -104,6 +104,7 @@ private:
 
     bool is_flyout_visible_ = false;
     bool is_opening_ = false;
+    bool is_applying_geometry_ = false;
     bool is_dragging_window_ = false;
     bool user_dragged_position_ = false;
     bool in_paint_ = false;

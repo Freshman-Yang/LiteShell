@@ -3240,7 +3240,18 @@ void QuickSettingsWindow::ShowFlyout(
     last_open_tick_ms_ = ::GetTickCount64();
     last_deactivate_tick_ms_ = 0;
 
-    SetBounds(main_bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    {
+        struct ScopedRepositionGuard {
+            bool& flag;
+            explicit ScopedRepositionGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~ScopedRepositionGuard() noexcept { flag = false; }
+        } reposition_guard(is_repositioning_);
+
+        SetBounds(main_bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if (GetWindowBounds() != main_bounds_px) {
+            SetBounds(main_bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     if (surface_.GetSizePx() != main_bounds_px.Size() || surface_.GetDpi() != target_dpi) {
@@ -4122,18 +4133,29 @@ void QuickSettingsWindow::RepositionOnActiveMonitor() {
     RepositionOnActiveMonitorImpl(true);
 }
 
-void QuickSettingsWindow::RepositionOnActiveMonitorImpl(bool render_if_visible) {
+void QuickSettingsWindow::RepositionOnActiveMonitorImpl(bool render_if_visible, uint32_t dpi_override) {
     if (!is_flyout_visible_ || !IsValid()) {
         return;
     }
-    uint32_t target_dpi = GetDpi();
-    const RectI main_bounds_px = ComputeMainCardBoundsPx(active_monitor_, target_dpi);
+    uint32_t target_dpi = (dpi_override > 0) ? dpi_override : GetDpi();
+    const RectI main_bounds_px = ComputeMainCardBoundsPx(active_monitor_, target_dpi, dpi_override);
     target_main_bounds_px_ = main_bounds_px;
     last_window_width_dip_ = GetEffectiveFlyoutWidthDip();
     last_window_height_dip_ = ComputeDesiredCardHeightDip(active_monitor_);
 
     suppress_sync_paint_ = true;
-    SetBounds(main_bounds_px, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    {
+        struct ScopedRepositionGuard {
+            bool& flag;
+            explicit ScopedRepositionGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~ScopedRepositionGuard() noexcept { flag = false; }
+        } reposition_guard(is_repositioning_);
+
+        SetBounds(main_bounds_px, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        if (GetWindowBounds() != main_bounds_px) {
+            SetBounds(main_bounds_px, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        }
+    }
     if (surface_.GetSizePx() != main_bounds_px.Size() || surface_.GetDpi() != target_dpi) {
         surface_.Resize(main_bounds_px.Width(), main_bounds_px.Height(), target_dpi);
         widget_host_.SetDpi(target_dpi);
@@ -4158,8 +4180,9 @@ void QuickSettingsWindow::TrimResources() {
 
 RectI QuickSettingsWindow::ComputeMainCardBoundsPx(
     HMONITOR target_monitor,
-    uint32_t& out_dpi) const noexcept {
-    out_dpi = GetDpiForMonitorSafe(target_monitor);
+    uint32_t& out_dpi,
+    uint32_t dpi_override) const noexcept {
+    out_dpi = (dpi_override > 0) ? dpi_override : GetDpiForMonitorSafe(target_monitor);
 
     RectI mon_rect{};
     RectI work_rect{};
@@ -4169,10 +4192,18 @@ RectI QuickSettingsWindow::ComputeMainCardBoundsPx(
         if (const MonitorInfo* mon = ctx_.workAreaMgr->FindMonitor(target_monitor)) {
             mon_rect = mon->monitor_rect;
             work_rect = mon->work_area_rect;
-            out_dpi = mon->dpi;
-            expanded_taskbar_top = mon->taskbar_full_rect.IsEmpty()
-                ? mon->work_area_rect.bottom
-                : mon->taskbar_full_rect.top;
+            if (dpi_override == 0) {
+                out_dpi = mon->dpi;
+            }
+            if (mon->taskbar_full_rect.IsEmpty()) {
+                expanded_taskbar_top = mon->work_area_rect.bottom;
+            } else if (dpi_override == 0 || mon->dpi == out_dpi) {
+                expanded_taskbar_top = mon->taskbar_full_rect.top;
+            } else {
+                expanded_taskbar_top = (std::min)(
+                    work_rect.bottom,
+                    mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi));
+            }
         }
     }
     if (mon_rect.IsEmpty() && target_monitor != nullptr) {
@@ -4761,15 +4792,19 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
     return Win32Window::HandleMessage(msg, wparam, lparam);
 }
 
-void QuickSettingsWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
-    Win32Window::OnDpiChanged(new_dpi, suggested_rect);
-    if (is_flyout_visible_) {
-        RepositionOnActiveMonitor();
-    } else if (surface_.IsValid()) {
-        surface_.Resize(suggested_rect.Width(), suggested_rect.Height(), new_dpi);
+void QuickSettingsWindow::OnDpiChanged(uint32_t new_dpi, const RectI& /*suggested_rect*/) {
+    if (is_repositioning_) {
+        // Suppress Win32Window::OnDpiChanged's suggested_rect override while
+        // ShowFlyout / RepositionOnActiveMonitorImpl is placing the window on a
+        // target monitor with a different DPI.
         widget_host_.SetDpi(new_dpi);
-        widget_host_.UpdateLayout(surface_.GetSizeDip());
-        surface_.Invalidate();
+        return;
+    }
+
+    if (is_flyout_visible_) {
+        RepositionOnActiveMonitorImpl(true, new_dpi);
+    } else {
+        widget_host_.SetDpi(new_dpi);
     }
 }
 

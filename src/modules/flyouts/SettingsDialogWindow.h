@@ -428,6 +428,7 @@ private:
     bool is_visible_ = false;
     bool last_known_power_saver_active_ = false;
     bool is_opening_ = false;
+    bool is_applying_geometry_ = false;
     bool is_dragging_window_ = false;
     bool user_dragged_position_ = false;
     bool in_paint_ = false;

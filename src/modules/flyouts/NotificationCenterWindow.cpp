@@ -1318,7 +1318,18 @@ void NotificationCenterWindow::ApplyDockedGeometry() {
     const bool was_hidden_for_space = hidden_for_insufficient_space_;
     hidden_for_insufficient_space_ = false;
 
-    SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+    {
+        struct ScopedRepositionGuard {
+            bool& flag;
+            explicit ScopedRepositionGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~ScopedRepositionGuard() noexcept { flag = false; }
+        } reposition_guard(is_repositioning_);
+
+        SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        if (GetWindowBounds() != bounds) {
+            SetBounds(bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        }
+    }
     if (is_visible_) {
         SyncDockedZOrder(/*include_show_flag=*/was_hidden_for_space);
     }
@@ -2525,6 +2536,9 @@ void NotificationCenterWindow::OnDpiChanged(uint32_t new_dpi, const RectI& sugge
     (void)suggested_rect;
     active_dpi_ = (new_dpi > 0) ? new_dpi : active_dpi_;
     anim_host_.SetDpi(active_dpi_);
+    if (is_repositioning_) {
+        return;
+    }
     if (is_visible_) {
         ApplyDockedGeometry();
         RenderFrame();

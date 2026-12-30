@@ -1286,10 +1286,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"程序和功能", L"Programs and Features"),
         L'F',
         core::FluentIconGlyph::ViewGrid,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"appwiz.cpl";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1297,10 +1298,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"电源选项", L"Power Options"),
         L'O',
         core::FluentIconGlyph::PowerButton,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"powercfg.cpl";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1308,10 +1310,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"事件查看器", L"Event Viewer"),
         L'V',
         core::FluentIconGlyph::EventLog,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"eventvwr.msc";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1319,10 +1322,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"系统属性", L"System Properties"),
         L'Y',
         core::FluentIconGlyph::Info,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"sysdm.cpl";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1330,10 +1334,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"设备管理器", L"Device Manager"),
         L'M',
         core::FluentIconGlyph::Devices,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"devmgmt.msc";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1341,10 +1346,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"网络连接", L"Network Connections"),
         L'W',
         core::FluentIconGlyph::NetworkEthernet,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"ncpa.cpl";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1352,10 +1358,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"磁盘管理", L"Disk Management"),
         L'K',
         core::FluentIconGlyph::HardDrive,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"diskmgmt.msc";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1363,10 +1370,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"计算机管理", L"Computer Management"),
         L'G',
         core::FluentIconGlyph::ComputerManage,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"compmgmt.msc";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1374,13 +1382,13 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"终端", L"Terminal"),
         L'I',
         core::FluentIconGlyph::Terminal,
-        [this]() { LaunchPreferredTerminal(false); });
+        [this, monitor]() { LaunchPreferredTerminal(false, monitor); });
 
     add_item(
         SelectZhEn(L"终端 (管理员)", L"Terminal (Admin)"),
         L'A',
         core::FluentIconGlyph::ShieldAdmin,
-        [this]() { LaunchPreferredTerminal(true); });
+        [this, monitor]() { LaunchPreferredTerminal(true, monitor); });
 
     add_separator();
 
@@ -1389,10 +1397,11 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         std::wstring(Tr(StringId::TaskbarManager)),
         L'T',
         core::FluentIconGlyph::TaskManager,
-        []() {
+        [monitor]() {
             os::LaunchRequest req{};
             req.target = L"Taskmgr.exe";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         });
 
@@ -1415,12 +1424,13 @@ void TaskbarContextMenus::ShowStartWinXMenu(
         SelectZhEn(L"文件资源管理器", L"File Explorer"),
         L'E',
         core::FluentIconGlyph::FolderOpen,
-        [this]() {
+        [this, monitor]() {
             if (ctx_.eventBus) {
                 events::RequestNavigateAndSelectEvent nav_ev{};
                 nav_ev.folderOrVirtualPath.clear(); // Routes to FileManager default_start_page
                 nav_ev.forceNewWindow = false;
                 nav_ev.openInNewTab = false;
+                nav_ev.preferredMonitor = monitor;
                 ctx_.eventBus->Publish(nav_ev);
             }
         });
@@ -1826,10 +1836,11 @@ void TaskbarContextMenus::ShowBlankAreaMenu(
         tm_entry.label = std::wstring(Tr(StringId::TaskbarManager));
         tm_entry.icon = core::FluentIconGlyph::TaskManager;
         tm_entry.has_icon = true;
-        tm_entry.on_invoke = []() {
+        tm_entry.on_invoke = [monitor]() {
             os::LaunchRequest req{};
             req.target = L"Taskmgr.exe";
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = monitor;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         };
         items_.push_back(std::move(tm_entry));
@@ -1880,10 +1891,11 @@ void TaskbarContextMenus::ShowStatusAreaMenu(
     HMONITOR monitor) {
     items_.clear();
 
-    auto launch_cpl = [](const wchar_t* cpl_target) {
+    auto launch_cpl = [monitor](const wchar_t* cpl_target) {
         os::LaunchRequest req{};
         req.target = cpl_target;
         req.kind = os::LaunchTargetKind::Win32App;
+        req.target_monitor = monitor;
         os::ProcessLauncher::LaunchAsync(std::move(req));
     };
 
@@ -2488,7 +2500,8 @@ void TaskbarContextMenus::OnDeviceLostRecovered() {
 // Action Executors (Win+X, App Group, Process Termination)
 // ============================================================================
 
-void TaskbarContextMenus::LaunchPreferredTerminal(bool as_admin) {
+void TaskbarContextMenus::LaunchPreferredTerminal(bool as_admin, HMONITOR target_monitor) {
+    const HMONITOR resolved_mon = (target_monitor != nullptr) ? target_monitor : active_monitor_;
     // Prefer Windows Terminal (wt.exe) if available in LocalAppData\Microsoft\WindowsApps, else PowerShell
     std::wstring wt_path = os::ProcessLauncher::ExpandEnvStrings(
         L"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe");
@@ -2501,17 +2514,21 @@ void TaskbarContextMenus::LaunchPreferredTerminal(bool as_admin) {
     req.working_dir = default_wd;
     req.kind = os::LaunchTargetKind::Win32App;
     req.run_as_admin = as_admin;
+    req.target_monitor = resolved_mon;
+    req.relocate_to_target_monitor = true;
 
     if (has_wt) {
         os::ProcessLauncher::LaunchAsync(
             std::move(req),
-            [as_admin, default_wd](const Result<os::LaunchOutcome>& res) {
+            [as_admin, default_wd, resolved_mon](const Result<os::LaunchOutcome>& res) {
                 if (res.IsError() && res.Code() != ErrorCode::Cancelled) {
                     os::LaunchRequest fallback{};
                     fallback.target = L"powershell.exe";
                     fallback.working_dir = default_wd;
                     fallback.kind = os::LaunchTargetKind::Win32App;
                     fallback.run_as_admin = as_admin;
+                    fallback.target_monitor = resolved_mon;
+                    fallback.relocate_to_target_monitor = true;
                     os::ProcessLauncher::LaunchAsync(std::move(fallback));
                 }
             });
@@ -2521,13 +2538,18 @@ void TaskbarContextMenus::LaunchPreferredTerminal(bool as_admin) {
 }
 
 void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool as_admin) {
+    const HMONITOR launch_mon = active_monitor_;
     if (IsSettingsGroupMenu(group) && ctx_.eventBus) {
-        POINT pt{};
-        ::GetCursorPos(&pt);
+        HMONITOR mon = launch_mon;
+        if (mon == nullptr) {
+            POINT pt{};
+            ::GetCursorPos(&pt);
+            mon = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        }
         events::RequestToggleFlyoutEvent ev{};
         ev.target = events::FlyoutKind::SettingsDialog;
         ev.mode = events::FlyoutToggleMode::OpenOnly;
-        ev.anchorMonitor = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        ev.anchorMonitor = mon;
         ctx_.eventBus->Publish(ev);
         return;
     }
@@ -2550,6 +2572,7 @@ void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool
         events::RequestNavigateAndSelectEvent nav{};
         nav.folderOrVirtualPath = std::move(start_folder);
         nav.forceNewWindow = true;
+        nav.preferredMonitor = launch_mon;
         ctx_.eventBus->Publish(nav);
         return;
     }
@@ -2566,18 +2589,20 @@ void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool
             } else {
                 req.target = std::wstring(shell_view::kVirtualPathControlPanel);
             }
+            req.target_monitor = launch_mon;
             os::ProcessLauncher::LaunchAsync(std::move(req));
             return;
         }
         ctx_.pinnedMgr->LaunchPinnedItemWithSelfHealing(
             events::PinTargetArea::Taskbar,
             group.pinned_item,
-            as_admin);
+            as_admin,
+            launch_mon);
         return;
     }
 
     if (group.is_uwp && !group.aumid.empty() && !as_admin) {
-        os::ProcessLauncher::LaunchUwpByAumidAsync(group.aumid);
+        os::ProcessLauncher::LaunchUwpByAumidAsync(group.aumid, {}, nullptr, launch_mon);
         return;
     }
 
@@ -2595,6 +2620,7 @@ void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool
         req.kind = group.is_uwp ? os::LaunchTargetKind::UwpApp : os::LaunchTargetKind::AutoDetect;
     }
     req.run_as_admin = as_admin;
+    req.target_monitor = launch_mon;
     os::ProcessLauncher::LaunchAsync(std::move(req));
 }
 
@@ -2624,6 +2650,7 @@ void TaskbarContextMenus::OpenGroupFileLocation(const TaskbarAppGroup& group) {
         nav_ev.selectItemPaths.push_back(expanded);
         nav_ev.forceNewWindow = false;
         nav_ev.openInNewTab = true;
+        nav_ev.preferredMonitor = active_monitor_;
         ctx_.eventBus->Publish(nav_ev);
         return;
     }

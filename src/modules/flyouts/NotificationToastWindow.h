@@ -107,7 +107,7 @@ private:
     bool EnsureWindowAndSurface();
     bool PumpQueueIntoVisible();
     void RecomputeCardLayouts(bool snap_positions);
-    void ResizeAndPositionWindow();
+    void ResizeAndPositionWindow(uint32_t dpi_override = 0);
     void RenderFrame();
     void TickAnimationAndTimers();
 
@@ -124,7 +124,8 @@ private:
     void ResolvePrimaryMonitorMetrics(
         RectI& out_mon_rect,
         int32_t& out_taskbar_top,
-        uint32_t& out_dpi) const noexcept;
+        uint32_t& out_dpi,
+        uint32_t dpi_override = 0) const noexcept;
     [[nodiscard]] float ComputeMaxStackHeightDip(
         const RectI& mon_rect,
         int32_t taskbar_top,
@@ -137,6 +138,7 @@ private:
     SwapChainSurface surface_;
 
     bool is_window_visible_ = false;
+    bool is_applying_geometry_ = false;
     bool frame_timer_armed_ = false;
     bool tracking_mouse_leave_ = false;
     uint64_t last_tick_ms_ = 0;

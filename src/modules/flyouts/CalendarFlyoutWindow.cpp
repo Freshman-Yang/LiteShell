@@ -1492,7 +1492,18 @@ void CalendarFlyoutWindow::ShowFlyout(HMONITOR target_monitor, bool from_keyboar
     last_open_tick_ms_ = ::GetTickCount64();
     last_deactivate_tick_ms_ = 0;
 
-    SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+    {
+        struct ScopedRepositionGuard {
+            bool& flag;
+            explicit ScopedRepositionGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~ScopedRepositionGuard() noexcept { flag = false; }
+        } reposition_guard(is_repositioning_);
+
+        SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        if (GetWindowBounds() != bounds_px) {
+            SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        }
+    }
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     if (surface_.GetSizePx() != bounds_px.Size() || surface_.GetDpi() != target_dpi) {
@@ -1712,18 +1723,31 @@ void CalendarFlyoutWindow::StepBrowsedView(int32_t dir, bool animate) {
     }
 }
 
-void CalendarFlyoutWindow::ApplyCollapseFrameGeometry(float progress) {
+void CalendarFlyoutWindow::ApplyCollapseFrameGeometry(float progress, uint32_t dpi_override) {
     collapse_progress_ = std::clamp(progress, 0.0f, 1.0f);
     if (!IsValid() || !surface_.IsValid()) {
         return;
     }
 
     const float desired_h_dip = LerpFloat(kExpandedHeightDip, kCollapsedHeightDip, collapse_progress_);
-    uint32_t target_dpi = GetDpi();
-    const RectI frame_bounds = ComputeFlyoutBoundsForHeightDip(active_monitor_, desired_h_dip, target_dpi);
+    uint32_t target_dpi = (dpi_override > 0) ? dpi_override : GetDpi();
+    const RectI frame_bounds = ComputeFlyoutBoundsForHeightDip(
+        active_monitor_, desired_h_dip, target_dpi, dpi_override);
     target_bounds_px_ = frame_bounds;
 
     const bool expanding = (frame_bounds.Height() > GetWindowBounds().Height());
+    auto apply_window_bounds = [&]() {
+        struct ScopedRepositionGuard {
+            bool& flag;
+            explicit ScopedRepositionGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~ScopedRepositionGuard() noexcept { flag = false; }
+        } reposition_guard(is_repositioning_);
+
+        SetBounds(frame_bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        if (GetWindowBounds() != frame_bounds) {
+            SetBounds(frame_bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        }
+    };
     auto resize_and_paint = [&]() {
         if (surface_.GetSizePx() != frame_bounds.Size() || surface_.GetDpi() != target_dpi) {
             surface_.Resize(frame_bounds.Width(), frame_bounds.Height(), target_dpi);
@@ -1742,9 +1766,9 @@ void CalendarFlyoutWindow::ApplyCollapseFrameGeometry(float progress) {
 
     if (expanding) {
         resize_and_paint();
-        SetBounds(frame_bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        apply_window_bounds();
     } else {
-        SetBounds(frame_bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS);
+        apply_window_bounds();
         resize_and_paint();
     }
 
@@ -2229,8 +2253,9 @@ void CalendarFlyoutWindow::ResolveMonitorGeometry(
     RectI& out_mon_rect,
     RectI& out_work_rect,
     int32_t& out_expanded_taskbar_top,
-    uint32_t& out_dpi) const noexcept {
-    out_dpi = GetDpiForMonitorSafe(target_monitor);
+    uint32_t& out_dpi,
+    uint32_t dpi_override) const noexcept {
+    out_dpi = (dpi_override > 0) ? dpi_override : GetDpiForMonitorSafe(target_monitor);
     out_mon_rect = {};
     out_work_rect = {};
     out_expanded_taskbar_top = 0;
@@ -2239,10 +2264,18 @@ void CalendarFlyoutWindow::ResolveMonitorGeometry(
         if (const MonitorInfo* mon = ctx_.workAreaMgr->FindMonitor(target_monitor)) {
             out_mon_rect = mon->monitor_rect;
             out_work_rect = mon->work_area_rect;
-            out_dpi = mon->dpi;
-            out_expanded_taskbar_top = mon->taskbar_full_rect.IsEmpty()
-                ? mon->work_area_rect.bottom
-                : mon->taskbar_full_rect.top;
+            if (dpi_override == 0) {
+                out_dpi = mon->dpi;
+            }
+            if (mon->taskbar_full_rect.IsEmpty()) {
+                out_expanded_taskbar_top = mon->work_area_rect.bottom;
+            } else if (dpi_override == 0 || mon->dpi == out_dpi) {
+                out_expanded_taskbar_top = mon->taskbar_full_rect.top;
+            } else {
+                out_expanded_taskbar_top = (std::min)(
+                    out_work_rect.bottom,
+                    out_mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi));
+            }
         }
     }
     if (out_mon_rect.IsEmpty() && target_monitor != nullptr) {
@@ -2267,11 +2300,18 @@ void CalendarFlyoutWindow::ResolveMonitorGeometry(
 RectI CalendarFlyoutWindow::ComputeFlyoutBoundsForHeightDip(
     HMONITOR target_monitor,
     float desired_height_dip,
-    uint32_t& out_dpi) const noexcept {
+    uint32_t& out_dpi,
+    uint32_t dpi_override) const noexcept {
     RectI mon_rect{};
     RectI work_rect{};
     int32_t expanded_taskbar_top = 0;
-    ResolveMonitorGeometry(target_monitor, mon_rect, work_rect, expanded_taskbar_top, out_dpi);
+    ResolveMonitorGeometry(
+        target_monitor,
+        mon_rect,
+        work_rect,
+        expanded_taskbar_top,
+        out_dpi,
+        dpi_override);
 
     const int32_t margin_px = DipToPhysical(kScreenEdgeMarginDip, out_dpi);
     const int32_t width_px = DipToPhysical(kFlyoutWidthDip, out_dpi);
@@ -2488,16 +2528,19 @@ std::optional<LRESULT> CalendarFlyoutWindow::HandleMessage(
     return Win32Window::HandleMessage(msg, wparam, lparam);
 }
 
-void CalendarFlyoutWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
-    Win32Window::OnDpiChanged(new_dpi, suggested_rect);
-    if (surface_.IsValid()) {
-        surface_.Resize(suggested_rect.Width(), suggested_rect.Height(), new_dpi);
+void CalendarFlyoutWindow::OnDpiChanged(uint32_t new_dpi, const RectI& /*suggested_rect*/) {
+    if (is_repositioning_) {
+        // Suppress Win32Window::OnDpiChanged's suggested_rect override while
+        // ShowFlyout / ApplyCollapseFrameGeometry is explicitly placing the window
+        // on a monitor with a different DPI.
         widget_host_.SetDpi(new_dpi);
-        widget_host_.UpdateLayout(surface_.GetSizeDip());
-        surface_.Invalidate();
-        if (is_flyout_visible_ || is_closing_anim_) {
-            widget_host_.RenderToSurface();
-        }
+        return;
+    }
+
+    if (is_flyout_visible_ || is_closing_anim_) {
+        ApplyCollapseFrameGeometry(collapse_progress_, new_dpi);
+    } else {
+        widget_host_.SetDpi(new_dpi);
     }
 }
 

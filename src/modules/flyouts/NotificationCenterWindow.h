@@ -179,6 +179,7 @@ private:
 
     bool initialized_ = false;
     bool is_visible_ = false;
+    bool is_repositioning_ = false;
     bool hidden_for_insufficient_space_ = false;
     bool backdrop_active_ = false;
     bool tracking_mouse_leave_ = false;

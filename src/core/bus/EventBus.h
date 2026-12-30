@@ -240,6 +240,7 @@ struct RequestNavigateAndSelectEvent {
     std::vector<std::wstring> selectItemPaths;
     bool forceNewWindow{false};
     bool openInNewTab{true};
+    HMONITOR preferredMonitor{nullptr};
 };
 
 // ----------------------------------------------------------------------------

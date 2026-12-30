@@ -926,12 +926,13 @@ void AltTabSwitcherWindow::UpdatePlacementAndResize() {
     const int32_t x_px = target_work_area_px_.left + (target_work_area_px_.Width() - w_px) / 2;
     const int32_t y_px = target_work_area_px_.top + (target_work_area_px_.Height() - h_px) / 2;
 
+    is_applying_geometry_ = true;
     SetBounds(
         RectI::FromXYWH(x_px, y_px, w_px, h_px),
         SWP_NOACTIVATE | (is_shown_ ? SWP_SHOWWINDOW : 0));
+    is_applying_geometry_ = false;
 
-    const uint32_t actual_dpi = (GetDpi() >= 96) ? GetDpi() : target_dpi;
-    surface_.Resize(w_px, h_px, actual_dpi);
+    surface_.Resize(w_px, h_px, target_dpi);
 }
 
 void AltTabSwitcherWindow::SyncVisibleDwmThumbnails() {
@@ -996,7 +997,12 @@ void AltTabSwitcherWindow::SyncVisibleDwmThumbnails() {
             continue;
         }
 
-        const RectI box_px = DipToPxRect(card.preview_box_rect_dip);
+        const uint32_t eff_dpi = GetEffectiveDpi();
+        const RectI box_px{
+            DipToPhysical(card.preview_box_rect_dip.left, eff_dpi),
+            DipToPhysical(card.preview_box_rect_dip.top, eff_dpi),
+            DipToPhysical(card.preview_box_rect_dip.right, eff_dpi),
+            DipToPhysical(card.preview_box_rect_dip.bottom, eff_dpi)};
         int32_t src_w = card.source_size_px.width;
         int32_t src_h = card.source_size_px.height;
         if (card.instance.thumbnail_clip.has_value() &&
@@ -1041,7 +1047,7 @@ void AltTabSwitcherWindow::PaintFrame() {
     }
 
     const SizeF size_dip = surface_.GetSizeDip();
-    const uint32_t dpi = (GetDpi() >= 96) ? GetDpi() : 96;
+    const uint32_t dpi = GetEffectiveDpi();
 
     float outer_radius = 12.0f;
     ColorRgba bg_col = ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::BgElevated);
@@ -1199,12 +1205,20 @@ void AltTabSwitcherWindow::PaintFrame() {
                     : nullptr;
             if (snap_bmp != nullptr) {
                 const D2D1_SIZE_U snap_sz = snap_bmp->GetPixelSize();
-                const RectI box_px = DipToPxRect(pbox);
+                const RectI box_px{
+                    DipToPhysical(pbox.left, dpi),
+                    DipToPhysical(pbox.top, dpi),
+                    DipToPhysical(pbox.right, dpi),
+                    DipToPhysical(pbox.bottom, dpi)};
                 const RectI fit_px = FitAspectRatioBox(
                     box_px,
                     static_cast<int32_t>(snap_sz.width),
                     static_cast<int32_t>(snap_sz.height));
-                const RectF fit_dip = PxToDipRect(fit_px);
+                const RectF fit_dip{
+                    PhysicalToDip(fit_px.left, dpi),
+                    PhysicalToDip(fit_px.top, dpi),
+                    PhysicalToDip(fit_px.right, dpi),
+                    PhysicalToDip(fit_px.bottom, dpi)};
                 dc->DrawBitmap(
                     snap_bmp,
                     D2D1::RectF(fit_dip.left, fit_dip.top, fit_dip.right, fit_dip.bottom),
@@ -1335,6 +1349,9 @@ ID2D1Bitmap1* AltTabSwitcherWindow::ResolveCardIconBitmap(
 }
 
 void AltTabSwitcherWindow::OnDpiChanged(uint32_t /*new_dpi*/, const RectI& /*suggested_rect*/) {
+    if (is_applying_geometry_) {
+        return;
+    }
     if (is_shown_) {
         ComputeAdaptiveRowLayout();
         (void)EnsureSelectedCardVisible();
@@ -1429,9 +1446,10 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
                 }
             }
 
+            const uint32_t eff_dpi = GetEffectiveDpi();
             const PointF local_dip{
-                PxToDip(GET_X_LPARAM(lparam)),
-                PxToDip(GET_Y_LPARAM(lparam))};
+                PhysicalToDip(GET_X_LPARAM(lparam), eff_dpi),
+                PhysicalToDip(GET_Y_LPARAM(lparam), eff_dpi)};
 
             if (scrollbar_.dragging) {
                 if (!HasScrollbar()) {
@@ -1542,9 +1560,10 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
                 return 0;
             }
             mouse_hover_armed_ = true;
+            const uint32_t eff_dpi = GetEffectiveDpi();
             const PointF local_dip{
-                PxToDip(GET_X_LPARAM(lparam)),
-                PxToDip(GET_Y_LPARAM(lparam))};
+                PhysicalToDip(GET_X_LPARAM(lparam), eff_dpi),
+                PhysicalToDip(GET_Y_LPARAM(lparam), eff_dpi)};
             if (HasScrollbar()) {
                 const RectF sb_track = GetScrollbarTrackRect();
                 const float stride = GetRowStrideDip();
@@ -1581,9 +1600,10 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
             if (!is_shown_) {
                 return 0;
             }
+            const uint32_t eff_dpi = GetEffectiveDpi();
             const PointF local_dip{
-                PxToDip(GET_X_LPARAM(lparam)),
-                PxToDip(GET_Y_LPARAM(lparam))};
+                PhysicalToDip(GET_X_LPARAM(lparam), eff_dpi),
+                PhysicalToDip(GET_Y_LPARAM(lparam), eff_dpi)};
             if (scrollbar_.dragging) {
                 (void)scrollbar_.HandleMouseUp(HasScrollbar(), GetScrollbarTrackRect(), local_dip);
                 scrollbar_drag_offset_dip_ = static_cast<float>(top_visible_row_) * GetRowStrideDip();

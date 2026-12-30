@@ -2272,16 +2272,21 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
     }
 
     auto OpenInLiteShellFileManager = [this](const std::wstring& path) {
+        const HMONITOR launch_mon = (GetHwnd() != nullptr)
+            ? ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST)
+            : nullptr;
         HideWindow(true);
         if (ctx_.eventBus != nullptr) {
             events::RequestNavigateAndSelectEvent nav{};
             nav.folderOrVirtualPath = path;
             nav.forceNewWindow = false;
+            nav.preferredMonitor = launch_mon;
             ctx_.eventBus->Publish(nav);
         } else {
             os::LaunchRequest req{};
             req.target = path;
             req.kind = os::LaunchTargetKind::FolderPath;
+            req.target_monitor = launch_mon;
             os::ProcessLauncher::LaunchAsync(std::move(req));
         }
     };
@@ -2397,11 +2402,15 @@ void LauncherFlyoutWindow::ExecuteItem(const SearchItem& item) {
     if (is_explorer_exe) {
         if (StartsWithIgnoreCaseWide(shell_arg, L"shell:::{") ||
             shell_arg.starts_with(L"::{")) {
+            const HMONITOR launch_mon = (GetHwnd() != nullptr)
+                ? ::MonitorFromWindow(GetHwnd(), MONITOR_DEFAULTTONEAREST)
+                : nullptr;
             HideWindow(true, true);
             os::LaunchRequest req{};
             req.target = L"explorer.exe";
             req.arguments = shell_arg;
             req.kind = os::LaunchTargetKind::Win32App;
+            req.target_monitor = launch_mon;
             os::ProcessLauncher::LaunchAsync(std::move(req));
             return;
         }
@@ -3236,8 +3245,14 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
         }
 
         case WM_DPICHANGED: {
-            m_currentDpi = HIWORD(wParam);
-            UpdateDpiResources();
+            const UINT newDpi = HIWORD(wParam);
+            if (newDpi != m_currentDpi) {
+                m_currentDpi = newDpi;
+                UpdateDpiResources();
+            }
+            if (m_isShowing) {
+                return 0;
+            }
             const RECT* prcNewWindow = reinterpret_cast<const RECT*>(lParam);
 
             MONITORINFO mi{sizeof(mi)};

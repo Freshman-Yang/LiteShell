@@ -705,6 +705,9 @@ bool SnapLayoutOverlay::EnsurePillWindowAndSurface(const RectI& bounds_px, uint3
                         ::EndPaint(hwnd, &ps);
                         return 0;
                     }
+                    case WM_DPICHANGED:
+                        // Pill bounds & DPI are always computed explicitly from target monitor.
+                        return 0;
                     default:
                         return std::nullopt;
                 }
@@ -1482,6 +1485,12 @@ std::optional<LRESULT> SnapLayoutOverlay::HandleMessage(
             break;
     }
     return Win32Window::HandleMessage(msg, wparam, lparam);
+}
+
+void SnapLayoutOverlay::OnDpiChanged(uint32_t /*new_dpi*/, const RectI& /*suggested_rect*/) {
+    // Overlay bounds & DPI are always computed explicitly from the target monitor in
+    // EnsureOverlayWindowAndSurface(); suppress Win32Window::OnDpiChanged() so Windows'
+    // suggested_rect never double-scales or shifts the bar across monitors.
 }
 
 void SnapLayoutOverlay::OnPaint() {

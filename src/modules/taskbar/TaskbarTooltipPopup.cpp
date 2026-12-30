@@ -294,7 +294,9 @@ void TaskbarTooltipPopup::MeasureAndPositionPopup() {
     }
 
     const RectI bounds = RectI::FromXYWH(x_px, y_px, w_px, h_px);
+    is_applying_geometry_ = true;
     SetBounds(bounds, SWP_NOACTIVATE | (is_visible_ ? SWP_SHOWWINDOW : 0));
+    is_applying_geometry_ = false;
     surface_.Resize(w_px, h_px, dpi);
 }
 
@@ -425,7 +427,11 @@ void TaskbarTooltipPopup::OnDeviceLostRecovered() {
 }
 
 void TaskbarTooltipPopup::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
-    os::Win32Window::OnDpiChanged(new_dpi, suggested_rect);
+    (void)new_dpi;
+    (void)suggested_rect;
+    if (is_applying_geometry_) {
+        return;
+    }
     if (is_visible_) {
         MeasureAndPositionPopup();
         PaintTooltipFrame();

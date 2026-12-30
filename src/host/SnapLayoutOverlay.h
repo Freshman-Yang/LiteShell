@@ -78,6 +78,7 @@ public:
 
 protected:
     std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override;
+    void OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) override;
     void OnPaint() override;
 
 private:

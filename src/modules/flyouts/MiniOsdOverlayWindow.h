@@ -52,7 +52,7 @@ public:
 
     void RefreshThemeAndMaterial();
     void OnDeviceLostRecovered();
-    void RepositionOnActiveMonitor();
+    void RepositionOnActiveMonitor(uint32_t dpi_override = 0);
     void TrimResources();
 
 protected:
@@ -76,7 +76,8 @@ private:
     [[nodiscard]] RectI ComputePillBoundsPx(
         HMONITOR target_monitor,
         float pill_width_dip,
-        uint32_t& out_dpi) const noexcept;
+        uint32_t& out_dpi,
+        uint32_t dpi_override = 0) const noexcept;
     [[nodiscard]] FluentIconGlyph ResolveCurrentGlyph() const noexcept;
 
     ShellHostContext ctx_{};
@@ -86,6 +87,7 @@ private:
 
     bool is_osd_visible_ = false;
     bool is_fading_out_ = false;
+    bool is_applying_geometry_ = false;
     bool backdrop_active_ = false;
     float corner_radius_dip_ = 8.0f;
     bool auto_hide_timer_armed_ = false;

@@ -2399,7 +2399,10 @@ private:
             &open_externally);
 
         if (open_externally || IsExternalSystemShellPath(parsed.folder_or_virtual_path)) {
-            os::ProcessLauncher::OpenUriAsync(parsed.folder_or_virtual_path);
+            os::ProcessLauncher::OpenUriAsync(
+                parsed.folder_or_virtual_path,
+                nullptr,
+                ev.preferredMonitor);
             return;
         }
 
@@ -2454,7 +2457,10 @@ private:
         CreateAndShowExplorerWindow(
             parsed.folder_or_virtual_path,
             parsed.select_item_paths,
-            std::nullopt);
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            ev.preferredMonitor);
     }
 
     void PromoteBundleToMruFront(size_t index) {
@@ -2498,7 +2504,8 @@ private:
         std::vector<std::wstring> select_items,
         std::optional<ExplorerTabState> transferred_tab,
         std::optional<RectI> explicit_normal_bounds_px = std::nullopt,
-        std::optional<bool> explicit_maximized = std::nullopt) {
+        std::optional<bool> explicit_maximized = std::nullopt,
+        HMONITOR preferred_monitor = nullptr) {
         auto bundle = std::make_unique<ManagedExplorerWindowBundle>();
         bundle->window = std::make_unique<FileExplorerWindow>();
         bundle->this_pc_view = std::make_shared<ThisPcDrivesView>();
@@ -3137,7 +3144,8 @@ private:
                 std::move(select_items),
                 std::move(transferred_tab),
                 explicit_normal_bounds_px,
-                explicit_maximized)) {
+                explicit_maximized,
+                preferred_monitor)) {
             return nullptr;
         }
 

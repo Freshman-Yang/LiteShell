@@ -138,14 +138,18 @@ public:
         bool run_as_admin);
 
     // Launches a decoupled PinnedAppItem via ProcessLauncher or FileManager navigation event.
-    bool LaunchPinnedItem(const core::PinnedAppItem& item, bool force_admin = false);
+    bool LaunchPinnedItem(
+        const core::PinnedAppItem& item,
+        bool force_admin = false,
+        HMONITOR target_monitor = nullptr);
 
     // Checks local Win32/folder targets off the UI thread before launching; if missing, opens
     // a unified Unpin / Relocate / Keep self-healing dialog on the main thread for Start Menu or Taskbar.
     void LaunchPinnedItemWithSelfHealing(
         events::PinTargetArea area,
         const core::PinnedAppItem& item,
-        bool force_admin = false);
+        bool force_admin = false,
+        HMONITOR target_monitor = nullptr);
 
     // ------------------------------------------------------------------------
     // On-Demand Texture Loading & Icon Cache Pre-Baking

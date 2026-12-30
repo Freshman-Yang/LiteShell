@@ -252,9 +252,29 @@ struct PendingUserLaunchState {
     std::wstring expected_exe_path;
 };
 
+struct PendingLaunchRelocationState {
+    uint64_t token = 0;
+    uint64_t deadline_ms = 0;
+    HMONITOR target_monitor = nullptr;
+    ShellHooks::LaunchRelocateMatcher matcher = ShellHooks::LaunchRelocateMatcher::None;
+    std::vector<HWND> excluded_hwnds;
+};
+
+struct PendingRelocationSettleState {
+    HWND hwnd = nullptr;
+    HMONITOR target_monitor = nullptr;
+    bool restore_maximized = false;
+    bool enforce_center = false;
+    uint8_t remaining_passes = 0;
+    uint8_t total_passes = 0;
+};
+
 std::mutex g_pending_launch_mutex;
 PendingUserLaunchState g_pending_launch{};
 std::atomic<uint64_t> g_pending_launch_deadline_atomic{0};
+PendingLaunchRelocationState g_pending_relocate{};
+std::atomic<uint64_t> g_pending_relocate_deadline_atomic{0};
+PendingRelocationSettleState g_pending_relocate_settle{};
 HWND g_recent_promoted_hwnd = nullptr;
 uint64_t g_recent_promoted_deadline_ms = 0;
 std::atomic<uint64_t> g_recent_promoted_deadline_atomic{0};
@@ -267,6 +287,406 @@ void ClearPendingUserLaunchIfTokenMatches(uint64_t token, bool force_clear = fal
     if (force_clear || g_pending_launch.token == token) {
         g_pending_launch = {};
         g_pending_launch_deadline_atomic.store(0, std::memory_order_release);
+    }
+}
+
+void ClearPendingLaunchRelocationIfTokenMatches(uint64_t token, bool force_clear = false) noexcept {
+    std::scoped_lock lock(g_pending_launch_mutex);
+    if (force_clear || g_pending_relocate.token == token) {
+        g_pending_relocate = {};
+        g_pending_relocate_deadline_atomic.store(0, std::memory_order_release);
+    }
+}
+
+[[nodiscard]] std::wstring_view ExtractImageBasenameView(std::wstring_view path) noexcept {
+    const size_t slash = path.find_last_of(L"\\/");
+    return (slash != std::wstring_view::npos) ? path.substr(slash + 1) : path;
+}
+
+[[nodiscard]] bool EqualsAsciiIgnoreCase(std::wstring_view a, std::wstring_view b) noexcept {
+    return a.size() == b.size() && ::_wcsnicmp(a.data(), b.data(), a.size()) == 0;
+}
+
+[[nodiscard]] bool StartsWithAsciiIgnoreCase(std::wstring_view s, std::wstring_view prefix) noexcept {
+    return s.size() >= prefix.size() && ::_wcsnicmp(s.data(), prefix.data(), prefix.size()) == 0;
+}
+
+[[nodiscard]] UINT QueryMonitorDpiSafe(HMONITOR monitor) noexcept {
+    if (monitor == nullptr) {
+        return 96u;
+    }
+    using FnGetDpiForMonitor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static const FnGetDpiForMonitor s_get_dpi_for_monitor = []() noexcept {
+        HMODULE shcore = ::GetModuleHandleW(L"shcore.dll");
+        if (shcore == nullptr) {
+            shcore = ::LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        return (shcore != nullptr)
+            ? reinterpret_cast<FnGetDpiForMonitor>(::GetProcAddress(shcore, "GetDpiForMonitor"))
+            : nullptr;
+    }();
+    UINT dpi_x = 96u;
+    UINT dpi_y = 96u;
+    if (s_get_dpi_for_monitor != nullptr &&
+        SUCCEEDED(s_get_dpi_for_monitor(monitor, 0 /* MDT_EFFECTIVE_DPI */, &dpi_x, &dpi_y)) &&
+        dpi_x >= 96u) {
+        return dpi_x;
+    }
+    return 96u;
+}
+
+[[nodiscard]] bool IsWindowPerMonitorDpiAware(HWND hwnd) noexcept {
+    using FnGetWindowDpiAwarenessContext = DPI_AWARENESS_CONTEXT(WINAPI*)(HWND);
+    using FnGetAwarenessFromDpiAwarenessContext = DPI_AWARENESS(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    static const auto s_get_ctx = []() noexcept {
+        HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+        return (user32 != nullptr)
+            ? reinterpret_cast<FnGetWindowDpiAwarenessContext>(
+                  ::GetProcAddress(user32, "GetWindowDpiAwarenessContext"))
+            : nullptr;
+    }();
+    static const auto s_get_awareness = []() noexcept {
+        HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+        return (user32 != nullptr)
+            ? reinterpret_cast<FnGetAwarenessFromDpiAwarenessContext>(
+                  ::GetProcAddress(user32, "GetAwarenessFromDpiAwarenessContext"))
+            : nullptr;
+    }();
+    if (s_get_ctx == nullptr || s_get_awareness == nullptr) {
+        return false;
+    }
+    const DPI_AWARENESS_CONTEXT ctx = s_get_ctx(hwnd);
+    return ctx != nullptr && s_get_awareness(ctx) == DPI_AWARENESS_PER_MONITOR_AWARE;
+}
+
+[[nodiscard]] bool IsRelocatableTopLevelWindow(
+    HWND hwnd,
+    ShellHooks::LaunchRelocateMatcher matcher,
+    std::wstring_view class_name) noexcept {
+    if (hwnd == nullptr || !::IsWindow(hwnd) || !::IsWindowVisible(hwnd) ||
+        ::IsIconic(hwnd) || ShellHooks::IsWindowCloaked(hwnd)) {
+        return false;
+    }
+    if (::GetAncestor(hwnd, GA_ROOT) != hwnd) {
+        return false;
+    }
+    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((style & WS_CHILD) != 0 ||
+        (ex_style & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) != 0) {
+        return false;
+    }
+    RECT rc{};
+    if (!::GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 64 || (rc.bottom - rc.top) < 64) {
+        return false;
+    }
+    if (ShellHooks::IsEligibleTaskbarWindow(hwnd)) {
+        return true;
+    }
+    // Classic Win32 Control Panel PropertySheets (e.g. sysdm.cpl -> SystemPropertiesComputerName /
+    // rundll32.exe) are #32770 dialogs owned by a hidden 0x0 helper window.
+    if (matcher == ShellHooks::LaunchRelocateMatcher::ControlPanelCpl &&
+        class_name == L"#32770") {
+        const HWND owner = ::GetWindow(hwnd, GW_OWNER);
+        return (owner == nullptr || !::IsWindowVisible(owner));
+    }
+    return false;
+}
+
+[[nodiscard]] bool DoesWindowMatchRelocateMatcher(
+    DWORD wnd_pid,
+    std::wstring_view class_name,
+    ShellHooks::LaunchRelocateMatcher matcher) noexcept {
+    switch (matcher) {
+        case ShellHooks::LaunchRelocateMatcher::MmcConsole: {
+            if (EqualsAsciiIgnoreCase(class_name, L"MMCMainFrame")) {
+                return true;
+            }
+            const std::wstring img = QueryProcessImagePathQuick(wnd_pid);
+            return EqualsAsciiIgnoreCase(ExtractImageBasenameView(img), L"mmc.exe");
+        }
+        case ShellHooks::LaunchRelocateMatcher::ControlPanelCpl: {
+            const bool is_cabinet = EqualsAsciiIgnoreCase(class_name, L"CabinetWClass");
+            const bool is_dialog = (!is_cabinet && class_name == L"#32770");
+            if (!is_cabinet && !is_dialog) {
+                return false;
+            }
+            const std::wstring img = QueryProcessImagePathQuick(wnd_pid);
+            const std::wstring_view base = ExtractImageBasenameView(img);
+            if (is_cabinet) {
+                return EqualsAsciiIgnoreCase(base, L"explorer.exe");
+            }
+            return EqualsAsciiIgnoreCase(base, L"rundll32.exe") ||
+                   EqualsAsciiIgnoreCase(base, L"control.exe") ||
+                   EqualsAsciiIgnoreCase(base, L"dllhost.exe") ||
+                   StartsWithAsciiIgnoreCase(base, L"systemproperties");
+        }
+        case ShellHooks::LaunchRelocateMatcher::TaskManager: {
+            if (EqualsAsciiIgnoreCase(class_name, L"TaskManagerWindow")) {
+                return true;
+            }
+            const std::wstring img = QueryProcessImagePathQuick(wnd_pid);
+            return EqualsAsciiIgnoreCase(ExtractImageBasenameView(img), L"taskmgr.exe");
+        }
+        case ShellHooks::LaunchRelocateMatcher::Terminal: {
+            if (EqualsAsciiIgnoreCase(class_name, L"CASCADIA_HOSTING_WINDOW_CLASS") ||
+                EqualsAsciiIgnoreCase(class_name, L"ConsoleWindowClass")) {
+                return true;
+            }
+            const std::wstring img = QueryProcessImagePathQuick(wnd_pid);
+            const std::wstring_view base = ExtractImageBasenameView(img);
+            return EqualsAsciiIgnoreCase(base, L"windowsterminal.exe") ||
+                   EqualsAsciiIgnoreCase(base, L"powershell.exe") ||
+                   EqualsAsciiIgnoreCase(base, L"pwsh.exe") ||
+                   EqualsAsciiIgnoreCase(base, L"cmd.exe") ||
+                   EqualsAsciiIgnoreCase(base, L"conhost.exe");
+        }
+        case ShellHooks::LaunchRelocateMatcher::None:
+        default:
+            return false;
+    }
+}
+
+void MoveWindowCenteredToWorkArea(
+    HWND hwnd,
+    const RECT& work,
+    int cur_w,
+    int cur_h,
+    int est_w,
+    int est_h) noexcept {
+    const int work_w = work.right - work.left;
+    const int work_h = work.bottom - work.top;
+    const bool resizable = (::GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME) != 0;
+    if (resizable && (cur_w > work_w || cur_h > work_h)) {
+        const int clamped_w = (std::min)(cur_w, work_w);
+        const int clamped_h = (std::min)(cur_h, work_h);
+        const int cx = work.left + (std::max)(0, (work_w - clamped_w) / 2);
+        const int cy = work.top + (std::max)(0, (work_h - clamped_h) / 2);
+        (void)::SetWindowPos(
+            hwnd,
+            nullptr,
+            cx,
+            cy,
+            clamped_w,
+            clamped_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        return;
+    }
+    const int target_x = work.left + (std::max)(0, (work_w - est_w) / 2);
+    const int target_y = work.top + (std::max)(0, (work_h - est_h) / 2);
+    (void)::SetWindowPos(
+        hwnd,
+        nullptr,
+        target_x,
+        target_y,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+}
+
+void PerformWindowMonitorRelocationStep(
+    HWND hwnd,
+    HMONITOR target_monitor,
+    bool is_settle_pass,
+    bool& inout_restore_maximized,
+    bool& inout_enforce_center) noexcept {
+    if (hwnd == nullptr || target_monitor == nullptr || !::IsWindow(hwnd) ||
+        !::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) {
+        return;
+    }
+
+    MONITORINFO target_mi{};
+    target_mi.cbSize = sizeof(target_mi);
+    if (::GetMonitorInfoW(target_monitor, &target_mi) == FALSE) {
+        return;
+    }
+
+    const RECT work = target_mi.rcWork;
+    const int work_w = work.right - work.left;
+    const int work_h = work.bottom - work.top;
+    if (work_w <= 0 || work_h <= 0) {
+        return;
+    }
+
+    const HMONITOR cur_mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    const bool zoomed = (::IsZoomed(hwnd) != FALSE);
+
+    RECT rc{};
+    if (::GetWindowRect(hwnd, &rc) == FALSE) {
+        return;
+    }
+    const int cur_w = rc.right - rc.left;
+    const int cur_h = rc.bottom - rc.top;
+    if (cur_w <= 0 || cur_h <= 0) {
+        return;
+    }
+
+    if (!is_settle_pass) {
+        if (cur_mon == target_monitor) {
+            return;
+        }
+        if (zoomed) {
+            // Un-maximize first and let the settle pass move once normal so cross-process
+            // SW_SHOWNORMAL does not race ahead/behind SetWindowPos and restore rcNormalPosition.
+            inout_restore_maximized = true;
+            (void)::ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+            return;
+        }
+        int est_w = cur_w;
+        int est_h = cur_h;
+        if (IsWindowPerMonitorDpiAware(hwnd)) {
+            const UINT cur_dpi = QueryMonitorDpiSafe(cur_mon);
+            const UINT target_dpi = QueryMonitorDpiSafe(target_monitor);
+            if (cur_dpi != 0 && target_dpi != 0 && cur_dpi != target_dpi) {
+                est_w = ::MulDiv(cur_w, static_cast<int>(target_dpi), static_cast<int>(cur_dpi));
+                est_h = ::MulDiv(cur_h, static_cast<int>(target_dpi), static_cast<int>(cur_dpi));
+            }
+        }
+        MoveWindowCenteredToWorkArea(hwnd, work, cur_w, cur_h, est_w, est_h);
+        return;
+    }
+
+    // Settle pass: restore maximized state once landed on target monitor, or re-center/clamp
+    // after cross-DPI WM_DPICHANGED resizing / late app-side SetWindowPlacement.
+    if (inout_restore_maximized) {
+        if (zoomed) {
+            if (cur_mon == target_monitor) {
+                inout_restore_maximized = false;
+            } else {
+                (void)::ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+            }
+            return;
+        }
+        if (cur_mon != target_monitor) {
+            MoveWindowCenteredToWorkArea(hwnd, work, cur_w, cur_h, cur_w, cur_h);
+        } else {
+            (void)::ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
+            inout_restore_maximized = false;
+        }
+        return;
+    }
+
+    if (zoomed && cur_mon == target_monitor) {
+        return;
+    }
+
+    const int ideal_x = work.left + (std::max)(0, (work_w - cur_w) / 2);
+    const int ideal_y = work.top + (std::max)(0, (work_h - cur_h) / 2);
+    const bool wrong_monitor = (cur_mon != target_monitor);
+    if (wrong_monitor) {
+        inout_enforce_center = true;
+    }
+    const bool clipped =
+        (rc.left < work.left || rc.top < work.top ||
+         rc.right > work.right || rc.bottom > work.bottom);
+    const bool off_center =
+        inout_enforce_center &&
+        (std::abs(rc.left - ideal_x) > 48 || std::abs(rc.top - ideal_y) > 48);
+
+    if (!wrong_monitor && !clipped && !off_center) {
+        return;
+    }
+
+    if (zoomed && wrong_monitor) {
+        inout_restore_maximized = true;
+        (void)::ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+        return;
+    }
+
+    MoveWindowCenteredToWorkArea(hwnd, work, cur_w, cur_h, cur_w, cur_h);
+}
+
+void TryRelocatePendingUserLaunchWindow(
+    HWND hwnd,
+    HWND timer_host_hwnd,
+    UINT_PTR settle_timer_id,
+    UINT settle_interval_ms,
+    bool& timer_armed) noexcept {
+    const uint64_t deadline_fast =
+        g_pending_relocate_deadline_atomic.load(std::memory_order_acquire);
+    if (deadline_fast == 0 || hwnd == nullptr || !::IsWindow(hwnd)) {
+        return;
+    }
+
+    const uint64_t now_ms = ::GetTickCount64();
+    if (now_ms > deadline_fast) {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        if (g_pending_relocate.deadline_ms != 0 && now_ms > g_pending_relocate.deadline_ms) {
+            g_pending_relocate = {};
+            g_pending_relocate_deadline_atomic.store(0, std::memory_order_release);
+        }
+        return;
+    }
+
+    const DWORD self_pid = ::GetCurrentProcessId();
+    DWORD wnd_pid = 0;
+    ::GetWindowThreadProcessId(hwnd, &wnd_pid);
+    if (wnd_pid == 0 || wnd_pid == self_pid || hwnd == ::GetShellWindow()) {
+        return;
+    }
+
+    PendingLaunchRelocationState snap{};
+    {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        snap = g_pending_relocate;
+    }
+    if (snap.token == 0 || snap.target_monitor == nullptr ||
+        snap.matcher == ShellHooks::LaunchRelocateMatcher::None ||
+        now_ms > snap.deadline_ms) {
+        ClearPendingLaunchRelocationIfTokenMatches(snap.token);
+        return;
+    }
+
+    wchar_t class_buf[128]{};
+    const int class_len = ::GetClassNameW(hwnd, class_buf, static_cast<int>(std::size(class_buf)));
+    const std::wstring_view class_name(
+        class_buf, class_len > 0 ? static_cast<size_t>(class_len) : 0u);
+
+    if (!IsRelocatableTopLevelWindow(hwnd, snap.matcher, class_name)) {
+        return;
+    }
+
+    if (std::find(snap.excluded_hwnds.begin(), snap.excluded_hwnds.end(), hwnd) !=
+        snap.excluded_hwnds.end()) {
+        return;
+    }
+
+    if (!DoesWindowMatchRelocateMatcher(wnd_pid, class_name, snap.matcher)) {
+        return;
+    }
+
+    // Consume one-shot pending launch relocation now that we matched the new window.
+    ClearPendingLaunchRelocationIfTokenMatches(snap.token);
+
+    bool restore_maximized = false;
+    const HMONITOR cur_mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    const bool needs_move = (cur_mon != snap.target_monitor);
+    bool enforce_center = needs_move;
+    if (needs_move) {
+        PerformWindowMonitorRelocationStep(
+            hwnd,
+            snap.target_monitor,
+            /*is_settle_pass=*/false,
+            restore_maximized,
+            enforce_center);
+    }
+
+    // Arm short settle passes for cross-DPI WM_DPICHANGED re-centering and late app
+    // SetWindowPlacement (notably mmc.exe restoring hardcoded .msc XML coordinates).
+    if ((needs_move || snap.matcher == ShellHooks::LaunchRelocateMatcher::MmcConsole) &&
+        timer_host_hwnd != nullptr && ::IsWindow(timer_host_hwnd)) {
+        {
+            std::scoped_lock lock(g_pending_launch_mutex);
+            g_pending_relocate_settle.hwnd = hwnd;
+            g_pending_relocate_settle.target_monitor = snap.target_monitor;
+            g_pending_relocate_settle.restore_maximized = restore_maximized;
+            g_pending_relocate_settle.enforce_center = enforce_center;
+            g_pending_relocate_settle.remaining_passes = 2u;
+            g_pending_relocate_settle.total_passes = 0u;
+        }
+        if (::SetTimer(timer_host_hwnd, settle_timer_id, settle_interval_ms, nullptr) != 0) {
+            timer_armed = true;
+        }
     }
 }
 
@@ -680,6 +1100,9 @@ void ShellHooks::Shutdown() noexcept {
         if (title_timer_armed_) {
             ::KillTimer(host_hwnd_, kTimerIdCoalescedTitle);
         }
+        if (relocate_settle_timer_armed_) {
+            ::KillTimer(host_hwnd_, kTimerIdLaunchRelocateSettle);
+        }
         if (shell_hook_registered_) {
             if (auto reg_shell_hook = GetRegisterShellHookFn()) {
                 (void)reg_shell_hook(host_hwnd_, 0u);
@@ -689,6 +1112,11 @@ void ShellHooks::Shutdown() noexcept {
     }
     location_timer_armed_ = false;
     title_timer_armed_ = false;
+    relocate_settle_timer_armed_ = false;
+    {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        g_pending_relocate_settle = {};
+    }
     active_move_size_hwnd_ = nullptr;
     pending_location_hwnds_.clear();
     pending_title_hwnds_.clear();
@@ -728,6 +1156,48 @@ bool ShellHooks::ProcessWindowMessage(
             FlushCoalescedTitleEvents();
             return true;
         }
+        if (wparam == kTimerIdLaunchRelocateSettle) {
+            PendingRelocationSettleState settle{};
+            {
+                std::scoped_lock lock(g_pending_launch_mutex);
+                settle = g_pending_relocate_settle;
+            }
+            bool keep_armed = false;
+            if (settle.hwnd != nullptr && settle.target_monitor != nullptr &&
+                (settle.remaining_passes > 0 || settle.restore_maximized) &&
+                settle.total_passes < 4u && ::IsWindow(settle.hwnd) &&
+                ::IsWindowVisible(settle.hwnd) && !::IsIconic(settle.hwnd) &&
+                (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                PerformWindowMonitorRelocationStep(
+                    settle.hwnd,
+                    settle.target_monitor,
+                    /*is_settle_pass=*/true,
+                    settle.restore_maximized,
+                    settle.enforce_center);
+                if (settle.remaining_passes > 0) {
+                    --settle.remaining_passes;
+                }
+                ++settle.total_passes;
+                keep_armed =
+                    (settle.remaining_passes > 0) ||
+                    (settle.restore_maximized && settle.total_passes < 4u);
+            }
+            {
+                std::scoped_lock lock(g_pending_launch_mutex);
+                if (keep_armed) {
+                    g_pending_relocate_settle = settle;
+                } else {
+                    g_pending_relocate_settle = {};
+                }
+            }
+            if (!keep_armed) {
+                if (relocate_settle_timer_armed_ && hwnd != nullptr) {
+                    ::KillTimer(hwnd, kTimerIdLaunchRelocateSettle);
+                }
+                relocate_settle_timer_armed_ = false;
+            }
+            return true;
+        }
         return false;
     }
 
@@ -756,6 +1226,12 @@ bool ShellHooks::ProcessWindowMessage(
 
     switch (raw_code) {
         case HSHELL_WINDOWCREATED:
+            TryRelocatePendingUserLaunchWindow(
+                target_hwnd,
+                host_hwnd_,
+                kTimerIdLaunchRelocateSettle,
+                kLaunchRelocateSettleIntervalMs,
+                relocate_settle_timer_armed_);
             TryPromotePendingUserLaunchWindow(target_hwnd);
             ev.type = ShellWindowEventType::WindowCreated;
             EmitEvent(ev);
@@ -1530,6 +2006,61 @@ uint64_t ShellHooks::NotifyUserLaunchStarted(
     return token;
 }
 
+void ShellHooks::ArmLaunchMonitorRelocation(
+    uint64_t token,
+    HMONITOR target_monitor,
+    LaunchRelocateMatcher matcher,
+    uint32_t timeout_ms) noexcept {
+    if (token == 0 || target_monitor == nullptr || matcher == LaunchRelocateMatcher::None) {
+        return;
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (::GetMonitorInfoW(target_monitor, &mi) == FALSE) {
+        return;
+    }
+
+    // Snapshot currently visible matching windows BEFORE the launch executes so we never
+    // hijack an already-open window that the user positioned on another monitor.
+    struct EnumCtx {
+        LaunchRelocateMatcher matcher;
+        DWORD self_pid;
+        std::vector<HWND> existing;
+    } enum_ctx{matcher, ::GetCurrentProcessId(), {}};
+
+    ::EnumWindows(
+        [](HWND hwnd, LPARAM lparam) noexcept -> BOOL {
+            auto* ctx = reinterpret_cast<EnumCtx*>(lparam);
+            if (ctx == nullptr || !::IsWindowVisible(hwnd)) {
+                return TRUE;
+            }
+            DWORD pid = 0;
+            ::GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == 0 || pid == ctx->self_pid) {
+                return TRUE;
+            }
+            wchar_t cls[128]{};
+            const int len = ::GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+            const std::wstring_view class_name(cls, len > 0 ? static_cast<size_t>(len) : 0u);
+            if (DoesWindowMatchRelocateMatcher(pid, class_name, ctx->matcher)) {
+                ctx->existing.push_back(hwnd);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&enum_ctx));
+
+    const uint64_t deadline = ::GetTickCount64() + static_cast<uint64_t>(timeout_ms);
+    {
+        std::scoped_lock lock(g_pending_launch_mutex);
+        g_pending_relocate.token = token;
+        g_pending_relocate.deadline_ms = deadline;
+        g_pending_relocate.target_monitor = target_monitor;
+        g_pending_relocate.matcher = matcher;
+        g_pending_relocate.excluded_hwnds = std::move(enum_ctx.existing);
+        g_pending_relocate_deadline_atomic.store(deadline, std::memory_order_release);
+    }
+}
+
 void ShellHooks::UpdateUserLaunchPid(
     uint64_t token,
     uint32_t child_pid,
@@ -1575,6 +2106,7 @@ void ShellHooks::CancelUserLaunch(uint64_t token) noexcept {
         return;
     }
     ClearPendingUserLaunchIfTokenMatches(token);
+    ClearPendingLaunchRelocationIfTokenMatches(token);
 }
 
 bool ShellHooks::MatchesPendingOrRecentUserLaunch(HWND hwnd) noexcept {
@@ -1816,6 +2348,12 @@ void ShellHooks::DispatchWinEvent(DWORD event, HWND hwnd) noexcept {
 
         case EVENT_OBJECT_SHOW:
             ClampMisplacedOpenWithDialog(hwnd);
+            TryRelocatePendingUserLaunchWindow(
+                hwnd,
+                host_hwnd_,
+                kTimerIdLaunchRelocateSettle,
+                kLaunchRelocateSettleIntervalMs,
+                relocate_settle_timer_armed_);
             TryPromotePendingUserLaunchWindow(hwnd);
             ev.type = ShellWindowEventType::WindowShown;
             EmitEvent(ev);
@@ -1844,6 +2382,12 @@ void ShellHooks::DispatchWinEvent(DWORD event, HWND hwnd) noexcept {
 
         case EVENT_OBJECT_UNCLOAKED:
             ClampMisplacedOpenWithDialog(hwnd);
+            TryRelocatePendingUserLaunchWindow(
+                hwnd,
+                host_hwnd_,
+                kTimerIdLaunchRelocateSettle,
+                kLaunchRelocateSettleIntervalMs,
+                relocate_settle_timer_armed_);
             TryPromotePendingUserLaunchWindow(hwnd);
             ev.type = ShellWindowEventType::WindowUncloaked;
             EmitEvent(ev);

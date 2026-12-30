@@ -38,6 +38,8 @@ struct LaunchRequest {
     int show_cmd = SW_SHOWNORMAL;
     FolderViewSortField folder_sort_field = FolderViewSortField::Name;
     bool folder_sort_ascending = true;
+    HMONITOR target_monitor = nullptr;
+    bool relocate_to_target_monitor = false;
 };
 
 struct LaunchOutcome {
@@ -91,11 +93,13 @@ public:
     static void LaunchUwpByAumidAsync(
         std::wstring aumid,
         std::wstring arguments = {},
-        LaunchCallback on_complete = nullptr);
+        LaunchCallback on_complete = nullptr,
+        HMONITOR target_monitor = nullptr);
 
     static void OpenUriAsync(
         std::wstring uri,
-        LaunchCallback on_complete = nullptr);
+        LaunchCallback on_complete = nullptr,
+        HMONITOR target_monitor = nullptr);
 
     static void MountDiskImageAsync(
         std::wstring image_path,

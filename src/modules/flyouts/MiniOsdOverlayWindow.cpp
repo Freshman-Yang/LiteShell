@@ -359,8 +359,10 @@ void MiniOsdOverlayWindow::ShowOsd(const ShowMiniOsdEvent& event) {
     const float desired_w_dip = ComputeDesiredPillWidthDip();
     const RectI bounds_px = ComputePillBoundsPx(active_monitor_, desired_w_dip, target_dpi);
 
+    is_applying_geometry_ = true;
     SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    is_applying_geometry_ = false;
 
     if (surface_.IsSuspended() || surface_.GetSizePx() != bounds_px.Size() ||
         surface_.GetDpi() != target_dpi) {
@@ -433,14 +435,30 @@ void MiniOsdOverlayWindow::OnDeviceLostRecovered() {
     }
 }
 
-void MiniOsdOverlayWindow::RepositionOnActiveMonitor() {
+void MiniOsdOverlayWindow::RepositionOnActiveMonitor(uint32_t dpi_override) {
     if (!is_osd_visible_ || !IsValid()) {
         return;
     }
-    uint32_t target_dpi = GetDpi();
+    bool monitor_valid = false;
+    if (active_monitor_ != nullptr) {
+        if (ctx_.workAreaMgr != nullptr && ctx_.workAreaMgr->FindMonitor(active_monitor_) != nullptr) {
+            monitor_valid = true;
+        } else {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            monitor_valid = (::GetMonitorInfoW(active_monitor_, &mi) != FALSE);
+        }
+    }
+    if (!monitor_valid) {
+        active_monitor_ = ResolveActiveMonitor();
+    }
+    uint32_t target_dpi = (dpi_override != 0) ? dpi_override : GetDpi();
     const float desired_w_dip = ComputeDesiredPillWidthDip();
-    const RectI bounds_px = ComputePillBoundsPx(active_monitor_, desired_w_dip, target_dpi);
+    const RectI bounds_px =
+        ComputePillBoundsPx(active_monitor_, desired_w_dip, target_dpi, dpi_override);
+    is_applying_geometry_ = true;
     SetBounds(bounds_px, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    is_applying_geometry_ = false;
     if (surface_.GetSizePx() != bounds_px.Size() || surface_.GetDpi() != target_dpi) {
         surface_.Resize(bounds_px.Width(), bounds_px.Height(), target_dpi);
         widget_host_.SetDpi(target_dpi);
@@ -534,7 +552,8 @@ float MiniOsdOverlayWindow::ComputeDesiredPillWidthDip() const noexcept {
 
 HMONITOR MiniOsdOverlayWindow::ResolveActiveMonitor() const noexcept {
     HWND fg_hwnd = ::GetForegroundWindow();
-    if (fg_hwnd != nullptr && ::IsWindow(fg_hwnd)) {
+    if (fg_hwnd != nullptr && ::IsWindow(fg_hwnd) &&
+        ::IsWindowVisible(fg_hwnd) && !::IsIconic(fg_hwnd)) {
         HMONITOR mon = ::MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST);
         if (mon != nullptr) {
             return mon;
@@ -548,29 +567,45 @@ HMONITOR MiniOsdOverlayWindow::ResolveActiveMonitor() const noexcept {
 RectI MiniOsdOverlayWindow::ComputePillBoundsPx(
     HMONITOR target_monitor,
     float pill_width_dip,
-    uint32_t& out_dpi) const noexcept {
-    out_dpi = GetDpiForMonitorSafe(target_monitor);
+    uint32_t& out_dpi,
+    uint32_t dpi_override) const noexcept {
+    out_dpi = (dpi_override != 0) ? dpi_override : GetDpiForMonitorSafe(target_monitor);
 
-    RectI mon_rect{0, 0, 1920, 1080};
-    int32_t expanded_taskbar_top = 1032;
+    RectI mon_rect{};
+    int32_t expanded_taskbar_top = 0;
 
-    if (ctx_.workAreaMgr != nullptr) {
+    if (ctx_.workAreaMgr != nullptr && target_monitor != nullptr) {
         if (const MonitorInfo* mon = ctx_.workAreaMgr->FindMonitor(target_monitor)) {
             mon_rect = mon->monitor_rect;
-            out_dpi = mon->dpi;
-            expanded_taskbar_top = mon->taskbar_full_rect.IsEmpty()
-                ? (mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi))
-                : mon->taskbar_full_rect.top;
+            if (dpi_override == 0 && mon->dpi > 0) {
+                out_dpi = mon->dpi;
+            }
+            const int32_t work_bottom =
+                !mon->work_area_rect.IsEmpty() ? mon->work_area_rect.bottom : mon_rect.bottom;
+            if (mon->taskbar_full_rect.IsEmpty()) {
+                expanded_taskbar_top = work_bottom;
+            } else if (dpi_override != 0 && mon->dpi != out_dpi) {
+                expanded_taskbar_top = (std::min)(
+                    mon_rect.bottom -
+                        DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi),
+                    work_bottom);
+            } else {
+                expanded_taskbar_top = (std::min)(mon->taskbar_full_rect.top, work_bottom);
+            }
         }
     }
     if (mon_rect.IsEmpty() && target_monitor != nullptr) {
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
-        if (::GetMonitorInfoW(target_monitor, &mi)) {
+        if (::GetMonitorInfoW(target_monitor, &mi) != FALSE) {
             mon_rect = FromWin32Rect(mi.rcMonitor);
-            expanded_taskbar_top =
-                mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi);
+            expanded_taskbar_top = mi.rcWork.bottom;
         }
+    }
+    if (mon_rect.IsEmpty()) {
+        mon_rect = RectI{0, 0, 1920, 1080};
+        expanded_taskbar_top =
+            mon_rect.bottom - DipToPhysical(WorkAreaManager::kDefaultFullTaskbarHeightDip, out_dpi);
     }
 
     const int32_t max_mon_w = (std::max)(180, mon_rect.Width() - DipToPhysical(32.0f, out_dpi));
@@ -650,15 +685,13 @@ std::optional<LRESULT> MiniOsdOverlayWindow::HandleMessage(
 }
 
 void MiniOsdOverlayWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
-    Win32Window::OnDpiChanged(new_dpi, suggested_rect);
-    if (surface_.IsValid()) {
-        surface_.Resize(suggested_rect.Width(), suggested_rect.Height(), new_dpi);
+    (void)suggested_rect;
+    if (is_applying_geometry_) {
         widget_host_.SetDpi(new_dpi);
-        widget_host_.UpdateLayout(surface_.GetSizeDip());
-        surface_.Invalidate();
-        if (is_osd_visible_) {
-            widget_host_.RenderToSurface();
-        }
+        return;
+    }
+    if (is_osd_visible_) {
+        RepositionOnActiveMonitor(new_dpi);
     }
 }
 

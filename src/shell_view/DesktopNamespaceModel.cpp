@@ -212,6 +212,10 @@ void PublishNavigateEvent(
     nav.folderOrVirtualPath = std::move(folder_or_virtual_path);
     nav.forceNewWindow = force_new_window;
     nav.openInNewTab = true;
+    POINT cursor_pt{};
+    if (::GetCursorPos(&cursor_pt) != FALSE) {
+        nav.preferredMonitor = ::MonitorFromPoint(cursor_pt, MONITOR_DEFAULTTONEAREST);
+    }
     if (event_bus->IsMainThread()) {
         event_bus->Publish(nav);
     } else {

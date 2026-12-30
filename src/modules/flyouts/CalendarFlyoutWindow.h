@@ -124,7 +124,7 @@ private:
     void RebuildAllGrids();
     void UpdateHeaderLabels();
     void UpdateNavigationButtonsState();
-    void ApplyCollapseFrameGeometry(float progress);
+    void ApplyCollapseFrameGeometry(float progress, uint32_t dpi_override = 0);
 
     void ArmSecondAlignedClockTimer() noexcept;
     void DisarmClockTimer() noexcept;
@@ -138,11 +138,13 @@ private:
         RectI& out_mon_rect,
         RectI& out_work_rect,
         int32_t& out_expanded_taskbar_top,
-        uint32_t& out_dpi) const noexcept;
+        uint32_t& out_dpi,
+        uint32_t dpi_override = 0) const noexcept;
     [[nodiscard]] RectI ComputeFlyoutBoundsForHeightDip(
         HMONITOR target_monitor,
         float desired_height_dip,
-        uint32_t& out_dpi) const noexcept;
+        uint32_t& out_dpi,
+        uint32_t dpi_override = 0) const noexcept;
     [[nodiscard]] float GetTargetFlyoutHeightDip() const noexcept {
         return is_collapsed_ ? kCollapsedHeightDip : kExpandedHeightDip;
     }
@@ -157,6 +159,7 @@ private:
 
     bool is_flyout_visible_ = false;
     bool is_opening_ = false;
+    bool is_repositioning_ = false;
     bool is_closing_anim_ = false;
     bool is_collapsed_ = false;
     bool auto_collapsed_for_height_ = false;

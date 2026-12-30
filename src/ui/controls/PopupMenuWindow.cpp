@@ -1040,7 +1040,6 @@ bool PopupMenuWindow::ShowWithPlacement(
 
     LayoutAndPositionRoot(placement);
 
-    SetBounds(target_bounds_px_, SWP_NOACTIVATE);
     if (canvas_widget_) {
         canvas_widget_->SetOpacity(1.0f);
     }
@@ -1107,7 +1106,6 @@ bool PopupMenuWindow::ShowAsSubmenu(
 
     LayoutAndPositionSubmenu(parent_window_bounds, parent_item_screen_rect, active_monitor_);
 
-    SetBounds(target_bounds_px_, SWP_NOACTIVATE);
     if (canvas_widget_) {
         canvas_widget_->SetOpacity(1.0f);
     }
@@ -1349,7 +1347,9 @@ void PopupMenuWindow::LayoutAndPositionRoot(const PopupMenuPlacement& placement)
         bottom_bound);
 
     target_bounds_px_ = RectI::FromXYWH(x_px, y_px, w_px, h_px);
+    is_applying_geometry_ = true;
     SetBounds(target_bounds_px_, SWP_NOACTIVATE);
+    is_applying_geometry_ = false;
     (void)surface_.Resize(w_px, h_px, dpi);
     const SizeF size_dip = surface_.GetSizeDip();
     viewport_height_dip_ = size_dip.height;
@@ -1420,7 +1420,9 @@ void PopupMenuWindow::LayoutAndPositionSubmenu(
         static_cast<int32_t>(work_rc.bottom) - h_px - margin_px);
 
     target_bounds_px_ = RectI::FromXYWH(x_px, y_px, w_px, h_px);
+    is_applying_geometry_ = true;
     SetBounds(target_bounds_px_, SWP_NOACTIVATE);
+    is_applying_geometry_ = false;
     (void)surface_.Resize(w_px, h_px, dpi);
     const SizeF size_dip = surface_.GetSizeDip();
     viewport_height_dip_ = size_dip.height;
@@ -2227,9 +2229,25 @@ LRESULT CALLBACK PopupMenuWindow::ThreadMouseHookProc(
 }
 
 void PopupMenuWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
-    os::Win32Window::OnDpiChanged(new_dpi, suggested_rect);
     widget_host_.SetDpi(new_dpi);
+    if (is_applying_geometry_) {
+        return;
+    }
     if (is_open_) {
+        if (!is_submenu_) {
+            LayoutAndPositionRoot(active_placement_);
+        } else {
+            is_applying_geometry_ = true;
+            SetBounds(suggested_rect, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+            is_applying_geometry_ = false;
+            target_bounds_px_ = suggested_rect;
+            (void)surface_.Resize(suggested_rect.Width(), suggested_rect.Height(), new_dpi);
+            const SizeF size_dip = surface_.GetSizeDip();
+            if (canvas_widget_) {
+                canvas_widget_->SetBounds(RectF{0.0f, 0.0f, size_dip.width, size_dip.height});
+            }
+            widget_host_.UpdateLayout(size_dip);
+        }
         PaintMenuFrame();
     }
 }

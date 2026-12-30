@@ -478,7 +478,8 @@ void HotkeyRouter::UpdateEffectiveSingleWinState() noexcept {
 
 HMONITOR HotkeyRouter::ResolveActiveMonitor() const noexcept {
     const HWND fg = ::GetForegroundWindow();
-    if (fg != nullptr && ::IsWindow(fg)) {
+    if (fg != nullptr && ::IsWindow(fg) &&
+        ::IsWindowVisible(fg) && !::IsIconic(fg)) {
         const HMONITOR mon = ::MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         if (mon != nullptr) {
             return mon;
@@ -487,7 +488,7 @@ HMONITOR HotkeyRouter::ResolveActiveMonitor() const noexcept {
 
     POINT pt{};
     if (::GetCursorPos(&pt) != FALSE) {
-        return ::MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        return ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     }
 
     const POINT origin{0, 0};
@@ -681,7 +682,7 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
             request_flyout_toggle(events::FlyoutKind::WinXMenu);
             break;
         case HotkeyActionId::OpenFileManager:
-            OpenConfiguredFileManagerWindow();
+            OpenConfiguredFileManagerWindow(active_mon);
             break;
 
         case HotkeyActionId::OpenRunDialog:
@@ -819,6 +820,7 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
                 os::LaunchRequest req{};
                 req.target = L"osk.exe";
                 req.kind = os::LaunchTargetKind::Win32App;
+                req.target_monitor = active_mon;
                 os::ProcessLauncher::LaunchAsync(std::move(req));
             }
             break;
@@ -935,7 +937,7 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
     }
 }
 
-void HotkeyRouter::OpenConfiguredFileManagerWindow() {
+void HotkeyRouter::OpenConfiguredFileManagerWindow(HMONITOR target_monitor) {
     if (event_bus_ == nullptr) {
         return;
     }
@@ -957,6 +959,7 @@ void HotkeyRouter::OpenConfiguredFileManagerWindow() {
     nav.folderOrVirtualPath = std::move(start_folder);
     nav.forceNewWindow = true;
     nav.openInNewTab = false;
+    nav.preferredMonitor = (target_monitor != nullptr) ? target_monitor : ResolveActiveMonitor();
     event_bus_->Publish(nav);
 }
 

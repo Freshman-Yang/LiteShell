@@ -107,7 +107,8 @@ public:
         std::vector<std::wstring> select_items = {},
         std::optional<ExplorerTabState> transferred_tab = std::nullopt,
         std::optional<RectI> explicit_normal_bounds_px = std::nullopt,
-        std::optional<bool> explicit_maximized = std::nullopt);
+        std::optional<bool> explicit_maximized = std::nullopt,
+        HMONITOR preferred_monitor = nullptr);
 
     void CloseAndDestroy() noexcept;
 

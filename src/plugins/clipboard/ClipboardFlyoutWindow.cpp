@@ -538,9 +538,9 @@ void ClipboardFlyoutWindow::ShowFlyout(HMONITOR anchor_monitor) {
     }
 
     visible_ = false;
+    anim_host_.SetDpi(target_dpi);
     (void)surface_.Resize(win_w, win_h, target_dpi);
 
-    ::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     ::SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y, win_w, win_h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
 
     const uint32_t actual_dpi = os::Win32Window::GetDpiForWindowSafe(hwnd);
@@ -560,6 +560,7 @@ void ClipboardFlyoutWindow::ShowFlyout(HMONITOR anchor_monitor) {
                 win_w,
                 win_h);
         }
+        anim_host_.SetDpi(actual_dpi);
         (void)surface_.Resize(win_w, win_h, actual_dpi);
         ::SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y, win_w, win_h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
     }

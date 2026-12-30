@@ -546,7 +546,8 @@ bool FileExplorerWindow::InitializeAndShow(
     std::vector<std::wstring> select_items,
     std::optional<ExplorerTabState> transferred_tab,
     std::optional<RectI> explicit_normal_bounds_px,
-    std::optional<bool> explicit_maximized) {
+    std::optional<bool> explicit_maximized,
+    HMONITOR preferred_monitor) {
     LockProcessWorkingDirectoryToSystem32();
 
     alive_token_ = std::make_shared<std::atomic<bool>>(true);
@@ -580,9 +581,21 @@ bool FileExplorerWindow::InitializeAndShow(
         win_state.is_maximized = *explicit_maximized;
     }
 
-    const HMONITOR target_mon = ::MonitorFromPoint(
+    const HMONITOR saved_mon = ::MonitorFromPoint(
         POINT{win_state.pos_x, win_state.pos_y},
         MONITOR_DEFAULTTONEAREST);
+
+    HMONITOR target_mon = saved_mon;
+    bool redirected_to_preferred_monitor = false;
+    if (!has_explicit_bounds && preferred_monitor != nullptr) {
+        MONITORINFO pref_mi{};
+        pref_mi.cbSize = sizeof(pref_mi);
+        if (::GetMonitorInfoW(preferred_monitor, &pref_mi) != FALSE) {
+            target_mon = preferred_monitor;
+            redirected_to_preferred_monitor = (preferred_monitor != saved_mon);
+        }
+    }
+
     const uint32_t init_dpi = GetDpiForMonitorSafe(target_mon);
     int32_t w_px = has_explicit_bounds
         ? explicit_normal_bounds_px->Width()
@@ -593,7 +606,7 @@ bool FileExplorerWindow::InitializeAndShow(
     int32_t pos_x = win_state.pos_x;
     int32_t pos_y = win_state.pos_y;
 
-    if (!win_state.is_maximized || has_explicit_bounds) {
+    if (!win_state.is_maximized || has_explicit_bounds || redirected_to_preferred_monitor) {
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         if (target_mon != nullptr && ::GetMonitorInfoW(target_mon, &mi) != FALSE) {
@@ -614,6 +627,9 @@ bool FileExplorerWindow::InitializeAndShow(
                     pos_y,
                     static_cast<int32_t>(mi.rcWork.top),
                     static_cast<int32_t>(mi.rcWork.bottom) - min_vis_y);
+            } else if (redirected_to_preferred_monitor) {
+                pos_x = static_cast<int32_t>(mi.rcWork.left) + (work_w - w_px) / 2;
+                pos_y = static_cast<int32_t>(mi.rcWork.top) + (work_h - h_px) / 2;
             } else {
                 pos_x = std::clamp(
                     pos_x,
@@ -627,7 +643,7 @@ bool FileExplorerWindow::InitializeAndShow(
 
             // Cascade new window slightly when another open FileExplorerWindow occupies the same top-left
             std::vector<POINT> existing_origins;
-            if (!has_explicit_bounds) {
+            if (!has_explicit_bounds && !win_state.is_maximized) {
                 ::EnumThreadWindows(
                     ::GetCurrentThreadId(),
                     [](HWND h, LPARAM lp) -> BOOL {
