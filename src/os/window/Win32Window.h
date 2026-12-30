@@ -70,6 +70,7 @@ public:
 
     void Show(int cmd_show = SW_SHOWNOACTIVATE) noexcept;
     void Hide() noexcept;
+    void HideNoActivate() noexcept;
     [[nodiscard]] bool IsVisible() const noexcept;
     bool ForceActivateWindow() noexcept;
     static bool ForceActivateWindow(HWND hwnd) noexcept;

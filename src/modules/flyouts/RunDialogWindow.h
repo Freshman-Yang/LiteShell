@@ -48,7 +48,11 @@ public:
     void Shutdown() noexcept;
 
     void ShowFlyout(HMONITOR target_monitor, bool from_keyboard = false);
-    void HideFlyout(bool notify_bus = true, bool preserve_foreground_for_launch = false);
+    void HideFlyout(
+        bool notify_bus = true,
+        bool preserve_foreground_for_launch = false,
+        bool hide_without_activate = false,
+        bool restore_previous_focus = false);
     void ToggleFlyout(HMONITOR target_monitor, const RECT& anchor_btn_rect, bool from_keyboard);
 
     [[nodiscard]] bool IsFlyoutVisible() const noexcept { return is_flyout_visible_; }
@@ -143,6 +147,7 @@ private:
     uint64_t lifecycle_seq_ = 0;
     uint64_t pending_teardown_seq_ = 0;
     HMONITOR active_monitor_ = nullptr;
+    HWND previous_foreground_hwnd_ = nullptr;
     RectI target_bounds_px_{};
 
     std::vector<std::wstring> mru_items_;

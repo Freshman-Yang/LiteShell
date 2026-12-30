@@ -1501,7 +1501,10 @@ void OpenWithDialogWindow::ShowForFile(
     }
 }
 
-void OpenWithDialogWindow::HideFlyout(bool notify_bus, bool preserve_foreground_for_launch) {
+void OpenWithDialogWindow::HideFlyout(
+    bool notify_bus,
+    bool preserve_foreground_for_launch,
+    bool hide_without_activate) {
     DisarmActivityWatchTimer();
 
     if (!is_flyout_visible_) {
@@ -1537,7 +1540,11 @@ void OpenWithDialogWindow::HideFlyout(bool notify_bus, bool preserve_foreground_
                 }
             }
         }
-        Hide();
+        if (hide_without_activate) {
+            HideNoActivate();
+        } else {
+            Hide();
+        }
         if (preserve_foreground_for_launch) {
             (void)::AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -2007,7 +2014,7 @@ std::optional<LRESULT> OpenWithDialogWindow::HandleMessage(
                     if (in_open_grace && (!any_btn_down || in_self)) {
                         return 0;
                     }
-                    HideFlyout(true);
+                    HideFlyout(true, false, true);
                     return 0;
                 }
             } else if (is_flyout_visible_) {
@@ -2129,7 +2136,8 @@ std::optional<LRESULT> OpenWithDialogWindow::HandleMessage(
             break;
     }
 
-    if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW || msg == WM_DESTROY) {
+    if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW ||
+        msg == WM_WINDOWPOSCHANGED || msg == WM_DESTROY) {
         if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam)) {
             if (is_flyout_visible_ && surface_.HasDirtyRegion()) {
                 const bool defer_to_wm_paint =

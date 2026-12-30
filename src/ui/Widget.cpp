@@ -2840,6 +2840,14 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
             if (lparam != 0) {
                 const auto* wp = reinterpret_cast<const WINDOWPOS*>(lparam);
                 if ((wp->flags & SWP_HIDEWINDOW) != 0) {
+                    phantom_dblclk_guard_.CancelPromotion();
+                    tracking_mouse_leave_ = false;
+                    last_mouse_pos_dip_ = PointF{-10000.0f, -10000.0f};
+                    CancelMouseCaptureAndPress(true);
+                    MouseEvent leave_ev{};
+                    leave_ev.window_pos_dip = last_mouse_pos_dip_;
+                    UpdateHoveredWidget(nullptr, leave_ev);
+                    DismissTooltipWithInvalidate(true);
                     SyncFrameTimerState(false);
                 } else if ((wp->flags & SWP_SHOWWINDOW) != 0) {
                     SyncFrameTimerState(true);

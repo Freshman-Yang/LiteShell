@@ -257,6 +257,20 @@ void Win32Window::Hide() noexcept {
     }
 }
 
+void Win32Window::HideNoActivate() noexcept {
+    if (IsValid()) {
+        ::SetWindowPos(
+            hwnd_,
+            nullptr,
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE |
+                SWP_NOZORDER | SWP_NOOWNERZORDER);
+    }
+}
+
 bool Win32Window::IsVisible() const noexcept {
     return IsValid() && (::IsWindowVisible(hwnd_) != FALSE);
 }

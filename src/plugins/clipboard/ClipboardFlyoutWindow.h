@@ -33,7 +33,7 @@ public:
     void Shutdown() noexcept;
 
     void ShowFlyout(HMONITOR anchor_monitor = nullptr);
-    void HideFlyout(bool publish_event = true);
+    void HideFlyout(bool publish_event = true, bool hide_without_activate = false);
     void Toggle(
         events::FlyoutToggleMode mode = events::FlyoutToggleMode::Toggle,
         HMONITOR anchor_monitor = nullptr);

@@ -44,7 +44,10 @@ public:
     void Shutdown() noexcept;
 
     void ShowForFile(const std::wstring& file_path, HMONITOR preferred_monitor = nullptr);
-    void HideFlyout(bool notify_bus = true, bool preserve_foreground_for_launch = false);
+    void HideFlyout(
+        bool notify_bus = true,
+        bool preserve_foreground_for_launch = false,
+        bool hide_without_activate = false);
 
     [[nodiscard]] bool IsFlyoutVisible() const noexcept { return is_flyout_visible_; }
     [[nodiscard]] bool IsBrowseModalOpen() const noexcept { return browse_modal_open_; }

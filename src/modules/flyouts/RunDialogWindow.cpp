@@ -1306,7 +1306,7 @@ void RunDialogWindow::BuildWidgetTree() {
         if (history_expanded_) {
             SetHistoryExpanded(false);
         } else {
-            HideFlyout(true);
+            HideFlyout(true, false, false, true);
         }
     });
 
@@ -1353,7 +1353,7 @@ void RunDialogWindow::BuildWidgetTree() {
     cancel_btn_->MutableLayoutConstraint().preferred_height_dip = kFooterButtonHeightDip;
     cancel_btn_->SetFocusable(true, 3);
     cancel_btn_->SetOnClick([this](ui::ButtonControl*, const MouseEvent&) {
-        HideFlyout(true);
+        HideFlyout(true, false, false, true);
     });
 
     // Add edit_box_ before history_toggle_btn_ so the right-side chevron renders and hit-tests cleanly on top
@@ -1698,6 +1698,14 @@ void RunDialogWindow::ShowFlyout(HMONITOR target_monitor, bool from_keyboard) {
     is_dragging_window_ = false;
     user_dragged_position_ = false;
 
+    const HWND fg_before_show = ::GetForegroundWindow();
+    if (fg_before_show != nullptr && fg_before_show != GetHwnd() &&
+        ::IsWindow(fg_before_show) != FALSE) {
+        previous_foreground_hwnd_ = fg_before_show;
+    } else if (!is_flyout_visible_) {
+        previous_foreground_hwnd_ = nullptr;
+    }
+
     active_monitor_ = ResolveTargetMonitor(target_monitor);
     ++autocomplete_seq_;
     history_expanded_ = false;
@@ -1783,7 +1791,11 @@ void RunDialogWindow::ShowFlyout(HMONITOR target_monitor, bool from_keyboard) {
     }
 }
 
-void RunDialogWindow::HideFlyout(bool notify_bus, bool preserve_foreground_for_launch) {
+void RunDialogWindow::HideFlyout(
+    bool notify_bus,
+    bool preserve_foreground_for_launch,
+    bool hide_without_activate,
+    bool restore_previous_focus) {
     DisarmModifierPollTimer();
     ++autocomplete_seq_;
 
@@ -1826,10 +1838,23 @@ void RunDialogWindow::HideFlyout(bool notify_bus, bool preserve_foreground_for_l
                 }
             }
         }
-        Hide();
+        if (hide_without_activate) {
+            HideNoActivate();
+        } else {
+            Hide();
+        }
         if (preserve_foreground_for_launch) {
             (void)::AllowSetForegroundWindow(ASFW_ANY);
         }
+    }
+
+    const HWND prev_fg = previous_foreground_hwnd_;
+    previous_foreground_hwnd_ = nullptr;
+    if (restore_previous_focus && !hide_without_activate && !preserve_foreground_for_launch &&
+        owned_foreground && prev_fg != nullptr && prev_fg != GetHwnd() &&
+        ::IsWindow(prev_fg) != FALSE && ::IsWindowVisible(prev_fg) != FALSE &&
+        !::IsIconic(prev_fg)) {
+        (void)::SetForegroundWindow(prev_fg);
     }
     TrimResources();
 
@@ -1874,7 +1899,7 @@ void RunDialogWindow::ToggleFlyout(
         return;
     }
 
-    HideFlyout(true);
+    HideFlyout(true, false, false, true);
 }
 
 void RunDialogWindow::RefreshThemeAndMaterial() {
@@ -2976,7 +3001,7 @@ std::optional<LRESULT> RunDialogWindow::HandleMessage(
                     if (in_open_grace && (!any_btn_down || in_self)) {
                         return 0;
                     }
-                    HideFlyout(true);
+                    HideFlyout(true, false, true);
                     return 0;
                 }
             } else if (is_flyout_visible_) {
@@ -3059,7 +3084,7 @@ std::optional<LRESULT> RunDialogWindow::HandleMessage(
                 if (history_expanded_) {
                     SetHistoryExpanded(false);
                 } else {
-                    HideFlyout(true);
+                    HideFlyout(true, false, false, true);
                 }
                 return 0;
             }
@@ -3116,7 +3141,8 @@ std::optional<LRESULT> RunDialogWindow::HandleMessage(
             break;
     }
 
-    if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW || msg == WM_DESTROY) {
+    if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW ||
+        msg == WM_WINDOWPOSCHANGED || msg == WM_DESTROY) {
         if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam)) {
             if (is_flyout_visible_ && surface_.HasDirtyRegion()) {
                 const bool defer_to_wm_paint =

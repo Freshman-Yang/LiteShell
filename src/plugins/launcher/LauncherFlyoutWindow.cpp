@@ -391,7 +391,7 @@ bool LauncherFlyoutWindow::Initialize() {
         LaunchSelectedItem();
     });
     m_searchEdit->SetOnCancel([this](ui::InlineEditBox*) {
-        HideWindow(true);
+        HideWindow(true, false, false, true);
     });
     m_searchRoot->AddChild(m_searchEdit);
 
@@ -692,7 +692,7 @@ void LauncherFlyoutWindow::TrimResources() noexcept {
 
 void LauncherFlyoutWindow::ToggleFlyout(HMONITOR target_monitor) {
     if (IsVisible()) {
-        HideWindow(true);
+        HideWindow(true, false, false, true);
     } else {
         ShowAndFocus(target_monitor, {});
     }
@@ -2467,6 +2467,13 @@ void LauncherFlyoutWindow::ShowAndFocus(
     } showingGuard(m_isShowing);
     m_isDraggingWindow = false;
 
+    const HWND fgBeforeShow = ::GetForegroundWindow();
+    if (fgBeforeShow != nullptr && fgBeforeShow != m_hwnd && ::IsWindow(fgBeforeShow) != FALSE) {
+        m_previousForegroundHwnd = fgBeforeShow;
+    } else if (!::IsWindowVisible(m_hwnd)) {
+        m_previousForegroundHwnd = nullptr;
+    }
+
     if (ctx_.eventBus != nullptr) {
         ctx_.eventBus->Publish(events::RequestDismissAllFlyoutsEvent{
             events::FlyoutKind::Launcher,
@@ -2574,7 +2581,11 @@ void LauncherFlyoutWindow::ClearPressedItemAndReleaseCapture() noexcept {
     }
 }
 
-void LauncherFlyoutWindow::HideWindow(bool notify_bus, bool preserve_foreground_for_launch) {
+void LauncherFlyoutWindow::HideWindow(
+    bool notify_bus,
+    bool preserve_foreground_for_launch,
+    bool hide_without_activate,
+    bool restore_previous_focus) {
     if (m_isHiding || !m_hwnd || !::IsWindowVisible(m_hwnd)) {
         return;
     }
@@ -2613,9 +2624,33 @@ void LauncherFlyoutWindow::HideWindow(bool notify_bus, bool preserve_foreground_
         }
     }
 
-    ::ShowWindow(m_hwnd, SW_HIDE);
+    if (hide_without_activate) {
+        // Inside WM_ACTIVATE(WA_INACTIVE), m_hwnd is still pq->spwndActive. Calling
+        // ShowWindow(SW_HIDE) would run ActivateOtherWindow() and hijack activation away from
+        // the clicked same-thread window (e.g. a secondary monitor's DesktopHostWindow).
+        ::SetWindowPos(
+            m_hwnd,
+            nullptr,
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE |
+                SWP_NOZORDER | SWP_NOOWNERZORDER);
+    } else {
+        ::ShowWindow(m_hwnd, SW_HIDE);
+    }
     if (preserve_foreground_for_launch) {
         (void)::AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    const HWND prevFg = m_previousForegroundHwnd;
+    m_previousForegroundHwnd = nullptr;
+    if (restore_previous_focus && !hide_without_activate && !preserve_foreground_for_launch &&
+        ownedForeground && prevFg != nullptr && prevFg != m_hwnd &&
+        ::IsWindow(prevFg) != FALSE && ::IsWindowVisible(prevFg) != FALSE &&
+        !::IsIconic(prevFg)) {
+        (void)::SetForegroundWindow(prevFg);
     }
 
     if (m_searchEdit) {
@@ -2681,7 +2716,7 @@ LRESULT CALLBACK LauncherFlyoutWindow::WndProc(
 
 LRESULT LauncherFlyoutWindow::HandleMessage(
     UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_TIMER || message == WM_SHOWWINDOW) {
+    if (message == WM_TIMER || message == WM_SHOWWINDOW || message == WM_WINDOWPOSCHANGED) {
         if (auto res = m_widgetHost.HandleWin32Message(m_hwnd, message, wParam, lParam)) {
             return *res;
         }
@@ -2755,7 +2790,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
-                HideWindow(true);
+                HideWindow(true, false, false, true);
                 return 0;
             }
             if (wParam == VK_UP) {
@@ -2854,7 +2889,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                     return 0;
                 }
                 if (::IsWindowVisible(m_hwnd) && ::GetForegroundWindow() == m_hwnd) {
-                    HideWindow(true);
+                    HideWindow(true, false, false, true);
                 } else {
                     ShowAndFocus();
                 }
@@ -2865,7 +2900,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
 
         case WM_SINGLE_INSTANCE_WAKEUP: {
             if (::IsWindowVisible(m_hwnd) && ::GetForegroundWindow() == m_hwnd) {
-                HideWindow(true);
+                HideWindow(true, false, false, true);
             } else {
                 ShowAndFocus();
             }
@@ -2906,12 +2941,12 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
                 };
                 if (activatedHwnd != nullptr) {
                     if (!isSelfOrChild(activatedHwnd)) {
-                        HideWindow(true);
+                        HideWindow(true, false, true);
                     }
                 } else {
                     const HWND fgHwnd = ::GetForegroundWindow();
                     if (!isSelfOrChild(fgHwnd)) {
-                        HideWindow(true);
+                        HideWindow(true, false, true);
                     }
                 }
             }

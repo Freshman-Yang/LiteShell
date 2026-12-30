@@ -3302,7 +3302,7 @@ void QuickSettingsWindow::ShowFlyout(
     }
 }
 
-void QuickSettingsWindow::HideFlyout(bool notify_bus) {
+void QuickSettingsWindow::HideFlyout(bool notify_bus, bool hide_without_activate) {
     if (ctx_.inputHook != nullptr && GetHwnd() != nullptr) {
         ctx_.inputHook->ClearTransientNavigationWindow(GetHwnd());
     }
@@ -3351,13 +3351,18 @@ void QuickSettingsWindow::HideFlyout(bool notify_bus) {
     if (root_widget_) {
         root_widget_->SetOpacity(1.0f);
     }
-    Show(SW_HIDE);
+    if (hide_without_activate) {
+        HideNoActivate();
+    } else {
+        Show(SW_HIDE);
+    }
     widget_host_.ResetPointerState(true);
-    if (owned_foreground &&
+    if (!hide_without_activate && owned_foreground &&
         previous_foreground_hwnd_ != nullptr &&
         previous_foreground_hwnd_ != GetHwnd() &&
         ::IsWindow(previous_foreground_hwnd_) != FALSE &&
-        ::IsWindowVisible(previous_foreground_hwnd_) != FALSE) {
+        ::IsWindowVisible(previous_foreground_hwnd_) != FALSE &&
+        !::IsIconic(previous_foreground_hwnd_)) {
         (void)::SetForegroundWindow(previous_foreground_hwnd_);
     }
     previous_foreground_hwnd_ = nullptr;
@@ -4618,7 +4623,7 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
                 last_deactivate_tick_ms_ = now_ms;
                 last_deactivate_cursor_pt_ = pt_i;
                 last_deactivate_monitor_ = active_monitor_;
-                HideFlyout(true);
+                HideFlyout(true, true);
                 return 0;
             }
             break;
@@ -4772,7 +4777,8 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
             break;
     }
 
-    if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW || msg == WM_DESTROY) {
+    if (is_flyout_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW ||
+        msg == WM_WINDOWPOSCHANGED || msg == WM_DESTROY) {
         if (auto ui_res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam)) {
             if (is_flyout_visible_ && surface_.HasDirtyRegion()) {
                 const bool defer_to_wm_paint =

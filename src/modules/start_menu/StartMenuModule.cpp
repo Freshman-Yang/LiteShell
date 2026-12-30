@@ -469,7 +469,7 @@ protected:
                     last_deactivate_tick_ms_ = now_ms;
                     last_deactivate_cursor_pt_ = pt;
                     last_deactivate_monitor_ = active_monitor_;
-                    CloseStartMenu(true);
+                    CloseStartMenu(true, false, false, true);
                 }
                 return 0;
             }
@@ -680,7 +680,8 @@ protected:
         }
 
         // 7. Route input & internal VSync animation messages to WidgetHost
-        if (is_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW || msg == WM_DESTROY) {
+        if (is_visible_ || msg == WM_TIMER || msg == WM_SHOWWINDOW ||
+            msg == WM_WINDOWPOSCHANGED || msg == WM_DESTROY) {
             if (auto res = widget_host_.HandleWin32Message(GetHwnd(), msg, wparam, lparam);
                 res.has_value()) {
                 if ((is_visible_ || is_closing_anim_) && surface_.HasDirtyRegion()) {
@@ -1668,7 +1669,8 @@ private:
     void CloseStartMenu(
         bool notify_bus,
         bool restore_previous_focus = false,
-        bool preserve_foreground_for_launch = false) {
+        bool preserve_foreground_for_launch = false,
+        bool hide_without_activate = false) {
         if (is_closing_start_menu_) {
             return;
         }
@@ -1729,7 +1731,11 @@ private:
             }
         }
 
-        Hide();
+        if (hide_without_activate) {
+            HideNoActivate();
+        } else {
+            Hide();
+        }
         if (preserve_foreground_for_launch) {
             (void)::AllowSetForegroundWindow(ASFW_ANY);
         }
@@ -1742,11 +1748,12 @@ private:
         }
         surface_.SuspendSurfaceResources();
 
-        if (restore_previous_focus && owned_foreground &&
+        if (restore_previous_focus && !hide_without_activate && owned_foreground &&
             previous_foreground_hwnd_ != nullptr &&
             previous_foreground_hwnd_ != GetHwnd() &&
             ::IsWindow(previous_foreground_hwnd_) != FALSE &&
-            ::IsWindowVisible(previous_foreground_hwnd_) != FALSE) {
+            ::IsWindowVisible(previous_foreground_hwnd_) != FALSE &&
+            !::IsIconic(previous_foreground_hwnd_)) {
             ::SetForegroundWindow(previous_foreground_hwnd_);
         }
         previous_foreground_hwnd_ = nullptr;

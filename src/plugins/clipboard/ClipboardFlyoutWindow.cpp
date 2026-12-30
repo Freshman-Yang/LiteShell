@@ -596,7 +596,7 @@ void ClipboardFlyoutWindow::ShowFlyout(HMONITOR anchor_monitor) {
     }
 }
 
-void ClipboardFlyoutWindow::HideFlyout(bool publish_event) {
+void ClipboardFlyoutWindow::HideFlyout(bool publish_event, bool hide_without_activate) {
     const bool was_visible = visible_;
     visible_ = false;
     is_showing_popup_ = false;
@@ -616,7 +616,19 @@ void ClipboardFlyoutWindow::HideFlyout(bool publish_event) {
         }
         input_injector_.UnregisterPopupHotkeys(hwnd);
         input_injector_.SetPopupMonitoring(hwnd, false, nullptr);
-        ::ShowWindow(hwnd, SW_HIDE);
+        if (hide_without_activate) {
+            ::SetWindowPos(
+                hwnd,
+                nullptr,
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE |
+                    SWP_NOZORDER | SWP_NOOWNERZORDER);
+        } else {
+            ::ShowWindow(hwnd, SW_HIDE);
+        }
     }
 
     is_mouse_down_ = false;
@@ -1671,7 +1683,7 @@ std::optional<LRESULT> ClipboardFlyoutWindow::HandleMessage(UINT msg, WPARAM wpa
             if (LOWORD(wparam) == WA_INACTIVE && visible_ && !is_showing_popup_ && !is_starting_ole_drag_) {
                 const HWND other = reinterpret_cast<HWND>(lparam);
                 if (other != target_foreground_hwnd_) {
-                    HideFlyout(true);
+                    HideFlyout(true, true);
                 }
             }
             return 0;

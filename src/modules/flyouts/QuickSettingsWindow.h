@@ -84,7 +84,7 @@ public:
         HMONITOR target_monitor,
         bool from_keyboard = false,
         QuickSettingsSubView initial_view = QuickSettingsSubView::Main);
-    void HideFlyout(bool notify_bus = true);
+    void HideFlyout(bool notify_bus = true, bool hide_without_activate = false);
     void ToggleFlyout(
         HMONITOR target_monitor,
         const RECT& anchor_btn_rect,

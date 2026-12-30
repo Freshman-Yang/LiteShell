@@ -57,7 +57,11 @@ public:
     void HideFlyout(bool notify_bus = true);
 
     void ShowAndFocus(HMONITOR target_monitor = nullptr, std::wstring_view initial_query = {});
-    void HideWindow(bool notify_bus = true, bool preserve_foreground_for_launch = false);
+    void HideWindow(
+        bool notify_bus = true,
+        bool preserve_foreground_for_launch = false,
+        bool hide_without_activate = false,
+        bool restore_previous_focus = false);
 
     [[nodiscard]] bool IsVisible() const noexcept {
         return m_hwnd != nullptr && ::IsWindowVisible(m_hwnd) != FALSE;
@@ -162,6 +166,7 @@ private:
     bool m_isShowing = false;
     bool m_isHiding = false;
     bool m_isDraggingWindow = false;
+    HWND m_previousForegroundHwnd = nullptr;
 
     // Direct2D / DirectWrite 核心接口（优先借用 RenderEngine 共享工厂）
     winrt::com_ptr<ID2D1Factory> m_d2dFactory;
