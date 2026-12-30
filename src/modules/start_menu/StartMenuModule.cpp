@@ -644,7 +644,21 @@ protected:
             }
         }
 
-        // 5. WM_CONTEXTMENU (Keyboard Apps / Shift+F10 fallback & Touch Long-Press gesture)
+        // 5. While an owned PopupMenuWindow is open, it owns all keyboard navigation and
+        // swallows unmatched keys (e.g. Tab / Shift+Tab / Backspace / WM_CHAR) so posted
+        // navigation messages from InputHookThread never leak behind the open menu.
+        if (is_visible_) {
+            auto& shared_popup = ui::PopupMenuWindow::Shared();
+            if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd() &&
+                shared_popup.HandleOwnerWindowKeyboardMessage(msg, wparam, lparam)) {
+                if (is_visible_ && surface_.HasDirtyRegion()) {
+                    RenderFrameIfNeeded();
+                }
+                return 0;
+            }
+        }
+
+        // 6. WM_CONTEXTMENU (Keyboard Apps / Shift+F10 fallback & Touch Long-Press gesture)
         if (msg == WM_CONTEXTMENU && is_visible_) {
             const int x_pos = GET_X_LPARAM(lparam);
             const int y_pos = GET_Y_LPARAM(lparam);
@@ -659,18 +673,10 @@ protected:
             }
         }
 
-        // 6. Route navigation keys to owned PopupMenuWindow first when open; otherwise handle Escape
-        if (msg == WM_KEYDOWN && is_visible_) {
-            auto& shared_popup = ui::PopupMenuWindow::Shared();
-            if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd()) {
-                if (shared_popup.HandleKeyboardNavigation(static_cast<uint32_t>(wparam))) {
-                    return 0;
-                }
-            }
-            if (wparam == VK_ESCAPE) {
-                HandleEscapePressed();
-                return 0;
-            }
+        // 7. Handle Escape when no owned popup menu is open
+        if (msg == WM_KEYDOWN && is_visible_ && wparam == VK_ESCAPE) {
+            HandleEscapePressed();
+            return 0;
         }
 
         // 7. Route input & internal VSync animation messages to WidgetHost

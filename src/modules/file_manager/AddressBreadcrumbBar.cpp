@@ -575,13 +575,28 @@ public:
         event.handled = true;
     }
 
+    void OnMouseWheel(ui::MouseEvent& event) override {
+        event.handled = true;
+    }
+
     void OnKeyDown(ui::KeyEvent& event) override {
         if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_LEFT) {
             Dismiss(true);
             event.handled = true;
             return;
         }
+        const bool is_modifier_only =
+            event.virtual_key == VK_SHIFT || event.virtual_key == VK_LSHIFT ||
+            event.virtual_key == VK_RSHIFT || event.virtual_key == VK_CONTROL ||
+            event.virtual_key == VK_LCONTROL || event.virtual_key == VK_RCONTROL ||
+            event.virtual_key == VK_MENU || event.virtual_key == VK_LMENU ||
+            event.virtual_key == VK_RMENU || event.virtual_key == VK_LWIN ||
+            event.virtual_key == VK_RWIN;
+        if (is_modifier_only) {
+            return;
+        }
         if (items_.empty()) {
+            event.handled = true;
             return;
         }
 
@@ -637,12 +652,19 @@ public:
                     if (on_select_) {
                         on_select_(target, open_in_new_tab, true);
                     }
-                    event.handled = true;
                 }
+                event.handled = true;
                 break;
             }
             default:
+                event.handled = true;
                 break;
+        }
+    }
+
+    void OnChar(ui::CharEvent& event) override {
+        if (IsVisible()) {
+            event.handled = true;
         }
     }
 
@@ -859,6 +881,12 @@ public:
     }
 
     void OnMouseUp(ui::MouseEvent& event) override {
+        if (IsVisible()) {
+            event.handled = true;
+        }
+    }
+
+    void OnMouseWheel(ui::MouseEvent& event) override {
         if (IsVisible()) {
             event.handled = true;
         }

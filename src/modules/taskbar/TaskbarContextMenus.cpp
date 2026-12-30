@@ -19,6 +19,29 @@ constexpr wchar_t kTaskbarContextMenuWindowClass[] = L"LiteShell_TaskbarContextM
 constexpr wchar_t kTaskbarSubmenuWindowClass[] = L"LiteShell_TaskbarSubmenuWnd";
 constexpr UINT_PTR kTimerIdOutsideWatch = 0x3301;
 
+thread_local HHOOK g_taskbar_menu_keyboard_hook = nullptr;
+thread_local HHOOK g_taskbar_menu_mouse_hook = nullptr;
+thread_local TaskbarContextMenus* g_hooked_taskbar_menu = nullptr;
+
+[[nodiscard]] bool IsModifierOnlyKey(uint32_t vk) noexcept {
+    switch (vk) {
+        case VK_SHIFT:
+        case VK_LSHIFT:
+        case VK_RSHIFT:
+        case VK_CONTROL:
+        case VK_LCONTROL:
+        case VK_RCONTROL:
+        case VK_MENU:
+        case VK_LMENU:
+        case VK_RMENU:
+        case VK_LWIN:
+        case VK_RWIN:
+            return true;
+        default:
+            return false;
+    }
+}
+
 [[nodiscard]] constexpr int32_t ClampMenuIntSafe(int32_t val, int32_t lo, int32_t hi) noexcept {
     return (hi < lo) ? lo : std::clamp(val, lo, hi);
 }
@@ -762,6 +785,37 @@ public:
         return !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
     }
 
+    [[nodiscard]] bool IsScrollable() const noexcept {
+        return max_scroll_y_dip_ > 0.5f && widget_ != nullptr;
+    }
+
+    void HandleWheelInput(int16_t raw_delta) {
+        if (max_scroll_y_dip_ <= 0.5f || !widget_) {
+            return;
+        }
+        const float wheel_delta = static_cast<float>(raw_delta) / static_cast<float>(WHEEL_DELTA);
+        const float step = kItemHeightDip * 2.0f;
+        smooth_scroll_.HandleWheel(
+            widget_.get(),
+            scroll_y_dip_,
+            max_scroll_y_dip_,
+            wheel_delta,
+            step,
+            [this](float new_y) {
+                const float clamped = std::clamp(new_y, 0.0f, max_scroll_y_dip_);
+                if (std::abs(clamped - scroll_y_dip_) > 0.05f) {
+                    scroll_y_dip_ = clamped;
+                    if (widget_) {
+                        widget_->Invalidate();
+                    }
+                }
+            },
+            raw_delta);
+        if (is_open_ && surface_.HasDirtyRegion()) {
+            PaintFrame();
+        }
+    }
+
 protected:
     std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override {
         if (msg == WM_MOUSEACTIVATE) {
@@ -787,34 +841,17 @@ protected:
                     }
                 }
             }
-        } else if (msg == WM_MOUSEWHEEL && max_scroll_y_dip_ > 0.5f && widget_) {
-            const int16_t raw_delta = GET_WHEEL_DELTA_WPARAM(wparam);
-            const float wheel_delta = static_cast<float>(raw_delta) / static_cast<float>(WHEEL_DELTA);
-            const float step = kItemHeightDip * 2.0f;
-            smooth_scroll_.HandleWheel(
-                widget_.get(),
-                scroll_y_dip_,
-                max_scroll_y_dip_,
-                wheel_delta,
-                step,
-                [this](float new_y) {
-                    const float clamped = std::clamp(new_y, 0.0f, max_scroll_y_dip_);
-                    if (std::abs(clamped - scroll_y_dip_) > 0.05f) {
-                        scroll_y_dip_ = clamped;
-                        if (widget_) {
-                            widget_->Invalidate();
-                        }
-                    }
-                },
-                raw_delta);
-            if (is_open_ && surface_.HasDirtyRegion()) {
-                PaintFrame();
-            }
+        } else if (msg == WM_MOUSEWHEEL) {
+            HandleWheelInput(GET_WHEEL_DELTA_WPARAM(wparam));
             return 0;
-        } else if (msg == WM_KEYDOWN && wparam == VK_ESCAPE) {
-            if (owner_) {
+        } else if (msg == WM_MOUSEHWHEEL) {
+            return 0;
+        } else if (msg == WM_KEYDOWN) {
+            if (wparam == VK_ESCAPE && owner_) {
                 owner_->CloseSubmenu();
             }
+            return 0;
+        } else if (msg == WM_CHAR || msg == WM_SYSCHAR) {
             return 0;
         }
 
@@ -2257,6 +2294,7 @@ void TaskbarContextMenus::OpenMenuInternal(
             GetHwnd(), kind == ActiveMenuKind::WinXMenu);
     }
 
+    InstallThreadInputHooks();
     ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, 50, nullptr);
 
     if (visibility_changed_cb_) {
@@ -2283,6 +2321,8 @@ void TaskbarContextMenus::DismissMenu() noexcept {
     if (ctx_.inputHook != nullptr && IsValid()) {
         ctx_.inputHook->ClearTransientNavigationWindow(GetHwnd());
     }
+
+    RemoveThreadInputHooks();
 
     if (!is_open_ && !IsVisible()) {
         return;
@@ -2917,10 +2957,13 @@ std::optional<LRESULT> TaskbarContextMenus::HandleMessage(
             is_mouse_inside_ = false;
             NotifyCombinedHoverState();
         }
+    } else if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+        return 0;
     } else if (msg == WM_KEYDOWN) {
-        if (HandleKeyDown(wparam)) {
-            return 0;
-        }
+        (void)HandleKeyDown(wparam);
+        return 0;
+    } else if (msg == WM_CHAR || msg == WM_SYSCHAR) {
+        return 0;
     } else if (msg == WM_TIMER && wparam == kTimerIdOutsideWatch && is_open_) {
         const bool lbtn_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         const bool rbtn_down = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
@@ -2960,6 +3003,101 @@ std::optional<LRESULT> TaskbarContextMenus::HandleMessage(
     }
 
     return os::Win32Window::HandleMessage(msg, wparam, lparam);
+}
+
+void TaskbarContextMenus::InstallThreadInputHooks() noexcept {
+    RemoveThreadInputHooks();
+    const DWORD tid = ::GetCurrentThreadId();
+    g_hooked_taskbar_menu = this;
+    g_taskbar_menu_keyboard_hook = ::SetWindowsHookExW(
+        WH_KEYBOARD,
+        &TaskbarContextMenus::ThreadKeyboardHookProc,
+        nullptr,
+        tid);
+    g_taskbar_menu_mouse_hook = ::SetWindowsHookExW(
+        WH_MOUSE,
+        &TaskbarContextMenus::ThreadMouseHookProc,
+        nullptr,
+        tid);
+    if (g_taskbar_menu_keyboard_hook == nullptr && g_taskbar_menu_mouse_hook == nullptr) {
+        g_hooked_taskbar_menu = nullptr;
+    }
+}
+
+void TaskbarContextMenus::RemoveThreadInputHooks() noexcept {
+    if (g_taskbar_menu_keyboard_hook != nullptr) {
+        ::UnhookWindowsHookEx(g_taskbar_menu_keyboard_hook);
+        g_taskbar_menu_keyboard_hook = nullptr;
+    }
+    if (g_taskbar_menu_mouse_hook != nullptr) {
+        ::UnhookWindowsHookEx(g_taskbar_menu_mouse_hook);
+        g_taskbar_menu_mouse_hook = nullptr;
+    }
+    if (g_hooked_taskbar_menu == this) {
+        g_hooked_taskbar_menu = nullptr;
+    }
+}
+
+LRESULT CALLBACK TaskbarContextMenus::ThreadKeyboardHookProc(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam) noexcept {
+    const HHOOK cur_hook = g_taskbar_menu_keyboard_hook;
+    if (code == HC_ACTION && g_hooked_taskbar_menu != nullptr &&
+        g_hooked_taskbar_menu->IsMenuOpen()) {
+        const uint32_t vk = static_cast<uint32_t>(wparam);
+        if (IsModifierOnlyKey(vk)) {
+            return ::CallNextHookEx(cur_hook, code, wparam, lparam);
+        }
+
+        const uint32_t flags = static_cast<uint32_t>(lparam);
+        const bool is_key_up = (flags & 0x80000000u) != 0;
+        const bool alt =
+            ((flags & 0x20000000u) != 0) || ((::GetKeyState(VK_MENU) & 0x8000) != 0);
+
+        // Allow system window switching / closing and auto-dismiss the taskbar menu.
+        if (alt && (vk == VK_TAB || vk == VK_F4)) {
+            if (!is_key_up) {
+                g_hooked_taskbar_menu->DismissMenu();
+            }
+            return ::CallNextHookEx(cur_hook, code, wparam, lparam);
+        }
+
+        if (!is_key_up) {
+            (void)g_hooked_taskbar_menu->HandleKeyDown(wparam);
+        }
+        return 1;
+    }
+    return ::CallNextHookEx(cur_hook, code, wparam, lparam);
+}
+
+LRESULT CALLBACK TaskbarContextMenus::ThreadMouseHookProc(
+    int code,
+    WPARAM wparam,
+    LPARAM lparam) noexcept {
+    const HHOOK cur_hook = g_taskbar_menu_mouse_hook;
+    if (code == HC_ACTION && lparam != 0 &&
+        g_hooked_taskbar_menu != nullptr && g_hooked_taskbar_menu->IsMenuOpen() &&
+        (wparam == WM_MOUSEWHEEL || wparam == WM_MOUSEHWHEEL)) {
+        if (wparam == WM_MOUSEWHEEL &&
+            g_hooked_taskbar_menu->submenu_window_ &&
+            g_hooked_taskbar_menu->submenu_window_->IsOpen() &&
+            g_hooked_taskbar_menu->submenu_window_->IsScrollable()) {
+            const auto* mhs = reinterpret_cast<const MOUSEHOOKSTRUCT*>(lparam);
+            const PointI pt{mhs->pt.x, mhs->pt.y};
+            if (g_hooked_taskbar_menu->submenu_window_->GetWindowBounds().Contains(pt)) {
+                if (mhs->hwnd == g_hooked_taskbar_menu->submenu_window_->GetHwnd()) {
+                    return ::CallNextHookEx(cur_hook, code, wparam, lparam);
+                }
+                const auto* mhs_ex = reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lparam);
+                const int16_t wheel_raw = static_cast<int16_t>(HIWORD(mhs_ex->mouseData));
+                g_hooked_taskbar_menu->submenu_window_->HandleWheelInput(wheel_raw);
+                return 1;
+            }
+        }
+        return 1;
+    }
+    return ::CallNextHookEx(cur_hook, code, wparam, lparam);
 }
 
 } // namespace liteshell::modules::taskbar

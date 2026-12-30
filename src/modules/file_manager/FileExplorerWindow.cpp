@@ -4649,6 +4649,11 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
         }
 
         case WM_SYSCHAR: {
+            auto& shared_popup = ui::PopupMenuWindow::Shared();
+            if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd() &&
+                shared_popup.HandleOwnerWindowKeyboardMessage(msg, wparam, lparam)) {
+                return 0;
+            }
             const wchar_t ch = static_cast<wchar_t>(wparam);
             if (ch == L'd' || ch == L'D' || ch == L'p' || ch == L'P' || ch == L'\r') {
                 return 0; // Suppress Win32 DefWindowProcW MessageBeep on handled Alt shortcuts
@@ -4656,25 +4661,46 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
             break;
         }
 
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+        case WM_IME_ENDCOMPOSITION: {
+            auto& shared_popup = ui::PopupMenuWindow::Shared();
+            if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd() &&
+                shared_popup.HandleOwnerWindowKeyboardMessage(msg, wparam, lparam)) {
+                return 0;
+            }
+            break;
+        }
+
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
-            const uint32_t vk = static_cast<uint32_t>(wparam);
-            const ui::KeyModifiers mods = ui::QueryCurrentKeyModifiers();
             {
                 auto& shared_popup = ui::PopupMenuWindow::Shared();
-                if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd()) {
-                    const bool ctrl = ui::HasKeyModifier(mods, ui::KeyModifiers::Ctrl);
-                    const bool alt = ui::HasKeyModifier(mods, ui::KeyModifiers::Alt);
-                    const bool shift = ui::HasKeyModifier(mods, ui::KeyModifiers::Shift);
-                    const bool is_repeat = ((lparam & (1LL << 30)) != 0);
-                    if (shared_popup.HandleKeyboardInput(vk, ctrl, alt, shift, is_repeat)) {
-                        if (surface_.IsValid() && surface_.HasDirtyRegion()) {
-                            RenderFrame();
-                        }
-                        return 0;
+                if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd() &&
+                    shared_popup.HandleOwnerWindowKeyboardMessage(msg, wparam, lparam)) {
+                    if (surface_.IsValid() && surface_.HasDirtyRegion()) {
+                        RenderFrame();
                     }
                     return 0;
                 }
+            }
+            const uint32_t vk = static_cast<uint32_t>(wparam);
+            const ui::KeyModifiers mods = ui::QueryCurrentKeyModifiers();
+            if (address_bar_ && address_bar_->IsSubfolderPopupOpen()) {
+                const bool alt =
+                    ((static_cast<uint32_t>(lparam) & 0x20000000u) != 0) ||
+                    ui::HasKeyModifier(mods, ui::KeyModifiers::Alt);
+                if (alt && (vk == VK_TAB || vk == VK_F4)) {
+                    address_bar_->DismissSubfolderPopup(false);
+                    RenderFrame();
+                    break;
+                }
+                if (vk == VK_ESCAPE) {
+                    address_bar_->DismissSubfolderPopup(true);
+                    RenderFrame();
+                    return 0;
+                }
+                break;
             }
             if (HandleWindowAcceleratorKey(vk, mods)) {
                 RenderFrame();
@@ -4697,6 +4723,14 @@ std::optional<LRESULT> FileExplorerWindow::HandleMessage(
         }
 
         case WM_CHAR: {
+            auto& shared_popup = ui::PopupMenuWindow::Shared();
+            if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd() &&
+                shared_popup.HandleOwnerWindowKeyboardMessage(msg, wparam, lparam)) {
+                return 0;
+            }
+            if (address_bar_ && address_bar_->IsSubfolderPopupOpen()) {
+                break;
+            }
             if (widget_host_.GetFocusedWidget() == nullptr && static_cast<wchar_t>(wparam) >= 0x20) {
                 FocusActiveCenterView(true);
             }

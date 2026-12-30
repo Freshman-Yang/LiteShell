@@ -2,6 +2,8 @@
 #include "ui/LayoutEngine.h"
 #include "ui/controls/ScrollBarControl.h"
 
+#include <imm.h>
+
 namespace liteshell::ui {
 
 namespace {
@@ -732,10 +734,10 @@ public:
     }
 
     void OnMouseWheel(MouseEvent& event) override {
-        if (owner_ != nullptr && !event.is_horizontal_wheel && std::fabs(event.wheel_delta) > 0.01f) {
+        if (owner_ != nullptr && !event.is_horizontal_wheel && std::fabs(event.wheel_delta) > 1e-4f) {
             owner_->HandleWheelInput(event.wheel_delta, event.raw_wheel_delta);
-            event.handled = true;
         }
+        event.handled = true;
     }
 
 private:
@@ -1004,6 +1006,12 @@ bool PopupMenuWindow::ShowWithPlacement(
     }
 
     owner_hwnd_ = (owner_hwnd != nullptr && ::IsWindow(owner_hwnd) != FALSE) ? owner_hwnd : nullptr;
+    if (!is_submenu_ && owner_hwnd_ != nullptr) {
+        if (HIMC himc = ::ImmGetContext(owner_hwnd_)) {
+            ::ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ::ImmReleaseContext(owner_hwnd_, himc);
+        }
+    }
     initial_foreground_hwnd_ = ::GetForegroundWindow();
     active_placement_ = placement;
     active_monitor_ =
@@ -2041,6 +2049,55 @@ bool PopupMenuWindow::HandleKeyboardInput(
     return true;
 }
 
+bool PopupMenuWindow::HandleOwnerWindowKeyboardMessage(
+    UINT msg,
+    WPARAM wparam,
+    LPARAM lparam) {
+    if (!IsMenuOpen()) {
+        return false;
+    }
+
+    switch (msg) {
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN: {
+            const uint32_t vk = static_cast<uint32_t>(wparam);
+            if (IsModifierKey(vk)) {
+                return false;
+            }
+            const KeyModifiers mods = QueryCurrentKeyModifiers();
+            const bool ctrl = HasKeyModifier(mods, KeyModifiers::Ctrl);
+            const bool alt =
+                ((static_cast<uint32_t>(lparam) & 0x20000000u) != 0) ||
+                HasKeyModifier(mods, KeyModifiers::Alt);
+            const bool shift = HasKeyModifier(mods, KeyModifiers::Shift);
+            const bool is_repeat = ((static_cast<uint32_t>(lparam) & 0x40000000u) != 0);
+
+            // Allow system window switching / closing and auto-dismiss the popup menu.
+            if (alt && (vk == VK_TAB || vk == VK_F4)) {
+                Dismiss();
+                return false;
+            }
+
+            (void)HandleKeyboardInput(vk, ctrl, alt, shift, is_repeat);
+            return true;
+        }
+        case WM_KEYUP:
+        case WM_SYSKEYUP: {
+            const uint32_t vk = static_cast<uint32_t>(wparam);
+            return !IsModifierKey(vk);
+        }
+        case WM_CHAR:
+        case WM_SYSCHAR:
+        case WM_CONTEXTMENU:
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+        case WM_IME_ENDCOMPOSITION:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // ============================================================================
 // Thread-Local Input Hooks & Win32 Window Messages
 // ============================================================================
@@ -2144,16 +2201,26 @@ LRESULT CALLBACK PopupMenuWindow::ThreadMouseHookProc(
         } else if (wparam == WM_MOUSEMOVE || wparam == WM_NCMOUSEMOVE) {
             g_hooked_root_menu->last_observed_cursor_pt_ = pt;
             g_hooked_root_menu->ReconcileSubmenuWithCursorScreenPoint(pt);
-        } else if (wparam == WM_MOUSEWHEEL) {
-            if (auto* target_menu = g_hooked_root_menu->FindMenuContainingScreenPoint(pt)) {
-                if (mhs->hwnd != target_menu->GetHwnd() && target_menu->max_scroll_y_dip_ > 0.0f) {
-                    const auto* mhs_ex = reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lparam);
-                    const int16_t wheel_raw = static_cast<int16_t>(HIWORD(mhs_ex->mouseData));
-                    const float notches = static_cast<float>(wheel_raw) / static_cast<float>(WHEEL_DELTA);
-                    target_menu->HandleWheelInput(notches, wheel_raw);
-                    return 1;
+        } else if (wparam == WM_MOUSEWHEEL || wparam == WM_MOUSEHWHEEL) {
+            if (wparam == WM_MOUSEWHEEL) {
+                if (auto* target_menu = g_hooked_root_menu->FindMenuContainingScreenPoint(pt)) {
+                    if (target_menu->max_scroll_y_dip_ > 0.5f) {
+                        if (mhs->hwnd == target_menu->GetHwnd()) {
+                            return ::CallNextHookEx(cur_hook, code, wparam, lparam);
+                        }
+                        const auto* mhs_ex = reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lparam);
+                        const int16_t wheel_raw = static_cast<int16_t>(HIWORD(mhs_ex->mouseData));
+                        const float notches =
+                            static_cast<float>(wheel_raw) / static_cast<float>(WHEEL_DELTA);
+                        target_menu->HandleWheelInput(notches, wheel_raw);
+                        return 1;
+                    }
                 }
             }
+            // Align with native Win11 modal context-menu semantics: block vertical and
+            // horizontal wheel scrolling anywhere outside an open menu (and prevent
+            // scroll-chaining out of non-scrollable menus onto underlying windows).
+            return 1;
         }
     }
     return ::CallNextHookEx(cur_hook, code, wparam, lparam);
@@ -2187,7 +2254,7 @@ std::optional<LRESULT> PopupMenuWindow::HandleMessage(UINT msg, WPARAM wparam, L
             if (!IsModifierKey(vk)) {
                 const uint32_t flags = static_cast<uint32_t>(lparam);
                 const bool is_repeat = (flags & 0x40000000u) != 0;
-                const bool alt = (msg == WM_SYSKEYDOWN) || ((::GetKeyState(VK_MENU) & 0x8000) != 0);
+                const bool alt = ((flags & 0x20000000u) != 0) || ((::GetKeyState(VK_MENU) & 0x8000) != 0);
                 const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 if (root_menu_->HandleKeyboardInput(vk, ctrl, alt, shift, is_repeat)) {

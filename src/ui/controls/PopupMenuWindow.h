@@ -131,6 +131,7 @@ public:
     [[nodiscard]] HWND GetOwnerMenuHwnd() const noexcept { return owner_hwnd_; }
     bool HandleKeyboardNavigation(uint32_t vk);
     bool HandleKeyboardInput(uint32_t vk, bool ctrl, bool alt, bool shift, bool is_repeat);
+    bool HandleOwnerWindowKeyboardMessage(UINT msg, WPARAM wparam, LPARAM lparam);
 
     // Checks whether a screen point lies within the connected keep-alive region of an open submenu:
     // the triggering parent item row, the child submenu window, or the facing transition bridge gap.

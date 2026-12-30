@@ -163,6 +163,10 @@ private:
     [[nodiscard]] bool IsScreenPointInOpenSubmenuKeepAliveRegion(PointI screen_pt) const noexcept;
     void ReconcileSubmenuWithCursorScreenPoint(PointI screen_pt);
     void NotifyCombinedHoverState();
+    void InstallThreadInputHooks() noexcept;
+    void RemoveThreadInputHooks() noexcept;
+    static LRESULT CALLBACK ThreadKeyboardHookProc(int code, WPARAM wparam, LPARAM lparam) noexcept;
+    static LRESULT CALLBACK ThreadMouseHookProc(int code, WPARAM wparam, LPARAM lparam) noexcept;
 
     void OpenMenuInternal(
         ActiveMenuKind kind,

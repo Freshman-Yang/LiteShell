@@ -1480,6 +1480,10 @@ void LauncherFlyoutWindow::ShowContextMenu(int index, POINT ptClient) {
         return;
     }
 
+    if (m_searchEdit) {
+        m_searchEdit->CancelActiveImeComposition();
+    }
+
     const SearchItem& menuTarget = m_results[index];
     const AppItemType itemType = menuTarget.type;
     const auto alive_weak = std::weak_ptr<AliveToken>(m_aliveToken);
@@ -2732,16 +2736,17 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
         }
 
         case WM_KEYDOWN: {
+            if (IsOwnedContextMenuOpen() &&
+                ui::PopupMenuWindow::Shared().HandleOwnerWindowKeyboardMessage(
+                    message, wParam, lParam)) {
+                return 0;
+            }
             if (wParam == VK_RETURN) {
                 LaunchSelectedItem();
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
-                if (IsOwnedContextMenuOpen()) {
-                    CloseContextMenu();
-                } else {
-                    HideWindow(true);
-                }
+                HideWindow(true);
                 return 0;
             }
             if (wParam == VK_UP) {
@@ -2776,6 +2781,11 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
         case WM_IME_STARTCOMPOSITION:
         case WM_IME_COMPOSITION:
         case WM_IME_ENDCOMPOSITION: {
+            if (IsOwnedContextMenuOpen() &&
+                ui::PopupMenuWindow::Shared().HandleOwnerWindowKeyboardMessage(
+                    message, wParam, lParam)) {
+                return 0;
+            }
             if (m_searchEdit && m_widgetHost.GetFocusedWidget() != m_searchEdit.get()) {
                 m_widgetHost.SetFocusedWidget(m_searchEdit.get());
             }
@@ -2785,7 +2795,21 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
             break;
         }
 
+        case WM_SYSCHAR: {
+            if (IsOwnedContextMenuOpen() &&
+                ui::PopupMenuWindow::Shared().HandleOwnerWindowKeyboardMessage(
+                    message, wParam, lParam)) {
+                return 0;
+            }
+            break;
+        }
+
         case WM_CHAR: {
+            if (IsOwnedContextMenuOpen() &&
+                ui::PopupMenuWindow::Shared().HandleOwnerWindowKeyboardMessage(
+                    message, wParam, lParam)) {
+                return 0;
+            }
             if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
                 return 0;
             }
@@ -3167,6 +3191,11 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
         }
 
         case WM_CONTEXTMENU: {
+            if (IsOwnedContextMenuOpen() &&
+                ui::PopupMenuWindow::Shared().HandleOwnerWindowKeyboardMessage(
+                    message, wParam, lParam)) {
+                return 0;
+            }
             const POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (pt.x == -1 && pt.y == -1 && m_selectedIndex >= 0) {
                 const float s = m_dpiScale;
@@ -3184,7 +3213,7 @@ LRESULT LauncherFlyoutWindow::HandleMessage(
 
         case WM_MOUSEWHEEL: {
             if (IsOwnedContextMenuOpen()) {
-                CloseContextMenu();
+                return 0;
             }
             const int totalCount = static_cast<int>(m_results.size());
             if (totalCount > m_maxVisibleItems) {

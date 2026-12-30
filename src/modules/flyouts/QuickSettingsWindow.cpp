@@ -4528,13 +4528,21 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
             return text_input_active_ ? MA_ACTIVATE : MA_NOACTIVATE;
         }
 
-        case WM_KEYDOWN: {
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN:
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+        case WM_CHAR:
+        case WM_SYSCHAR:
+        case WM_CONTEXTMENU:
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_COMPOSITION:
+        case WM_IME_ENDCOMPOSITION: {
             if (is_flyout_visible_) {
                 auto& shared_popup = ui::PopupMenuWindow::Shared();
-                if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd()) {
-                    if (shared_popup.HandleKeyboardNavigation(static_cast<uint32_t>(wparam))) {
-                        return 0;
-                    }
+                if (shared_popup.IsMenuOpen() && shared_popup.GetOwnerMenuHwnd() == GetHwnd() &&
+                    shared_popup.HandleOwnerWindowKeyboardMessage(msg, wparam, lparam)) {
+                    return 0;
                 }
             }
             break;
