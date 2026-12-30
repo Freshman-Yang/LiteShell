@@ -467,8 +467,21 @@ TrayProtocolParser::~TrayProtocolParser() noexcept {
 }
 
 bool TrayProtocolParser::InitializeAnchorChildWindow(
-    HWND parent_tray_hwnd, const RectI& initial_bounds) {
-    Shutdown();
+    HWND parent_tray_hwnd, const RectI& initial_bounds, bool preserve_entries) {
+    DisarmPendingPopupForegroundHook();
+    if (tray_notify_hwnd_ != nullptr) {
+        if (::IsWindow(tray_notify_hwnd_)) {
+            ::DestroyWindow(tray_notify_hwnd_);
+        }
+        tray_notify_hwnd_ = nullptr;
+    }
+    if (g_tray_shell_hwnd == parent_tray_hwnd_) {
+        g_tray_shell_hwnd = nullptr;
+    }
+    parent_tray_hwnd_ = nullptr;
+    if (!preserve_entries) {
+        entries_.clear();
+    }
 
     if (parent_tray_hwnd == nullptr || !::IsWindow(parent_tray_hwnd)) {
         return false;

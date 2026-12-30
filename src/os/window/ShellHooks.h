@@ -54,7 +54,7 @@ public:
     // and asynchronous WinEventHook dual-engine listeners.
     [[nodiscard]] bool Initialize(
         HWND host_hwnd, EventCallback callback);
-    void Shutdown() noexcept;
+    void Shutdown(bool clear_observers = true) noexcept;
 
     void SetGetMinRectCallback(GetMinRectCallback cb) {
         get_min_rect_callback_ = std::move(cb);

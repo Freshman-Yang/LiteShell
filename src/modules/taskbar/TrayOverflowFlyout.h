@@ -77,6 +77,7 @@ public:
 
     [[nodiscard]] bool IsFlyoutOpen() const noexcept { return is_open_ && IsVisible(); }
     [[nodiscard]] bool IsTrayPopupMenuActive() const noexcept;
+    [[nodiscard]] HMONITOR GetAnchorMonitor() const noexcept { return anchor_monitor_; }
 
     void DemoteBehindActiveTrayPopups() noexcept;
     void RestoreTopmostAfterTraySession() noexcept;

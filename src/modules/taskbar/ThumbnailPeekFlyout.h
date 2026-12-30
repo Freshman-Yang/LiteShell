@@ -79,6 +79,7 @@ public:
     [[nodiscard]] bool IsFlyoutOpen() const noexcept { return is_open_ && IsVisible(); }
     [[nodiscard]] bool IsGraceDismissArmed() const noexcept { return grace_dismiss_armed_; }
     [[nodiscard]] std::string_view GetCurrentGroupKey() const noexcept { return current_group_key_; }
+    [[nodiscard]] HMONITOR GetAnchorMonitor() const noexcept { return anchor_monitor_; }
 
     // Checks whether a screen point lies within the connected keep-alive region of the flyout:
     // the thumbnail flyout window itself, the triggering taskbar anchor button, or the narrow

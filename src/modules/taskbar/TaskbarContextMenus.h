@@ -87,6 +87,7 @@ public:
 
     void DismissMenu() noexcept;
     [[nodiscard]] bool IsMenuOpen() const noexcept { return is_open_ && IsVisible(); }
+    [[nodiscard]] HMONITOR GetActiveMonitor() const noexcept { return active_monitor_; }
 
     // Pure helper implementing the 3-state mutually exclusive checkbox logic
     [[nodiscard]] static constexpr events::TaskbarVisibilityMode ComputeNextVisibilityMode(

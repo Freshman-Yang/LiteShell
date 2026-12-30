@@ -2279,8 +2279,13 @@ void TaskbarContextMenus::OpenMenuInternal(
         ctx_.eventBus->Publish(dismiss_ev);
     }
 
+    const HMONITOR resolved_monitor =
+        (monitor != nullptr)
+            ? monitor
+            : ::MonitorFromPoint(POINT{anchor_pt.x, anchor_pt.y}, MONITOR_DEFAULTTOPRIMARY);
+
     active_kind_ = kind;
-    active_monitor_ = monitor;
+    active_monitor_ = resolved_monitor;
     active_anchor_rect_ = anchor_rect;
     hovered_index_.reset();
     pressed_index_.reset();
@@ -2288,7 +2293,7 @@ void TaskbarContextMenus::OpenMenuInternal(
     static constexpr uint64_t kContextMenuAnimTag = 0x7BC70001ULL;
     widget_host_.GetAnimations().CancelByOwnerTag(kContextMenuAnimTag, false);
 
-    LayoutItemsAndPositionWindow(menu_width_dip, anchor_pt, anchor_rect, monitor);
+    LayoutItemsAndPositionWindow(menu_width_dip, anchor_pt, anchor_rect, resolved_monitor);
 
     SetBounds(target_bounds_px_, SWP_NOACTIVATE);
     if (list_widget_) {
@@ -2317,7 +2322,7 @@ void TaskbarContextMenus::OpenMenuInternal(
         events::FlyoutVisibilityChangedEvent vis_ev{};
         vis_ev.source = events::FlyoutKind::WinXMenu;
         vis_ev.isVisible = true;
-        vis_ev.monitor = monitor;
+        vis_ev.monitor = resolved_monitor;
         vis_ev.timestampMs = ::GetTickCount64();
         ctx_.eventBus->Publish(vis_ev);
     }

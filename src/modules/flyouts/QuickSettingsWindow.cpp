@@ -3681,6 +3681,11 @@ void QuickSettingsWindow::OnAudioPeakMetersChanged(const AudioPeakMeterSnapshot&
 }
 
 void QuickSettingsWindow::OnBrightnessStateChanged(const DisplayBrightnessSnapshot& snapshot) {
+    if (is_flyout_visible_ && active_monitor_ != nullptr &&
+        snapshot.active_monitor != nullptr &&
+        snapshot.active_monitor != active_monitor_) {
+        return;
+    }
     const bool visibility_changed =
         !brightness_slider_ || (brightness_slider_->IsVisible() != snapshot.is_supported);
     brightness_snapshot_ = snapshot;

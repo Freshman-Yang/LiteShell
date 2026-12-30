@@ -243,7 +243,12 @@ public:
     TrayProtocolParser& operator=(TrayProtocolParser&&) = delete;
 
     // Creates the internal "TrayNotifyWnd" anchor child window inside Shell_TrayWnd.
-    bool InitializeAnchorChildWindow(HWND parent_tray_hwnd, const RectI& initial_bounds);
+    // Pass preserve_entries = true when rebinding to a recreated Shell_TrayWnd (e.g. primary
+    // display switch) so active tray icons from apps that ignore TaskbarCreated are kept intact.
+    bool InitializeAnchorChildWindow(
+        HWND parent_tray_hwnd,
+        const RectI& initial_bounds,
+        bool preserve_entries = false);
     void Shutdown() noexcept;
 
     void UpdateAnchorBounds(const RectI& bounds_in_parent) noexcept;

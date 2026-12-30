@@ -1080,7 +1080,7 @@ bool ShellHooks::Initialize(HWND host_hwnd, EventCallback callback) {
     return shell_hook_registered_ || !win_event_hooks_.empty();
 }
 
-void ShellHooks::Shutdown() noexcept {
+void ShellHooks::Shutdown(bool clear_observers) noexcept {
     {
         std::scoped_lock lock(g_active_instances_mutex);
         std::erase(g_active_instances, this);
@@ -1129,7 +1129,9 @@ void ShellHooks::Shutdown() noexcept {
     host_hwnd_ = nullptr;
     callback_ = nullptr;
     get_min_rect_callback_ = nullptr;
-    observers_.clear();
+    if (clear_observers) {
+        observers_.clear();
+    }
     initialized_ = false;
 }
 

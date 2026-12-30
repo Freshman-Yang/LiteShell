@@ -1420,10 +1420,18 @@ void ThumbnailPeekFlyout::ShowForGroup(
 
     StopLiveWindowPeek();
 
+    const HMONITOR prev_monitor = anchor_monitor_;
+    const HMONITOR resolved_monitor =
+        (monitor != nullptr)
+            ? monitor
+            : ::MonitorFromPoint(
+                  POINT{anchor_button_screen_rect.left, anchor_button_screen_rect.top},
+                  MONITOR_DEFAULTTOPRIMARY);
+
     current_group_key_ = effective_group.group_key;
     current_group_ = std::move(effective_group);
     anchor_button_rect_ = anchor_button_screen_rect;
-    anchor_monitor_ = monitor;
+    anchor_monitor_ = resolved_monitor;
     stick_open_ = stick_open;
 
     hovered_card_index_.reset();
@@ -1443,7 +1451,7 @@ void ThumbnailPeekFlyout::ShowForGroup(
     PaintFlyoutFrame();
 
     ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, kOutsideWatchIntervalMs, nullptr);
-    if (!was_open_before && visibility_changed_cb_) {
+    if ((!was_open_before || prev_monitor != anchor_monitor_) && visibility_changed_cb_) {
         visibility_changed_cb_(true);
     }
 }

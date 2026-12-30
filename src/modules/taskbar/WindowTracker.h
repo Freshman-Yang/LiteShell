@@ -285,8 +285,12 @@ private:
     void NotifyGroupsChanged();
 
     void InvalidateShowDesktopSnapshotIfBroken(HWND newly_active_or_shown_hwnd) noexcept;
+    [[nodiscard]] bool IsMonitorCurrentlyFullscreen(HMONITOR mon) const noexcept;
+    [[nodiscard]] bool HasAnyFullscreenMonitor() const noexcept;
     [[nodiscard]] events::OcclusionState ProbeSingleMonitorOcclusion(
         const os::MonitorInfo& mon) const noexcept;
+    [[nodiscard]] static bool IsWindowIgnoredForOcclusionZOrder(HWND hwnd) noexcept;
+    [[nodiscard]] static bool IsStandardMaximizedCaptionedWindow(HWND hwnd) noexcept;
     [[nodiscard]] static bool IsRemoteDesktopOrVmProcess(
         std::wstring_view exe_path,
         std::wstring_view class_name) noexcept;

@@ -145,6 +145,91 @@ private:
     return ::MonitorFromPoint(pt_zero, MONITOR_DEFAULTTOPRIMARY);
 }
 
+struct EnumeratedMonitorEntry {
+    HMONITOR hmonitor = nullptr;
+    std::wstring gdi_device_name;
+};
+
+[[nodiscard]] std::vector<EnumeratedMonitorEntry> EnumerateActiveMonitors() noexcept {
+    std::vector<EnumeratedMonitorEntry> result;
+    (void)::EnumDisplayMonitors(
+        nullptr,
+        nullptr,
+        [](HMONITOR hmon, HDC, LPRECT, LPARAM lparam) -> BOOL {
+            auto* out = reinterpret_cast<std::vector<EnumeratedMonitorEntry>*>(lparam);
+            if (out != nullptr && hmon != nullptr) {
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                EnumeratedMonitorEntry entry{};
+                entry.hmonitor = hmon;
+                if (::GetMonitorInfoW(hmon, &mi) != FALSE) {
+                    entry.gdi_device_name = mi.szDevice;
+                }
+                out->push_back(std::move(entry));
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
+[[nodiscard]] bool IsInternalOutputTechnology(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech) noexcept {
+    const uint32_t raw_tech = static_cast<uint32_t>(tech);
+    return (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS) ||
+           (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED) ||
+           (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED) ||
+           (tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL) ||
+           (raw_tech != 0xFFFFFFFFu && (raw_tech & 0x80000000u) != 0u);
+}
+
+[[nodiscard]] HMONITOR FindInternalPanelMonitorHandle(
+    const std::vector<EnumeratedMonitorEntry>& monitors) noexcept {
+    if (monitors.empty()) {
+        return nullptr;
+    }
+
+    UINT32 num_paths = 0;
+    UINT32 num_modes = 0;
+    if (::GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &num_paths, &num_modes) != ERROR_SUCCESS ||
+        num_paths == 0) {
+        return nullptr;
+    }
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(num_paths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(num_modes);
+    if (::QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &num_paths,
+            paths.data(),
+            &num_modes,
+            modes.data(),
+            nullptr) != ERROR_SUCCESS) {
+        return nullptr;
+    }
+    paths.resize(num_paths);
+
+    for (const auto& path : paths) {
+        if (!IsInternalOutputTechnology(path.targetInfo.outputTechnology)) {
+            continue;
+        }
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+        src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src_name.header.size = sizeof(src_name);
+        src_name.header.adapterId = path.sourceInfo.adapterId;
+        src_name.header.id = path.sourceInfo.id;
+        if (::DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) {
+            continue;
+        }
+        for (const auto& mon : monitors) {
+            if (!mon.gdi_device_name.empty() &&
+                ::_wcsicmp(mon.gdi_device_name.c_str(), src_name.viewGdiDeviceName) == 0) {
+                return mon.hmonitor;
+            }
+        }
+    }
+    return nullptr;
+}
+
 [[nodiscard]] bool ExtractVariantInt32(const VARIANT& v, int32_t& out_val) noexcept {
     switch (v.vt) {
         case VT_UI1:
@@ -262,11 +347,14 @@ struct DisplayBrightnessService::Impl final {
     }
 
     bool Initialize(StateChangedCallback callback) {
+        const auto active_monitors = EnumerateActiveMonitors();
+        const HMONITOR detected_internal = FindInternalPanelMonitorHandle(active_monitors);
         {
             std::lock_guard lock(state_mutex_);
             if (callback) {
                 state_changed_cb_ = std::move(callback);
             }
+            internal_panel_monitor_ = detected_internal;
             if (target_monitor_ == nullptr) {
                 target_monitor_ = GetPrimaryMonitorHandle();
             }
@@ -274,6 +362,7 @@ struct DisplayBrightnessService::Impl final {
 
         stop_requested_.store(false, std::memory_order_release);
         reprobe_requested_.store(true, std::memory_order_release);
+        prewarm_all_requested_.store(true, std::memory_order_release);
         invalidate_handles_requested_.store(false, std::memory_order_release);
         has_pending_write_.store(false, std::memory_order_release);
 
@@ -312,15 +401,15 @@ struct DisplayBrightnessService::Impl final {
             return;
         }
 
-        HMONITOR active_mon = nullptr;
+        HMONITOR internal_mon = nullptr;
         {
             std::lock_guard lock(state_mutex_);
             if (target_monitor_ == nullptr) {
                 target_monitor_ = GetPrimaryMonitorHandle();
             }
-            active_mon = target_monitor_;
+            internal_mon = internal_panel_monitor_;
         }
-        if (active_mon != GetPrimaryMonitorHandle()) {
+        if (internal_mon == nullptr) {
             return;
         }
 
@@ -332,17 +421,20 @@ struct DisplayBrightnessService::Impl final {
             return;
         }
 
-        is_supported_.store(true, std::memory_order_release);
-        brightness_percent_.store(lcd_percent, std::memory_order_release);
+        DisplayBrightnessSnapshot internal_snap{};
+        internal_snap.is_supported = true;
+        internal_snap.backend = BrightnessBackend::InternalWmi;
+        internal_snap.brightness_percent = lcd_percent;
+        internal_snap.trigger_osd = false;
+        internal_snap.active_monitor = internal_mon;
 
         std::lock_guard lock(state_mutex_);
-        if (target_monitor_ == active_mon) {
-            snapshot_.is_supported = true;
-            snapshot_.backend = BrightnessBackend::InternalWmi;
-            snapshot_.brightness_percent = lcd_percent;
-            snapshot_.trigger_osd = false;
-            snapshot_.active_monitor = active_mon;
+        monitor_snapshots_[internal_mon] = internal_snap;
+        if (target_monitor_ == internal_mon) {
+            snapshot_ = internal_snap;
             has_known_brightness_ = true;
+            is_supported_.store(true, std::memory_order_release);
+            brightness_percent_.store(lcd_percent, std::memory_order_release);
         }
     }
 
@@ -358,19 +450,35 @@ struct DisplayBrightnessService::Impl final {
             return;
         }
 
-        brightness_percent_.store(new_brightness_percent, std::memory_order_release);
-        is_supported_.store(true, std::memory_order_release);
-
         DisplayBrightnessSnapshot snap_copy;
         StateChangedCallback cb_copy;
         {
             std::lock_guard lock(state_mutex_);
-            snapshot_.is_supported = true;
-            snapshot_.backend = BrightnessBackend::InternalWmi;
-            snapshot_.brightness_percent = new_brightness_percent;
-            snapshot_.trigger_osd = true;
-            has_known_brightness_ = true;
-            snap_copy = snapshot_;
+            const HMONITOR internal_mon =
+                (internal_panel_monitor_ != nullptr) ? internal_panel_monitor_ : target_monitor_;
+            DisplayBrightnessSnapshot internal_snap{};
+            internal_snap.is_supported = true;
+            internal_snap.backend = BrightnessBackend::InternalWmi;
+            internal_snap.brightness_percent = new_brightness_percent;
+            internal_snap.trigger_osd = false;
+            internal_snap.active_monitor = internal_mon;
+            if (internal_mon != nullptr) {
+                monitor_snapshots_[internal_mon] = internal_snap;
+            }
+
+            if (target_monitor_ == internal_mon ||
+                snapshot_.backend == BrightnessBackend::InternalWmi ||
+                !snapshot_.is_supported) {
+                snapshot_ = internal_snap;
+                snapshot_.trigger_osd = true;
+                has_known_brightness_ = true;
+                is_supported_.store(true, std::memory_order_release);
+                brightness_percent_.store(new_brightness_percent, std::memory_order_release);
+                snap_copy = snapshot_;
+            } else {
+                snap_copy = internal_snap;
+                snap_copy.trigger_osd = true;
+            }
             cb_copy = state_changed_cb_;
         }
 
@@ -401,6 +509,17 @@ struct DisplayBrightnessService::Impl final {
             if (target_monitor != nullptr) {
                 target_monitor_ = target_monitor;
                 snapshot_.active_monitor = target_monitor;
+            }
+            const HMONITOR resolved_mon =
+                (target_monitor != nullptr) ? target_monitor : target_monitor_;
+            if (resolved_mon != nullptr) {
+                auto it = monitor_snapshots_.find(resolved_mon);
+                if (it != monitor_snapshots_.end()) {
+                    snapshot_.is_supported = it->second.is_supported;
+                    snapshot_.backend = it->second.backend;
+                    it->second.brightness_percent = clamped;
+                    it->second.trigger_osd = false;
+                }
             }
             snapshot_.brightness_percent = clamped;
             snapshot_.trigger_osd = !suppress_osd;
@@ -610,12 +729,28 @@ struct DisplayBrightnessService::Impl final {
             return any_succeeded;
         };
 
-        auto find_or_probe_ddc_group = [&](HMONITOR hmon) noexcept -> CachedPhysicalMonitorGroup* {
+        auto find_or_probe_ddc_group = [&](HMONITOR hmon,
+                                           bool refresh_existing = false) noexcept -> CachedPhysicalMonitorGroup* {
             if (hmon == nullptr) {
                 hmon = GetPrimaryMonitorHandle();
             }
             for (auto& group : ddc_cache) {
                 if (group.hmonitor == hmon) {
+                    if (refresh_existing && group.supports_ddc_brightness) {
+                        for (const auto& phys : group.monitors) {
+                            DWORD min_b = 0;
+                            DWORD cur_b = 0;
+                            DWORD max_b = 0;
+                            if (::GetMonitorBrightness(
+                                    phys.hPhysicalMonitor, &min_b, &cur_b, &max_b) != FALSE &&
+                                max_b > min_b) {
+                                group.min_brightness = min_b;
+                                group.max_brightness = max_b;
+                                group.current_brightness = std::clamp(cur_b, min_b, max_b);
+                                break;
+                            }
+                        }
+                    }
                     return &group;
                 }
             }
@@ -684,36 +819,34 @@ struct DisplayBrightnessService::Impl final {
             return write_wmi_brightness(target_percent);
         };
 
-        auto probe_capabilities = [&](bool suppress_unsupported_publish = false,
-                                      bool preserve_pending_write_percent = false) noexcept -> bool {
-            HMONITOR active_mon = nullptr;
-            DisplayBrightnessSnapshot prev_snap{};
-            bool had_known = false;
-            {
-                std::lock_guard lock(state_mutex_);
-                if (target_monitor_ == nullptr) {
-                    target_monitor_ = GetPrimaryMonitorHandle();
-                }
-                active_mon = target_monitor_;
-                prev_snap = snapshot_;
-                had_known = has_known_brightness_;
-            }
+        auto refresh_internal_monitor_handle = [&]() noexcept -> HMONITOR {
+            const auto monitors = EnumerateActiveMonitors();
+            const HMONITOR internal_mon = FindInternalPanelMonitorHandle(monitors);
+            std::lock_guard lock(state_mutex_);
+            internal_panel_monitor_ = internal_mon;
+            return internal_mon;
+        };
 
+        auto probe_single_monitor = [&](HMONITOR mon,
+                                        HMONITOR internal_mon,
+                                        int32_t fallback_percent,
+                                        bool refresh_existing_ddc) noexcept -> DisplayBrightnessSnapshot {
             DisplayBrightnessSnapshot snap{};
-            snap.active_monitor = active_mon;
-            snap.brightness_percent = had_known ? prev_snap.brightness_percent : 100;
+            snap.active_monitor = mon;
+            snap.brightness_percent = fallback_percent;
 
-            // 1. Prefer direct \\.\LCD IOCTL (+ WMI fallback) for built-in laptop/Surface panels
-            const bool is_primary = (active_mon == GetPrimaryMonitorHandle());
+            // 1. Prefer direct \\.\LCD IOCTL (+ WMI fallback) strictly for the built-in panel
+            //    regardless of whether the built-in panel is currently Primary or Secondary.
+            const bool is_internal = (internal_mon != nullptr && mon == internal_mon);
             int32_t internal_percent = snap.brightness_percent;
-            if (is_primary && query_internal_brightness(internal_percent)) {
+            if (is_internal && query_internal_brightness(internal_percent)) {
                 internal_supported = true;
                 snap.is_supported = true;
                 snap.backend = BrightnessBackend::InternalWmi;
                 snap.brightness_percent = internal_percent;
             } else {
                 // 2. Try DDC/CI on target monitor
-                if (auto* ddc_group = find_or_probe_ddc_group(active_mon);
+                if (auto* ddc_group = find_or_probe_ddc_group(mon, refresh_existing_ddc);
                     ddc_group != nullptr && ddc_group->supports_ddc_brightness) {
                     snap.is_supported = true;
                     snap.backend = BrightnessBackend::ExternalDdcCi;
@@ -724,7 +857,8 @@ struct DisplayBrightnessService::Impl final {
                             span),
                         0,
                         100);
-                } else if (!is_primary && query_internal_brightness(internal_percent)) {
+                } else if (!is_internal && internal_mon != nullptr &&
+                           query_internal_brightness(internal_percent)) {
                     // Fallback to internal panel if external monitor does not support DDC/CI
                     internal_supported = true;
                     snap.is_supported = true;
@@ -732,6 +866,36 @@ struct DisplayBrightnessService::Impl final {
                     snap.brightness_percent = internal_percent;
                 }
             }
+            return snap;
+        };
+
+        auto probe_capabilities = [&](bool suppress_unsupported_publish = false,
+                                      bool preserve_pending_write_percent = false,
+                                      bool refresh_existing_ddc = true) noexcept -> bool {
+            const HMONITOR internal_mon = refresh_internal_monitor_handle();
+            HMONITOR active_mon = nullptr;
+            int32_t fallback_percent = 100;
+            {
+                std::lock_guard lock(state_mutex_);
+                if (target_monitor_ == nullptr) {
+                    target_monitor_ = GetPrimaryMonitorHandle();
+                }
+                active_mon = target_monitor_;
+                if (auto it = monitor_snapshots_.find(active_mon); it != monitor_snapshots_.end()) {
+                    fallback_percent = it->second.brightness_percent;
+                } else if (has_known_brightness_ && snapshot_.active_monitor == active_mon) {
+                    fallback_percent = snapshot_.brightness_percent;
+                }
+            }
+
+            const bool write_pending_before =
+                preserve_pending_write_percent ||
+                has_pending_write_.load(std::memory_order_acquire);
+            DisplayBrightnessSnapshot snap = probe_single_monitor(
+                active_mon,
+                internal_mon,
+                fallback_percent,
+                refresh_existing_ddc && !write_pending_before);
 
             if (!snap.is_supported && suppress_unsupported_publish) {
                 return false;
@@ -745,28 +909,41 @@ struct DisplayBrightnessService::Impl final {
                     return false;
                 }
                 // Keep the optimistic target brightness intact while updating live backend & support.
-                is_supported_.store(true, std::memory_order_release);
                 std::lock_guard lock(state_mutex_);
-                snapshot_.is_supported = true;
-                snapshot_.backend = snap.backend;
-                snapshot_.active_monitor = snap.active_monitor;
-                has_known_brightness_ = true;
+                auto& cached = monitor_snapshots_[active_mon];
+                cached.is_supported = true;
+                cached.backend = snap.backend;
+                cached.active_monitor = active_mon;
+                if (target_monitor_ == active_mon) {
+                    is_supported_.store(true, std::memory_order_release);
+                    snapshot_.is_supported = true;
+                    snapshot_.backend = snap.backend;
+                    snapshot_.active_monitor = snap.active_monitor;
+                    cached.brightness_percent = snapshot_.brightness_percent;
+                    has_known_brightness_ = true;
+                }
                 return true;
             }
 
-            is_supported_.store(snap.is_supported, std::memory_order_release);
-            brightness_percent_.store(snap.brightness_percent, std::memory_order_release);
-
             StateChangedCallback cb_copy;
+            bool should_notify = false;
             {
                 std::lock_guard lock(state_mutex_);
-                snapshot_ = snap;
-                if (snap.is_supported) {
-                    has_known_brightness_ = true;
+                if (snap.is_supported || !suppress_unsupported_publish) {
+                    monitor_snapshots_[active_mon] = snap;
                 }
-                cb_copy = state_changed_cb_;
+                if (target_monitor_ == active_mon) {
+                    snapshot_ = snap;
+                    is_supported_.store(snap.is_supported, std::memory_order_release);
+                    brightness_percent_.store(snap.brightness_percent, std::memory_order_release);
+                    if (snap.is_supported) {
+                        has_known_brightness_ = true;
+                    }
+                    cb_copy = state_changed_cb_;
+                    should_notify = static_cast<bool>(cb_copy);
+                }
             }
-            if (cb_copy) {
+            if (should_notify) {
                 try {
                     cb_copy(snap);
                 } catch (...) {
@@ -775,9 +952,143 @@ struct DisplayBrightnessService::Impl final {
             return snap.is_supported;
         };
 
+        // Prewarm secondary/non-active monitors on the background worker so opening Quick Settings
+        // on any monitor renders its real brightness immediately on the very first frame.
+        auto prewarm_other_monitors = [&](bool allow_link_train_retry) noexcept {
+            const auto monitors = EnumerateActiveMonitors();
+            const HMONITOR internal_mon = FindInternalPanelMonitorHandle(monitors);
+            HMONITOR current_target = nullptr;
+            {
+                std::lock_guard lock(state_mutex_);
+                internal_panel_monitor_ = internal_mon;
+                current_target = target_monitor_;
+                // Prune disconnected monitors from the snapshot cache
+                for (auto it = monitor_snapshots_.begin(); it != monitor_snapshots_.end();) {
+                    const bool still_connected = std::any_of(
+                        monitors.begin(),
+                        monitors.end(),
+                        [&](const EnumeratedMonitorEntry& e) { return e.hmonitor == it->first; });
+                    if (!still_connected) {
+                        it = monitor_snapshots_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+
+            std::vector<HMONITOR> retry_external_monitors;
+            for (const auto& entry : monitors) {
+                if (stop_requested_.load(std::memory_order_acquire) ||
+                    invalidate_handles_requested_.load(std::memory_order_acquire) ||
+                    has_pending_write_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (entry.hmonitor == nullptr || entry.hmonitor == current_target) {
+                    continue;
+                }
+
+                const DisplayBrightnessSnapshot snap = probe_single_monitor(
+                    entry.hmonitor,
+                    internal_mon,
+                    100,
+                    /*refresh_existing_ddc=*/false);
+
+                // If an external monitor failed DDC/CI right after display mode change, retry once
+                // after link training settles.
+                if (allow_link_train_retry &&
+                    entry.hmonitor != internal_mon &&
+                    snap.backend != BrightnessBackend::ExternalDdcCi) {
+                    retry_external_monitors.push_back(entry.hmonitor);
+                }
+
+                StateChangedCallback cb_copy;
+                bool should_notify = false;
+                {
+                    std::lock_guard lock(state_mutex_);
+                    monitor_snapshots_[entry.hmonitor] = snap;
+                    if (target_monitor_ == entry.hmonitor &&
+                        !has_pending_write_.load(std::memory_order_acquire)) {
+                        snapshot_ = snap;
+                        is_supported_.store(snap.is_supported, std::memory_order_release);
+                        brightness_percent_.store(
+                            snap.brightness_percent, std::memory_order_release);
+                        if (snap.is_supported) {
+                            has_known_brightness_ = true;
+                        }
+                        cb_copy = state_changed_cb_;
+                        should_notify = static_cast<bool>(cb_copy);
+                    }
+                }
+                if (should_notify) {
+                    try {
+                        cb_copy(snap);
+                    } catch (...) {
+                    }
+                }
+            }
+
+            if (!retry_external_monitors.empty() &&
+                !stop_requested_.load(std::memory_order_acquire)) {
+                {
+                    std::unique_lock lock(worker_mutex_);
+                    (void)worker_cv_.wait_for(
+                        lock,
+                        std::chrono::milliseconds(900),
+                        [this]() {
+                            return stop_requested_.load(std::memory_order_relaxed) ||
+                                   invalidate_handles_requested_.load(std::memory_order_relaxed) ||
+                                   has_pending_write_.load(std::memory_order_relaxed);
+                        });
+                }
+                if (stop_requested_.load(std::memory_order_acquire) ||
+                    invalidate_handles_requested_.load(std::memory_order_acquire) ||
+                    has_pending_write_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                for (HMONITOR hmon : retry_external_monitors) {
+                    if (stop_requested_.load(std::memory_order_acquire) ||
+                        invalidate_handles_requested_.load(std::memory_order_acquire) ||
+                        has_pending_write_.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    const DisplayBrightnessSnapshot snap = probe_single_monitor(
+                        hmon,
+                        internal_mon,
+                        100,
+                        /*refresh_existing_ddc=*/false);
+                    if (snap.backend != BrightnessBackend::ExternalDdcCi) {
+                        continue;
+                    }
+                    StateChangedCallback cb_copy;
+                    bool should_notify = false;
+                    {
+                        std::lock_guard lock(state_mutex_);
+                        monitor_snapshots_[hmon] = snap;
+                        if (target_monitor_ == hmon &&
+                            !has_pending_write_.load(std::memory_order_acquire)) {
+                            snapshot_ = snap;
+                            is_supported_.store(snap.is_supported, std::memory_order_release);
+                            brightness_percent_.store(
+                                snap.brightness_percent, std::memory_order_release);
+                            has_known_brightness_ = true;
+                            cb_copy = state_changed_cb_;
+                            should_notify = static_cast<bool>(cb_copy);
+                        }
+                    }
+                    if (should_notify) {
+                        try {
+                            cb_copy(snap);
+                        } catch (...) {
+                        }
+                    }
+                }
+            }
+        };
+
         while (!stop_requested_.load(std::memory_order_acquire)) {
             bool do_invalidate = false;
             bool do_reprobe = false;
+            bool do_prewarm_all = false;
             bool do_write = false;
             int32_t write_percent = 100;
             bool write_suppress_osd = true;
@@ -789,6 +1100,7 @@ struct DisplayBrightnessService::Impl final {
                     return stop_requested_.load(std::memory_order_relaxed) ||
                            invalidate_handles_requested_.load(std::memory_order_relaxed) ||
                            reprobe_requested_.load(std::memory_order_relaxed) ||
+                           prewarm_all_requested_.load(std::memory_order_relaxed) ||
                            has_pending_write_.load(std::memory_order_relaxed);
                 });
 
@@ -799,6 +1111,7 @@ struct DisplayBrightnessService::Impl final {
                 do_invalidate =
                     invalidate_handles_requested_.exchange(false, std::memory_order_acq_rel);
                 do_reprobe = reprobe_requested_.exchange(false, std::memory_order_acq_rel);
+                do_prewarm_all = prewarm_all_requested_.exchange(false, std::memory_order_acq_rel);
                 do_write = has_pending_write_.exchange(false, std::memory_order_acq_rel);
                 if (do_write) {
                     write_percent = pending_write_percent_;
@@ -850,7 +1163,8 @@ struct DisplayBrightnessService::Impl final {
                         (attempt + 1u == std::size(kInvalidateRetryDelaysMs));
                     probe_ok = probe_capabilities(
                         /*suppress_unsupported_publish=*/prev_was_supported && !is_last_attempt,
-                        /*preserve_pending_write_percent=*/do_write);
+                        /*preserve_pending_write_percent=*/do_write,
+                        /*refresh_existing_ddc=*/false);
                     if (probe_ok) {
                         break;
                     }
@@ -859,21 +1173,29 @@ struct DisplayBrightnessService::Impl final {
                     break;
                 }
                 do_reprobe = false;
+                do_prewarm_all = true;
             }
 
             if (do_reprobe) {
-                (void)probe_capabilities(false, do_write);
+                (void)probe_capabilities(false, do_write, /*refresh_existing_ddc=*/!do_write);
             }
 
             if (do_write && !stop_requested_.load(std::memory_order_acquire)) {
                 HMONITOR target_mon = write_monitor;
-                BrightnessBackend current_backend = BrightnessBackend::None;
+                HMONITOR internal_mon = nullptr;
+                BrightnessBackend target_backend = BrightnessBackend::None;
                 {
                     std::lock_guard lock(state_mutex_);
                     if (target_mon == nullptr) {
                         target_mon = target_monitor_;
                     }
-                    current_backend = snapshot_.backend;
+                    internal_mon = internal_panel_monitor_;
+                    if (auto it = monitor_snapshots_.find(target_mon);
+                        it != monitor_snapshots_.end()) {
+                        target_backend = it->second.backend;
+                    } else if (snapshot_.active_monitor == target_mon) {
+                        target_backend = snapshot_.backend;
+                    }
                 }
 
                 if (write_suppress_osd) {
@@ -881,13 +1203,13 @@ struct DisplayBrightnessService::Impl final {
                 }
 
                 bool wrote_internal = false;
-                if (current_backend == BrightnessBackend::InternalWmi ||
-                    (internal_supported && target_mon == GetPrimaryMonitorHandle())) {
+                if (target_backend == BrightnessBackend::InternalWmi ||
+                    (internal_supported && internal_mon != nullptr && target_mon == internal_mon)) {
                     wrote_internal = write_internal_brightness(write_percent);
                 }
 
                 if (!wrote_internal) {
-                    if (auto* ddc_group = find_or_probe_ddc_group(target_mon);
+                    if (auto* ddc_group = find_or_probe_ddc_group(target_mon, false);
                         ddc_group != nullptr && ddc_group->supports_ddc_brightness) {
                         const DWORD span = ddc_group->max_brightness - ddc_group->min_brightness;
                         const DWORD raw_target =
@@ -914,6 +1236,10 @@ struct DisplayBrightnessService::Impl final {
                     last_suppressed_write_tick_ms_.store(::GetTickCount64(), std::memory_order_release);
                 }
             }
+
+            if (do_prewarm_all && !stop_requested_.load(std::memory_order_acquire)) {
+                prewarm_other_monitors(/*allow_link_train_retry=*/do_invalidate);
+            }
         }
 
         destroy_ddc_cache();
@@ -937,6 +1263,7 @@ struct DisplayBrightnessService::Impl final {
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> invalidate_handles_requested_{false};
     std::atomic<bool> reprobe_requested_{false};
+    std::atomic<bool> prewarm_all_requested_{false};
     std::atomic<bool> has_pending_write_{false};
 
     std::atomic<bool> is_supported_{false};
@@ -951,8 +1278,10 @@ struct DisplayBrightnessService::Impl final {
     std::thread worker_thread_;
 
     mutable std::mutex state_mutex_;
+    HMONITOR internal_panel_monitor_ = nullptr;
     HMONITOR target_monitor_ = nullptr;
     DisplayBrightnessSnapshot snapshot_;
+    std::unordered_map<HMONITOR, DisplayBrightnessSnapshot> monitor_snapshots_;
     bool has_known_brightness_ = false;
     StateChangedCallback state_changed_cb_;
 };
@@ -1009,14 +1338,29 @@ int32_t DisplayBrightnessService::GetBrightnessPercent() const noexcept {
 }
 
 void DisplayBrightnessService::SetTargetMonitor(HMONITOR monitor) {
+    if (monitor == nullptr) {
+        monitor = GetPrimaryMonitorHandle();
+    }
+    bool changed = false;
     {
         std::lock_guard lock(impl_->state_mutex_);
-        if (impl_->target_monitor_ == monitor) {
-            return;
+        if (impl_->target_monitor_ != monitor) {
+            impl_->target_monitor_ = monitor;
+            changed = true;
+            if (auto it = impl_->monitor_snapshots_.find(monitor);
+                it != impl_->monitor_snapshots_.end()) {
+                impl_->snapshot_ = it->second;
+                impl_->snapshot_.trigger_osd = false;
+                impl_->has_known_brightness_ = it->second.is_supported;
+                impl_->is_supported_.store(it->second.is_supported, std::memory_order_release);
+                impl_->brightness_percent_.store(
+                    it->second.brightness_percent, std::memory_order_release);
+            }
         }
-        impl_->target_monitor_ = monitor;
     }
-    RefreshStateAsync();
+    if (changed) {
+        RefreshStateAsync();
+    }
 }
 
 void DisplayBrightnessService::SetBrightnessPercent(

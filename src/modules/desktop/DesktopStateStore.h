@@ -283,6 +283,8 @@ private:
     std::deque<TombstoneExpiryNode> tombstone_expiry_queue_;
     std::unordered_map<std::string, CrossMonitorMoveRecord> last_monitor_moves_;
     NextPlacementHint next_item_hint_{};
+    std::wstring last_primary_monitor_id_;
+    std::vector<std::wstring> last_connected_monitor_ids_;
 
     // Zero-thread 500ms trailing debounce timer state
     std::mutex debounce_mutex_;

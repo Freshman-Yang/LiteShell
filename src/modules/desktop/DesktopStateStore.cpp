@@ -394,6 +394,11 @@ bool DesktopStateStore::Initialize(
     core::ThreadPool* thread_pool) {
     config_center_ = config_center;
     thread_pool_ = thread_pool;
+    {
+        std::unique_lock lock(state_mutex_);
+        last_primary_monitor_id_.clear();
+        last_connected_monitor_ids_.clear();
+    }
 
     if (config_center_ != nullptr) {
         state_file_path_ = config_center_->GetStateDir() / kDesktopStateTomlFileName;
@@ -710,19 +715,121 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
     std::span<const shell_view::ShellNamespaceItem> items,
     std::span<const MonitorGridCapacity> monitors) {
     std::vector<ResolvedDesktopItemPlacement> result;
-    if (items.empty() || monitors.empty()) {
+    if (monitors.empty()) {
         return result;
     }
 
     const MonitorGridCapacity* primary_mon = &monitors.front();
+    size_t primary_count = 0;
     for (const auto& mon : monitors) {
         if (mon.is_primary) {
-            primary_mon = &mon;
-            break;
+            if (primary_count == 0) {
+                primary_mon = &mon;
+            }
+            ++primary_count;
         }
     }
 
     bool any_persistent_mutation = false;
+
+    const uint64_t now_tick = ::GetTickCount64();
+
+    std::unique_lock lock(state_mutex_);
+
+    // When the user explicitly switches the primary display while both the previous and new
+    // primary monitors remain connected (not a hot-plug/unplug transition), swap icon ownership
+    // between them so primary-screen desktop icons follow the new main display (matching Windows
+    // Explorer / macOS / KDE semantics) without losing or colliding with secondary-screen icons.
+    if (primary_count == 1 && !primary_mon->monitor_id.empty()) {
+        const auto id_in_list = [](const std::vector<std::wstring>& list,
+                                   std::wstring_view target) noexcept {
+            for (const auto& id : list) {
+                if (EqualsWideIgnoreCase(id, target)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (!last_primary_monitor_id_.empty() &&
+            !EqualsWideIgnoreCase(last_primary_monitor_id_, primary_mon->monitor_id)) {
+            const MonitorGridCapacity* prev_primary_mon = nullptr;
+            for (const auto& mon : monitors) {
+                if (EqualsWideIgnoreCase(mon.monitor_id, last_primary_monitor_id_)) {
+                    prev_primary_mon = &mon;
+                    break;
+                }
+            }
+
+            if (prev_primary_mon != nullptr &&
+                id_in_list(last_connected_monitor_ids_, primary_mon->monitor_id)) {
+                const auto matches_monitor = [](std::wstring_view stored_id,
+                                                const MonitorGridCapacity& mon) noexcept -> bool {
+                    if (stored_id.empty()) {
+                        return false;
+                    }
+                    if (EqualsWideIgnoreCase(stored_id, mon.monitor_id)) {
+                        return true;
+                    }
+                    if (!mon.hardware_instance_id.empty() &&
+                        EqualsWideIgnoreCase(stored_id, mon.hardware_instance_id)) {
+                        return true;
+                    }
+                    if (!mon.gdi_device_name.empty() &&
+                        EqualsWideIgnoreCase(stored_id, mon.gdi_device_name)) {
+                        return true;
+                    }
+                    return false;
+                };
+
+                const auto swap_monitor_id = [&](std::wstring& stored_id) -> bool {
+                    if (matches_monitor(stored_id, *prev_primary_mon)) {
+                        stored_id = primary_mon->monitor_id;
+                        return true;
+                    }
+                    if (matches_monitor(stored_id, *primary_mon)) {
+                        stored_id = prev_primary_mon->monitor_id;
+                        return true;
+                    }
+                    return false;
+                };
+
+                for (auto& [norm_key, entry] : items_by_norm_key_) {
+                    (void)norm_key;
+                    if (swap_monitor_id(entry.monitor_id)) {
+                        any_persistent_mutation = true;
+                    }
+                }
+                for (auto& [norm_key, tomb] : tombstones_by_norm_key_) {
+                    (void)norm_key;
+                    (void)swap_monitor_id(tomb.entry.monitor_id);
+                }
+                for (auto& [norm_key, mv] : last_monitor_moves_) {
+                    (void)norm_key;
+                    (void)swap_monitor_id(mv.old_monitor_id);
+                    (void)swap_monitor_id(mv.new_monitor_id);
+                }
+                if (next_item_hint_.active) {
+                    (void)swap_monitor_id(next_item_hint_.monitor_id);
+                }
+            }
+        }
+
+        last_primary_monitor_id_ = primary_mon->monitor_id;
+        last_connected_monitor_ids_.clear();
+        last_connected_monitor_ids_.reserve(monitors.size());
+        for (const auto& mon : monitors) {
+            last_connected_monitor_ids_.push_back(mon.monitor_id);
+        }
+    }
+
+    if (items.empty()) {
+        lock.unlock();
+        if (any_persistent_mutation) {
+            ScheduleDebouncedSave();
+        }
+        return result;
+    }
 
     auto find_connected_monitor = [&](std::wstring& stored_mon_id, bool allow_migrate) -> const MonitorGridCapacity* {
         if (stored_mon_id.empty()) {
@@ -769,9 +876,6 @@ std::vector<ResolvedDesktopItemPlacement> DesktopStateStore::ResolvePlacementsFo
         return nullptr;
     };
 
-    const uint64_t now_tick = ::GetTickCount64();
-
-    std::unique_lock lock(state_mutex_);
     PruneExpiredTombstonesLocked(now_tick);
 
     // Track occupied cells and monotonic free-slot cursor per active monitor HMONITOR (O(N) total)

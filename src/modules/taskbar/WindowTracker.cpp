@@ -653,6 +653,17 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
                     RebuildGroups();
                     UpdateMonitorAssignmentsAndOcclusion();
                     NotifyGroupsChanged();
+                } else {
+                    // An untracked fullscreen popup (e.g. owned borderless video/overlay) hiding
+                    // or closing on a non-foreground monitor still needs occlusion re-probing.
+                    const bool needs_reprobe =
+                        ::IsWindow(hwnd)
+                            ? IsMonitorCurrentlyFullscreen(
+                                  ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL))
+                            : HasAnyFullscreenMonitor();
+                    if (needs_reprobe) {
+                        UpdateMonitorAssignmentsAndOcclusion();
+                    }
                 }
             }
             break;
@@ -835,12 +846,16 @@ void WindowTracker::HandleShellWindowEvent(const os::ShellWindowEvent& event) {
                         NotifyGroupsChanged();
                     } else if (event.type == os::ShellWindowEventType::WindowLocationChanged &&
                                !in_move_size_ &&
-                               (hwnd == active_hwnd_ || hwnd == ::GetForegroundWindow())) {
+                               (hwnd == active_hwnd_ ||
+                                hwnd == ::GetForegroundWindow() ||
+                                IsMonitorCurrentlyFullscreen(it->second.monitor))) {
                         UpdateMonitorAssignmentsAndOcclusion();
                     }
                 } else if (event.type == os::ShellWindowEventType::WindowLocationChanged &&
                            !in_move_size_ &&
-                           hwnd == ::GetForegroundWindow()) {
+                           (hwnd == ::GetForegroundWindow() ||
+                            IsMonitorCurrentlyFullscreen(
+                                ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)))) {
                     UpdateMonitorAssignmentsAndOcclusion();
                 }
             } else if (event.type == os::ShellWindowEventType::MonitorChanged) {
@@ -1970,7 +1985,10 @@ void WindowTracker::UpdateMonitorAssignmentsAndOcclusion() {
     }
 
     const auto& monitors = ctx_.workAreaMgr->GetMonitors();
+    std::unordered_set<HMONITOR> active_handles;
+    active_handles.reserve(monitors.size());
     for (const auto& mon : monitors) {
+        active_handles.insert(mon.handle);
         const events::OcclusionState new_state = ProbeSingleMonitorOcclusion(mon);
         auto it = monitor_occlusion_.find(mon.handle);
         if (it == monitor_occlusion_.end() || it->second != new_state) {
@@ -1983,9 +2001,57 @@ void WindowTracker::UpdateMonitorAssignmentsAndOcclusion() {
             }
         }
     }
+
+    // Prune stale occlusion entries for disconnected monitors so NotificationCenter / HotkeyRouter
+    // never stay stuck in fullscreen state if a fullscreen display was unplugged.
+    for (auto it = monitor_occlusion_.begin(); it != monitor_occlusion_.end();) {
+        if (active_handles.find(it->first) == active_handles.end()) {
+            const HMONITOR stale_mon = it->first;
+            const events::OcclusionState prev_state = it->second;
+            it = monitor_occlusion_.erase(it);
+            if (ctx_.eventBus && prev_state != events::OcclusionState::Normal) {
+                events::MonitorOcclusionChangedEvent ev{};
+                ev.monitor = stale_mon;
+                ev.state = events::OcclusionState::Normal;
+                ctx_.eventBus->Publish(ev);
+            }
+        } else {
+            ++it;
+        }
+    }
 }
 
-bool WindowTracker::IsWindowExcludedFromFullscreenOcclusion(HWND hwnd) noexcept {
+bool WindowTracker::IsMonitorCurrentlyFullscreen(HMONITOR mon) const noexcept {
+    if (mon == nullptr) {
+        return false;
+    }
+    const auto it = monitor_occlusion_.find(mon);
+    return it != monitor_occlusion_.end() &&
+           (it->second == events::OcclusionState::FullscreenExclusiveGame ||
+            it->second == events::OcclusionState::FullscreenRemoteOrVm);
+}
+
+bool WindowTracker::HasAnyFullscreenMonitor() const noexcept {
+    for (const auto& [mon, state] : monitor_occlusion_) {
+        (void)mon;
+        if (state == events::OcclusionState::FullscreenExclusiveGame ||
+            state == events::OcclusionState::FullscreenRemoteOrVm) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WindowTracker::IsStandardMaximizedCaptionedWindow(HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return false;
+    }
+    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
+    return (::IsZoomed(hwnd) != FALSE || (style & WS_MAXIMIZE) != 0) &&
+           (style & WS_CAPTION) == WS_CAPTION;
+}
+
+bool WindowTracker::IsWindowIgnoredForOcclusionZOrder(HWND hwnd) noexcept {
     if (hwnd == nullptr || !::IsWindow(hwnd) || !::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) {
         return true;
     }
@@ -2017,13 +2083,6 @@ bool WindowTracker::IsWindowExcludedFromFullscreenOcclusion(HWND hwnd) noexcept 
         return true;
     }
 
-    // Standard maximized captioned desktop windows (even in AutoHide mode where rcWork == rcMonitor)
-    // are MaximizedCovered, NOT FullscreenExclusiveGame!
-    if ((::IsZoomed(hwnd) != FALSE || (style & WS_MAXIMIZE) != 0) &&
-        (style & WS_CAPTION) == WS_CAPTION) {
-        return true;
-    }
-
     // Cloaked or inactive UWP ApplicationFrameWindow shells without an uncloaked visible CoreWindow
     if (cls == L"ApplicationFrameWindow") {
         bool has_uncloaked_core = false;
@@ -2051,44 +2110,95 @@ bool WindowTracker::IsWindowExcludedFromFullscreenOcclusion(HWND hwnd) noexcept 
     return false;
 }
 
+bool WindowTracker::IsWindowExcludedFromFullscreenOcclusion(HWND hwnd) noexcept {
+    // Standard maximized captioned desktop windows (even in AutoHide mode where rcWork == rcMonitor)
+    // are MaximizedCovered, NOT FullscreenExclusiveGame!
+    return IsWindowIgnoredForOcclusionZOrder(hwnd) ||
+           IsStandardMaximizedCaptionedWindow(hwnd);
+}
+
 events::OcclusionState WindowTracker::ProbeSingleMonitorOcclusion(
     const os::MonitorInfo& mon) const noexcept {
+    auto classify_if_fullscreen = [&](HWND candidate) noexcept
+        -> std::optional<events::OcclusionState> {
+        RECT rc{};
+        if (FAILED(::DwmGetWindowAttribute(
+                candidate, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
+            (void)::GetWindowRect(candidate, &rc);
+        }
+        const bool covers_full_screen =
+            (rc.right > rc.left && rc.bottom > rc.top &&
+             rc.left <= mon.monitor_rect.left &&
+             rc.top <= mon.monitor_rect.top &&
+             rc.right >= mon.monitor_rect.right &&
+             rc.bottom >= mon.monitor_rect.bottom);
+        if (!covers_full_screen) {
+            return std::nullopt;
+        }
+
+        auto tracked_it = tracked_windows_.find(candidate);
+        const std::wstring cls = (tracked_it != tracked_windows_.end() &&
+                                  !tracked_it->second.class_name.empty())
+                                     ? tracked_it->second.class_name
+                                     : QueryWindowClassNameSafe(candidate);
+        std::wstring exe;
+        if (tracked_it != tracked_windows_.end() &&
+            !tracked_it->second.exe_path.empty()) {
+            exe = tracked_it->second.exe_path;
+        } else {
+            DWORD pid = 0;
+            ::GetWindowThreadProcessId(candidate, &pid);
+            exe = QueryProcessImagePath(pid, candidate);
+        }
+        if (IsRemoteDesktopOrVmProcess(exe, cls)) {
+            return events::OcclusionState::FullscreenRemoteOrVm;
+        }
+        return events::OcclusionState::FullscreenExclusiveGame;
+    };
+
     // 1. Check if the foreground window covers the entire physical monitor (Fullscreen Game or Remote/VM)
     const HWND fg_hwnd = ::GetForegroundWindow();
-    if (fg_hwnd != nullptr && !IsWindowExcludedFromFullscreenOcclusion(fg_hwnd)) {
-        const HMONITOR fg_mon = ::MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST);
-        if (fg_mon == mon.handle) {
-            RECT rc{};
-            if (FAILED(::DwmGetWindowAttribute(
-                    fg_hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof(rc)))) {
-                (void)::GetWindowRect(fg_hwnd, &rc);
+    const bool fg_on_this_monitor =
+        (fg_hwnd != nullptr &&
+         ::MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST) == mon.handle);
+    if (fg_on_this_monitor && !IsWindowExcludedFromFullscreenOcclusion(fg_hwnd)) {
+        if (auto occ = classify_if_fullscreen(fg_hwnd); occ.has_value()) {
+            return *occ;
+        }
+    }
+
+    // 1b. Multi-monitor fullscreen video/app preservation: when focus moves to another monitor
+    // (e.g. clicking an app on the primary screen while watching fullscreen video on the secondary
+    // screen), inspect the topmost visible non-ignored window on this monitor so its taskbar stays
+    // retreated instead of popping up over the video. Stop at the first non-empty visible app
+    // window on this monitor (including standard maximized captioned windows) so stacking any
+    // normal window above fullscreen video restores the taskbar immediately.
+    if (!fg_on_this_monitor) {
+        for (HWND hwnd = ::GetTopWindow(nullptr);
+             hwnd != nullptr;
+             hwnd = ::GetWindow(hwnd, GW_HWNDNEXT)) {
+            if (IsWindowIgnoredForOcclusionZOrder(hwnd)) {
+                continue;
             }
-            const bool covers_full_screen =
-                (rc.right > rc.left && rc.bottom > rc.top &&
-                 rc.left <= mon.monitor_rect.left &&
-                 rc.top <= mon.monitor_rect.top &&
-                 rc.right >= mon.monitor_rect.right &&
-                 rc.bottom >= mon.monitor_rect.bottom);
-            if (covers_full_screen) {
-                auto tracked_it = tracked_windows_.find(fg_hwnd);
-                const std::wstring cls = (tracked_it != tracked_windows_.end() &&
-                                          !tracked_it->second.class_name.empty())
-                                             ? tracked_it->second.class_name
-                                             : QueryWindowClassNameSafe(fg_hwnd);
-                std::wstring exe;
-                if (tracked_it != tracked_windows_.end() &&
-                    !tracked_it->second.exe_path.empty()) {
-                    exe = tracked_it->second.exe_path;
-                } else {
-                    DWORD pid = 0;
-                    ::GetWindowThreadProcessId(fg_hwnd, &pid);
-                    exe = QueryProcessImagePath(pid, fg_hwnd);
-                }
-                if (IsRemoteDesktopOrVmProcess(exe, cls)) {
-                    return events::OcclusionState::FullscreenRemoteOrVm;
-                }
-                return events::OcclusionState::FullscreenExclusiveGame;
+            if (workspace_manager_ != nullptr &&
+                !workspace_manager_->IsWindowVisibleOnActiveWorkspace(hwnd)) {
+                continue;
             }
+            RECT raw_rc{};
+            if (!::GetWindowRect(hwnd, &raw_rc) ||
+                raw_rc.right <= raw_rc.left ||
+                raw_rc.bottom <= raw_rc.top) {
+                continue;
+            }
+            if (::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != mon.handle) {
+                continue;
+            }
+            if (!IsStandardMaximizedCaptionedWindow(hwnd)) {
+                if (auto occ = classify_if_fullscreen(hwnd); occ.has_value()) {
+                    return *occ;
+                }
+            }
+            break;
         }
     }
 

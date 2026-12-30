@@ -797,7 +797,11 @@ void TrayOverflowFlyout::ShowFlyout(const RectI& chevron_screen_rect, HMONITOR m
     }
 
     anchor_chevron_rect_ = chevron_screen_rect;
-    anchor_monitor_ = monitor;
+    anchor_monitor_ = (monitor != nullptr)
+                          ? monitor
+                          : ::MonitorFromPoint(
+                                POINT{chevron_screen_rect.left, chevron_screen_rect.top},
+                                MONITOR_DEFAULTTOPRIMARY);
     scroll_offset_y_dip_ = 0.0f;
     if (grid_widget_) {
         grid_widget_->ResetScrollbar();

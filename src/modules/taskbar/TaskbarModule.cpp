@@ -780,17 +780,42 @@ private:
         if (shutting_down_ || !initialized_) {
             return;
         }
-        const bool any_associated_open_or_hovered =
-            overflow_hovered_ || peek_hovered_ || menu_hovered_ ||
-            tray_overflow_flyout_.IsFlyoutOpen() ||
-            tray_overflow_flyout_.IsTrayPopupMenuActive() ||
-            thumbnail_peek_flyout_.IsFlyoutOpen() ||
-            context_menus_.IsMenuOpen();
+        const bool overflow_active =
+            overflow_hovered_ || tray_overflow_flyout_.IsFlyoutOpen();
+        const HMONITOR overflow_mon = tray_overflow_flyout_.GetAnchorMonitor();
+
+        const bool tray_popup_active = tray_overflow_flyout_.IsTrayPopupMenuActive();
+        HMONITOR tray_popup_mon = nullptr;
+        if (tray_popup_active) {
+            if (tray_popup_session_.IsActive() &&
+                tray_popup_session_.GetOrigin() == taskbar::TrayInvocationOrigin::OverflowFlyout &&
+                overflow_mon != nullptr) {
+                tray_popup_mon = overflow_mon;
+            } else if (primary_taskbar_) {
+                tray_popup_mon = primary_taskbar_->GetMonitorHandle();
+            } else {
+                tray_popup_mon = overflow_mon;
+            }
+        }
+
+        const bool peek_active =
+            peek_hovered_ || thumbnail_peek_flyout_.IsFlyoutOpen();
+        const HMONITOR peek_mon = thumbnail_peek_flyout_.GetAnchorMonitor();
+
+        const bool menu_active =
+            menu_hovered_ || context_menus_.IsMenuOpen();
+        const HMONITOR menu_mon = context_menus_.GetActiveMonitor();
 
         for (auto& [mon, window] : taskbar_windows_) {
-            if (window) {
-                window->SetAssociatedFlyoutHovered(any_associated_open_or_hovered);
+            if (!window) {
+                continue;
             }
+            const bool associated_on_this_monitor =
+                (overflow_active && overflow_mon == mon) ||
+                (tray_popup_active && tray_popup_mon == mon) ||
+                (peek_active && peek_mon == mon) ||
+                (menu_active && menu_mon == mon);
+            window->SetAssociatedFlyoutHovered(associated_on_this_monitor);
         }
     }
 
@@ -1416,16 +1441,25 @@ private:
             monitors.push_back(fallback);
         }
 
-        std::unordered_set<HMONITOR> desired_monitors;
+        std::unordered_map<HMONITOR, bool> desired_monitors;
+        desired_monitors.reserve(monitors.size());
         for (const auto& mon : monitors) {
             if (mon.is_primary || tb_cfg.show_on_secondary_monitors) {
-                desired_monitors.insert(mon.handle);
+                desired_monitors.emplace(mon.handle, mon.is_primary);
             }
         }
 
-        // Remove taskbar windows for disconnected monitors or disabled secondary monitors
+        // Remove taskbar windows for disconnected monitors, disabled secondary monitors, or
+        // monitors whose primary/secondary role flipped (so Shell_TrayWnd class, UIPI filters,
+        // and primary_msg_handler_ are cleanly recreated on the new primary monitor before
+        // creating the replacement windows).
         for (auto it = taskbar_windows_.begin(); it != taskbar_windows_.end();) {
-            if (desired_monitors.find(it->first) == desired_monitors.end()) {
+            const auto desired_it = desired_monitors.find(it->first);
+            const bool role_changed =
+                desired_it != desired_monitors.end() &&
+                it->second != nullptr &&
+                it->second->IsPrimaryMonitor() != desired_it->second;
+            if (desired_it == desired_monitors.end() || role_changed) {
                 if (it->second.get() == primary_taskbar_) {
                     primary_taskbar_ = nullptr;
                 }
@@ -1469,6 +1503,10 @@ private:
                     notif_dnd_active_,
                     notif_unread_count_,
                     notif_total_count_);
+                const auto current_occ = window_tracker_.GetMonitorOcclusionState(mon.handle);
+                if (current_occ != events::OcclusionState::Normal) {
+                    window->OnMonitorOcclusionChanged(current_occ);
+                }
                 if (mon.is_primary) {
                     primary_taskbar_ = window.get();
                 }
@@ -1510,7 +1548,7 @@ private:
             }
             coalesced_groups_timer_armed_ = false;
             if (ctx_.shellHooks && owns_shell_hooks_binding_) {
-                ctx_.shellHooks->Shutdown();
+                ctx_.shellHooks->Shutdown(/*clear_observers=*/false);
                 owns_shell_hooks_binding_ = false;
             }
         }
@@ -1527,7 +1565,9 @@ private:
             !::IsWindow(tray_parser_.GetTrayNotifyHwnd())) {
             tray_parser_.InitializeAnchorChildWindow(
                 primary_hwnd,
-                primary_taskbar_->GetNotificationAreaClientRectPx());
+                primary_taskbar_->GetNotificationAreaClientRectPx(),
+                /*preserve_entries=*/true);
+            SyncPinnedTrayIconsToPrimaryTaskbar();
         }
 
         // 3. Initialize ShellHooks (SetTaskmanWindow + RegisterShellHookWindow + WinEventHook)
@@ -1716,10 +1756,24 @@ private:
             return tb_res;
         }
 
-        if (msg == WM_DISPLAYCHANGE ||
-            (msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA)) {
-            if (ctx_.workAreaMgr) {
-                ctx_.workAreaMgr->OnDisplayOrSettingChange(msg, wparam, lparam);
+        // Broadcast WM_DISPLAYCHANGE / WM_SETTINGCHANGE is already handled safely on
+        // ShellHostApp's host_control_window_. Defer targeted SPI_SETWORKAREA messages sent
+        // directly to Shell_TrayWnd off this WndProc stack frame so SyncTaskbarWindowsWithTopology
+        // can never destroy the active TaskbarWindow synchronously inside its own HandleMessage.
+        if (msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA) {
+            if (ctx_.eventBus && ctx_.workAreaMgr) {
+                auto* work_area_mgr = ctx_.workAreaMgr;
+                const auto bridge = launch_cb_bridge_;
+                ctx_.eventBus->PostCallbackToMainThread(
+                    [work_area_mgr, bridge, msg, wparam, lparam]() {
+                        if (bridge) {
+                            std::scoped_lock lock(bridge->mutex);
+                            if (!bridge->alive) {
+                                return;
+                            }
+                        }
+                        work_area_mgr->OnDisplayOrSettingChange(msg, wparam, lparam);
+                    });
             }
         }
 
