@@ -84,7 +84,8 @@ public:
     void Initialize(
         TaskbarVisibilityMode visibility_mode = TaskbarVisibilityMode::AlwaysVisible,
         float full_height_dip = kDefaultFullTaskbarHeightDip,
-        float half_height_dip = kDefaultHalfTaskbarHeightDip);
+        float half_height_dip = kDefaultHalfTaskbarHeightDip,
+        bool show_on_secondary_monitors = true);
 
     void Shutdown() noexcept;
 
@@ -98,14 +99,19 @@ public:
     // Refreshes current monitor topology and applies work areas if in Production mode.
     void RefreshMonitors(bool broadcast_setting_change = true);
 
-    // Updates taskbar visibility mode and immediately recalculates work areas.
+    // Updates taskbar visibility mode / secondary-monitor taskbar policy and immediately recalculates work areas.
     bool SetVisibilityMode(
         TaskbarVisibilityMode mode,
         float full_height_dip = kDefaultFullTaskbarHeightDip,
-        float half_height_dip = kDefaultHalfTaskbarHeightDip);
+        float half_height_dip = kDefaultHalfTaskbarHeightDip,
+        bool show_on_secondary_monitors = true);
 
     [[nodiscard]] TaskbarVisibilityMode GetVisibilityMode() const noexcept {
         return visibility_mode_;
+    }
+
+    [[nodiscard]] bool GetShowOnSecondaryMonitors() const noexcept {
+        return show_on_secondary_monitors_;
     }
 
     // Applies SPI_SETWORKAREA across all monitors (only mutates system work area in Production mode).
@@ -143,12 +149,15 @@ public:
 
 private:
     void PruneDeadAppBars() noexcept;
+    [[nodiscard]] bool HasTaskbarOnMonitor(const MonitorInfo& mon) const noexcept;
+    void UpdateMonitorTaskbarRects(MonitorInfo& mon) const noexcept;
     [[nodiscard]] RectI ComputeMonitorWorkArea(const MonitorInfo& mon) const noexcept;
     void NotifyTopologyChanged();
 
     TaskbarVisibilityMode visibility_mode_ = TaskbarVisibilityMode::AlwaysVisible;
     float full_height_dip_ = kDefaultFullTaskbarHeightDip;
     float half_height_dip_ = kDefaultHalfTaskbarHeightDip;
+    bool show_on_secondary_monitors_ = true;
     bool initialized_ = false;
     bool work_areas_claimed_ = false;
     bool applying_work_areas_ = false;

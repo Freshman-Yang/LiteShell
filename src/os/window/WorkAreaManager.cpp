@@ -198,10 +198,12 @@ WorkAreaManager::~WorkAreaManager() noexcept {
 void WorkAreaManager::Initialize(
     TaskbarVisibilityMode visibility_mode,
     float full_height_dip,
-    float half_height_dip) {
+    float half_height_dip,
+    bool show_on_secondary_monitors) {
     visibility_mode_ = visibility_mode;
     full_height_dip_ = full_height_dip > 0.0f ? full_height_dip : kDefaultFullTaskbarHeightDip;
     half_height_dip_ = half_height_dip > 0.0f ? half_height_dip : kDefaultHalfTaskbarHeightDip;
+    show_on_secondary_monitors_ = show_on_secondary_monitors;
     initialized_ = true;
 
     RefreshMonitors(true);
@@ -267,6 +269,39 @@ void WorkAreaManager::NotifyTopologyChanged() {
     }
 }
 
+bool WorkAreaManager::HasTaskbarOnMonitor(const MonitorInfo& mon) const noexcept {
+    return mon.is_primary || show_on_secondary_monitors_;
+}
+
+void WorkAreaManager::UpdateMonitorTaskbarRects(MonitorInfo& mon) const noexcept {
+    if (!HasTaskbarOnMonitor(mon)) {
+        mon.taskbar_full_rect = {};
+        mon.taskbar_collapsed_rect = {};
+        return;
+    }
+
+    const int32_t full_px = DipToPhysical(full_height_dip_, mon.dpi);
+    const int32_t collapsed_px =
+        (visibility_mode_ == TaskbarVisibilityMode::HalfHidden)
+            ? DipToPhysical(half_height_dip_, mon.dpi)
+            : ((visibility_mode_ == TaskbarVisibilityMode::AutoHide)
+                   ? kAutoHideWakeTriggerPx
+                   : full_px);
+
+    mon.taskbar_full_rect = RectI{
+        mon.monitor_rect.left,
+        mon.monitor_rect.bottom - full_px,
+        mon.monitor_rect.right,
+        mon.monitor_rect.bottom,
+    };
+    mon.taskbar_collapsed_rect = RectI{
+        mon.monitor_rect.left,
+        mon.monitor_rect.bottom - collapsed_px,
+        mon.monitor_rect.right,
+        mon.monitor_rect.bottom,
+    };
+}
+
 void WorkAreaManager::RefreshMonitors(bool broadcast_setting_change) {
     std::vector<MonitorInfo> discovered;
     discovered.reserve(4);
@@ -309,26 +344,7 @@ void WorkAreaManager::RefreshMonitors(bool broadcast_setting_change) {
         });
 
     for (auto& mon : discovered) {
-        const int32_t full_px = DipToPhysical(full_height_dip_, mon.dpi);
-        const int32_t collapsed_px =
-            (visibility_mode_ == TaskbarVisibilityMode::HalfHidden)
-                ? DipToPhysical(half_height_dip_, mon.dpi)
-                : ((visibility_mode_ == TaskbarVisibilityMode::AutoHide)
-                       ? kAutoHideWakeTriggerPx
-                       : full_px);
-
-        mon.taskbar_full_rect = RectI{
-            mon.monitor_rect.left,
-            mon.monitor_rect.bottom - full_px,
-            mon.monitor_rect.right,
-            mon.monitor_rect.bottom,
-        };
-        mon.taskbar_collapsed_rect = RectI{
-            mon.monitor_rect.left,
-            mon.monitor_rect.bottom - collapsed_px,
-            mon.monitor_rect.right,
-            mon.monitor_rect.bottom,
-        };
+        UpdateMonitorTaskbarRects(mon);
     }
 
     monitors_ = std::move(discovered);
@@ -337,40 +353,26 @@ void WorkAreaManager::RefreshMonitors(bool broadcast_setting_change) {
 }
 
 bool WorkAreaManager::SetVisibilityMode(
-    TaskbarVisibilityMode mode, float full_height_dip, float half_height_dip) {
+    TaskbarVisibilityMode mode,
+    float full_height_dip,
+    float half_height_dip,
+    bool show_on_secondary_monitors) {
     const float next_full = (full_height_dip > 0.0f) ? full_height_dip : full_height_dip_;
     const float next_half = (half_height_dip > 0.0f) ? half_height_dip : half_height_dip_;
     if (visibility_mode_ == mode &&
         full_height_dip_ == next_full &&
-        half_height_dip_ == next_half) {
+        half_height_dip_ == next_half &&
+        show_on_secondary_monitors_ == show_on_secondary_monitors) {
         return true;
     }
 
     visibility_mode_ = mode;
     full_height_dip_ = next_full;
     half_height_dip_ = next_half;
+    show_on_secondary_monitors_ = show_on_secondary_monitors;
 
     for (auto& mon : monitors_) {
-        const int32_t full_px = DipToPhysical(full_height_dip_, mon.dpi);
-        const int32_t collapsed_px =
-            (visibility_mode_ == TaskbarVisibilityMode::HalfHidden)
-                ? DipToPhysical(half_height_dip_, mon.dpi)
-                : ((visibility_mode_ == TaskbarVisibilityMode::AutoHide)
-                       ? kAutoHideWakeTriggerPx
-                       : full_px);
-
-        mon.taskbar_full_rect = RectI{
-            mon.monitor_rect.left,
-            mon.monitor_rect.bottom - full_px,
-            mon.monitor_rect.right,
-            mon.monitor_rect.bottom,
-        };
-        mon.taskbar_collapsed_rect = RectI{
-            mon.monitor_rect.left,
-            mon.monitor_rect.bottom - collapsed_px,
-            mon.monitor_rect.right,
-            mon.monitor_rect.bottom,
-        };
+        UpdateMonitorTaskbarRects(mon);
     }
 
     const bool ok = ApplyWorkAreas(true);
@@ -381,8 +383,9 @@ bool WorkAreaManager::SetVisibilityMode(
 RectI WorkAreaManager::ComputeMonitorWorkArea(const MonitorInfo& mon) const noexcept {
     RectI work = mon.monitor_rect;
 
-    const float reserved_dip =
-        GetReservedHeightDip(visibility_mode_, full_height_dip_, half_height_dip_);
+    const float reserved_dip = HasTaskbarOnMonitor(mon)
+        ? GetReservedHeightDip(visibility_mode_, full_height_dip_, half_height_dip_)
+        : 0.0f;
     const int32_t reserved_px =
         reserved_dip > 0.0f ? DipToPhysical(reserved_dip, mon.dpi) : 0;
 
@@ -567,8 +570,9 @@ std::optional<LRESULT> WorkAreaManager::HandleAppBarCopyData(
             const MonitorInfo* mon = FindMonitor(hmon);
             RectI adjusted = req_rect;
             if (mon != nullptr) {
-                const float reserved_dip =
-                    GetReservedHeightDip(visibility_mode_, full_height_dip_, half_height_dip_);
+                const float reserved_dip = HasTaskbarOnMonitor(*mon)
+                    ? GetReservedHeightDip(visibility_mode_, full_height_dip_, half_height_dip_)
+                    : 0.0f;
                 const int32_t reserved_px =
                     reserved_dip > 0.0f ? DipToPhysical(reserved_dip, mon->dpi) : 0;
                 adjusted = ClampAppBarRectToMonitor(req_rect, edge, *mon, reserved_px);
@@ -605,6 +609,9 @@ std::optional<LRESULT> WorkAreaManager::HandleAppBarCopyData(
                 (bar_hwnd != nullptr && ::IsWindow(bar_hwnd))
                     ? FindMonitorFromWindow(bar_hwnd)
                     : GetPrimaryMonitor();
+            if (mon != nullptr && !HasTaskbarOnMonitor(*mon)) {
+                mon = GetPrimaryMonitor();
+            }
             if (mon == nullptr) {
                 return FALSE;
             }

@@ -303,6 +303,7 @@ public:
         applied_vis_mode_ = vis_mode;
         applied_height_dip_ = clamped_h;
         applied_half_height_dip_ = clamped_half_h;
+        applied_show_on_secondary_ = tb_cfg.show_on_secondary_monitors;
 
         if (ctx_.workAreaMgr) {
             if (topology_cb_id_ != 0) {
@@ -312,7 +313,8 @@ public:
             ctx_.workAreaMgr->SetVisibilityMode(
                 vis_mode,
                 static_cast<float>(clamped_h),
-                static_cast<float>(clamped_half_h));
+                static_cast<float>(clamped_half_h),
+                tb_cfg.show_on_secondary_monitors);
         }
 
         InitializeTaskbarFlyoutsAndMenus();
@@ -379,11 +381,13 @@ public:
             const bool work_area_params_changed =
                 (applied_vis_mode_ != new_vis_mode) ||
                 (applied_height_dip_ != clamped_h) ||
-                (applied_half_height_dip_ != clamped_half_h);
+                (applied_half_height_dip_ != clamped_half_h) ||
+                (applied_show_on_secondary_ != tb_cfg.show_on_secondary_monitors);
 
             applied_vis_mode_ = new_vis_mode;
             applied_height_dip_ = clamped_h;
             applied_half_height_dip_ = clamped_half_h;
+            applied_show_on_secondary_ = tb_cfg.show_on_secondary_monitors;
 
             for (auto& [mon, window] : taskbar_windows_) {
                 if (window) {
@@ -408,7 +412,8 @@ public:
                 ctx_.workAreaMgr->SetVisibilityMode(
                     new_vis_mode,
                     static_cast<float>(clamped_h),
-                    static_cast<float>(clamped_half_h));
+                    static_cast<float>(clamped_half_h),
+                    tb_cfg.show_on_secondary_monitors);
             }
 
             SyncTaskbarWindowsWithTopology();
@@ -726,6 +731,7 @@ private:
 
                 const os::TaskbarVisibilityMode os_mode = ToOsVisibilityMode(new_mode);
                 applied_vis_mode_ = os_mode;
+                applied_show_on_secondary_ = tb_cfg.show_on_secondary_monitors;
 
                 for (auto& [mon, window] : taskbar_windows_) {
                     if (window) {
@@ -737,7 +743,8 @@ private:
                     ctx_.workAreaMgr->SetVisibilityMode(
                         os_mode,
                         static_cast<float>((std::max)(36, tb_cfg.height_dip)),
-                        static_cast<float>((std::max)(20, tb_cfg.half_hidden_height_dip)));
+                        static_cast<float>((std::max)(20, tb_cfg.half_hidden_height_dip)),
+                        tb_cfg.show_on_secondary_monitors);
                 }
             });
 
@@ -1895,6 +1902,7 @@ private:
     os::TaskbarVisibilityMode applied_vis_mode_ = os::TaskbarVisibilityMode::AlwaysVisible;
     int32_t applied_height_dip_ = 48;
     int32_t applied_half_height_dip_ = 24;
+    bool applied_show_on_secondary_ = true;
 
     // Member declaration order guarantees safe reverse destruction in ~TaskbarModule():
     // EventBus subscriptions -> Menus/Flyouts -> TaskbarWindows -> WindowTracker -> Protocols.

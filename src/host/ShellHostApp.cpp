@@ -458,8 +458,9 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     BridgeWorkAreaTopologyCallback();
     work_area_mgr_.Initialize(
         initial_vis_mode,
-        static_cast<float>(tb_cfg.height_dip),
-        static_cast<float>(tb_cfg.half_hidden_height_dip));
+        static_cast<float>((std::max)(36, tb_cfg.height_dip)),
+        static_cast<float>((std::max)(20, tb_cfg.half_hidden_height_dip)),
+        tb_cfg.show_on_secondary_monitors);
 
     // Start lightweight essential boot services:
     // - AudioEndpointService (event-driven CoreAudio COM callbacks for volume keys & taskbar pill)
@@ -1737,8 +1738,9 @@ void ShellHostApp::OnConfigReloaded(ConfigReloadDomain domain_mask) {
         const auto vis_mode = os::ParseTaskbarVisibilityMode(app_cfg.taskbar.visibility_mode);
         work_area_mgr_.SetVisibilityMode(
             vis_mode,
-            static_cast<float>(app_cfg.taskbar.height_dip),
-            static_cast<float>(app_cfg.taskbar.half_hidden_height_dip));
+            static_cast<float>((std::max)(36, app_cfg.taskbar.height_dip)),
+            static_cast<float>((std::max)(20, app_cfg.taskbar.half_hidden_height_dip)),
+            app_cfg.taskbar.show_on_secondary_monitors);
 
         if (app_cfg.taskbar.touch_keyboard_icon != applied_touch_keyboard_mode_) {
             EvaluateTabletPosture(false);
