@@ -99,6 +99,9 @@ inline constexpr ULONG_PTR kInputInjectionSignature = static_cast<ULONG_PTR>(0x4
 // 3.1 Desktop host top-level window class name (always locked at bottom Z-order).
 inline constexpr wchar_t kDesktopWindowClass[] = L"LiteShell_DesktopHostWnd";
 
+// 3.1 Virtual-screen desktop shell proxy window class name (multi-monitor GetShellWindow() for consent.exe).
+inline constexpr wchar_t kDesktopShellWindowClass[] = L"LiteShell_DesktopShellWnd";
+
 // 3.2 Primary monitor taskbar system-spoofed window class name.
 inline constexpr wchar_t kSystemTrayWindowClass[] = L"Shell_TrayWnd";
 
@@ -210,6 +213,7 @@ inline constexpr const wchar_t* kControlPanelAumid = L"Microsoft.Windows.Control
 namespace constants {
 using ::liteshell::BuildSessionHostIpcPipeName;
 using ::liteshell::kCleanExitAckEventName;
+using ::liteshell::kDesktopShellWindowClass;
 using ::liteshell::kDesktopWindowClass;
 using ::liteshell::kExplorerSessionInfoSubKeyPrefix;
 using ::liteshell::kExplorerStartupHasBeenRunSubKeyName;

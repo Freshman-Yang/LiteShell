@@ -72,9 +72,7 @@ public:
         ShutdownWindow();
     }
 
-    bool CreateAndBind(
-        bool register_as_shell_window = false,
-        HWND* out_registered_shell_hwnd = nullptr) {
+    bool CreateAndBind() {
         os::WindowCreateParams params{};
         params.class_name = kDesktopWindowClass;
         params.window_name = L"LiteShell Desktop Host";
@@ -130,32 +128,22 @@ public:
 
         RequestRepaint(true);
 
-        // Lock at absolute bottom Z-order and claim SetShellWindow BEFORE showing and painting
-        // so uDWM!CWindowList::UpdateDesktopWindowReplacement sees GetShellWindowForDesktop() +
-        // visibility + committed GDI redirection bitmap on the very first composition pass,
-        // tearing down the #141414 CDesktopWindowReplacement without an intermediate dark frame.
         allow_bottom_zorder_change_ = true;
         SetZOrder(HWND_BOTTOM);
-        if (register_as_shell_window) {
-            if (os::ShellHooks::RegisterAsDesktopShellWindow(hwnd) &&
-                out_registered_shell_hwnd != nullptr) {
-                *out_registered_shell_hwnd = hwnd;
-            }
-        }
         Show(SW_SHOWNOACTIVATE);
         allow_bottom_zorder_change_ = false;
         ::UpdateWindow(hwnd);
         ::GdiFlush();
 
-        if (register_as_shell_window &&
-            (out_registered_shell_hwnd == nullptr || *out_registered_shell_hwnd == nullptr)) {
-            if (os::ShellHooks::RegisterAsDesktopShellWindow(hwnd) &&
-                out_registered_shell_hwnd != nullptr) {
-                *out_registered_shell_hwnd = hwnd;
-            }
-        }
-
         return true;
+    }
+
+    [[nodiscard]] const RectI& GetMonitorRect() const noexcept {
+        return monitor_info_.monitor_rect;
+    }
+
+    [[nodiscard]] bool IsPrimary() const noexcept {
+        return monitor_info_.is_primary;
     }
 
     void ShutdownWindow() noexcept {
@@ -379,18 +367,6 @@ protected:
             case WM_ERASEBKGND:
                 return 1;
 
-            case 0x0034: {
-                // Windows 10/11 consent.exe (UAC Secure Desktop) queries GetShellWindow() with
-                // msg=0x0034, wParam=6, lParam=width*height*4 after creating the named section
-                // "Local\Microsoft-Windows-DesktopBackground". Populate it directly from our
-                // cached wallpaper GDI DIBSection (zero steady-state overhead / zero GPU readback)
-                // so UAC keeps PromptOnSecureDesktop=1 without a solid-black background.
-                if (wparam == 6u) {
-                    return HandleUacDesktopBackgroundRequest(static_cast<size_t>(lparam));
-                }
-                break;
-            }
-
             case WM_WINDOWPOSCHANGING: {
                 // Strictly lock Desktop Host window at bottom of Z-order.
                 // Once positioned at bottom, block OS-initiated Z-order promotions (e.g. on desktop click,
@@ -410,6 +386,9 @@ protected:
                         for (int hops = 0; next != nullptr && hops < 128; ++hops, next = ::GetWindow(next, GW_HWNDNEXT)) {
                             if (!::IsWindowVisible(next) || ::IsIconic(next) ||
                                 os::ShellHooks::IsWindowCloaked(next)) {
+                                continue;
+                            }
+                            if (next == ::GetShellWindow()) {
                                 continue;
                             }
                             wchar_t cls[64]{};
@@ -665,15 +644,16 @@ protected:
         }
     }
 
-private:
-    inline static constexpr int32_t kMaxDesktopPaintTileDimPx = 512;
-    inline static constexpr UINT_PTR kIdleTileTrimTimerId = 0x4454524Du; // 'DTRM'
-
+public:
     void PlaceAtBottomZOrder() noexcept {
         allow_bottom_zorder_change_ = true;
         SetZOrder(HWND_BOTTOM);
         allow_bottom_zorder_change_ = false;
     }
+
+private:
+    inline static constexpr int32_t kMaxDesktopPaintTileDimPx = 512;
+    inline static constexpr UINT_PTR kIdleTileTrimTimerId = 0x4454524Du; // 'DTRM'
 
     [[nodiscard]] SizeF GetViewSizeDip() const noexcept {
         const uint32_t dpi = monitor_info_.dpi > 0 ? monitor_info_.dpi : kDefaultSystemDpi;
@@ -1084,71 +1064,6 @@ private:
         }
     }
 
-    LRESULT HandleUacDesktopBackgroundRequest(size_t requested_bytes) noexcept {
-        if (wallpaper_renderer_ == nullptr || !IsValid()) {
-            return 0;
-        }
-
-        RECT rc{};
-        if (!::GetWindowRect(GetHwnd(), &rc)) {
-            return 0;
-        }
-        const int32_t w = rc.right - rc.left;
-        const int32_t h = rc.bottom - rc.top;
-        if (w <= 0 || h <= 0) {
-            return 0;
-        }
-
-        const uint64_t expected_bytes =
-            static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ull;
-        if (requested_bytes == 0 || static_cast<uint64_t>(requested_bytes) != expected_bytes) {
-            return 0;
-        }
-
-        HANDLE section = ::OpenFileMappingW(
-            FILE_MAP_READ | FILE_MAP_WRITE,
-            FALSE,
-            L"Local\\Microsoft-Windows-DesktopBackground");
-        if (section == nullptr) {
-            return 0;
-        }
-
-        HDC mem_dc = ::CreateCompatibleDC(nullptr);
-        if (mem_dc == nullptr) {
-            ::CloseHandle(section);
-            return 0;
-        }
-
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = w;
-        bmi.bmiHeader.biHeight = h; // Positive = bottom-up 32bpp BI_RGB, matching consent.exe
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        void* bits = nullptr;
-        HBITMAP dib = ::CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, section, 0);
-        bool blitted = false;
-        if (dib != nullptr && bits != nullptr) {
-            HGDIOBJ old_bmp = ::SelectObject(mem_dc, dib);
-            if (old_bmp != nullptr && old_bmp != HGDI_ERROR) {
-                blitted = wallpaper_renderer_->BlitMonitorWallpaperToDc(
-                    mem_dc,
-                    monitor_info_.handle,
-                    RectI{0, 0, w, h},
-                    PointI{0, 0});
-                ::GdiFlush();
-                ::SelectObject(mem_dc, old_bmp);
-            }
-            ::DeleteObject(dib);
-        }
-
-        ::DeleteDC(mem_dc);
-        ::CloseHandle(section);
-        return blitted ? 1 : 0;
-    }
-
     ShellHostContext ctx_{};
     DesktopStateStore* state_store_{nullptr};
     WallpaperRenderer* wallpaper_renderer_{nullptr};
@@ -1173,6 +1088,178 @@ private:
     bool drop_target_registered_{false};
     bool allow_bottom_zorder_change_{true};
     bool idle_tile_trim_armed_{false};
+};
+
+// ============================================================================
+// Virtual-Screen Shell Proxy Window (Unified GetShellWindow() for UAC)
+// ============================================================================
+// Windows consent.exe!CuipPaintDesktop queries GetWindowRect(GetShellWindow()) and
+// blits Local\Microsoft-Windows-DesktopBackground at (0, 0) of the virtual-screen
+// Secure Desktop snapshot (SM_CXVIRTUALSCREEN x SM_CYVIRTUALSCREEN). Keeping this
+// zero-redirection-bitmap virtual-screen window as GetShellWindow() across both
+// single-monitor and multi-monitor topologies avoids SetShellWindow handoffs on
+// monitor hot-plug/unplug while ensuring every monitor receives its exact wallpaper
+// on the Secure Desktop. Activation is synchronously forwarded to a DesktopHostWindow
+// so Win+D / empty-workspace focus preserves all desktop keyboard shortcuts.
+//
+// Intentional non-goal: Do NOT attempt to route UAC Secure Desktop dialog placement
+// onto secondary monitors via sei.hwnd / focus-stealing workarounds. Windows'
+// AicLaunchAdminProcess / appinfo / consent.exe / CredentialUIBroker pipeline applies
+// undocumented Z-band, UIAccess, and app-execution-alias checks and defaults UAC
+// prompts to the primary monitor in many paths even under stock explorer.exe.
+
+class DesktopShellProxyWindow final : public os::Win32Window {
+public:
+    using UacBgHandler = std::function<LRESULT(HWND, size_t)>;
+    using FocusTargetResolver = std::function<HWND()>;
+
+    DesktopShellProxyWindow(UacBgHandler on_uac_bg, FocusTargetResolver resolve_focus_target)
+        : on_uac_bg_(std::move(on_uac_bg)),
+          resolve_focus_target_(std::move(resolve_focus_target)) {}
+
+    ~DesktopShellProxyWindow() noexcept override {
+        ShutdownWindow();
+    }
+
+    void ShutdownWindow() noexcept {
+        shutting_down_ = true;
+        Destroy();
+    }
+
+    bool CreateAndRegister(const RectI& virtual_bounds, HWND* out_registered_shell_hwnd) {
+        if (virtual_bounds.Width() <= 0 || virtual_bounds.Height() <= 0) {
+            return false;
+        }
+
+        os::WindowCreateParams params{};
+        params.class_name = kDesktopShellWindowClass;
+        params.window_name = L"LiteShell Desktop Shell";
+        params.style = WS_POPUP;
+        params.ex_style = WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
+        params.bounds = virtual_bounds;
+
+        if (!Create(params)) {
+            return false;
+        }
+
+        const HWND hwnd = GetHwnd();
+        allow_zorder_change_ = true;
+        SetZOrder(HWND_BOTTOM);
+        const bool registered = os::ShellHooks::RegisterAsDesktopShellWindow(hwnd) ||
+            (::GetShellWindow() == hwnd);
+        if (!registered) {
+            allow_zorder_change_ = false;
+            ShutdownWindow();
+            return false;
+        }
+        if (out_registered_shell_hwnd != nullptr) {
+            *out_registered_shell_hwnd = hwnd;
+        }
+        Show(SW_SHOWNOACTIVATE);
+        allow_zorder_change_ = false;
+        return true;
+    }
+
+    void UpdateBounds(const RectI& virtual_bounds) noexcept {
+        if (!IsValid() || virtual_bounds.Width() <= 0 || virtual_bounds.Height() <= 0) {
+            return;
+        }
+        RECT cur{};
+        if (::GetWindowRect(GetHwnd(), &cur) &&
+            cur.left == virtual_bounds.left &&
+            cur.top == virtual_bounds.top &&
+            cur.right == virtual_bounds.right &&
+            cur.bottom == virtual_bounds.bottom) {
+            return;
+        }
+        allow_zorder_change_ = true;
+        ::SetWindowPos(
+            GetHwnd(),
+            HWND_BOTTOM,
+            virtual_bounds.left,
+            virtual_bounds.top,
+            virtual_bounds.Width(),
+            virtual_bounds.Height(),
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        allow_zorder_change_ = false;
+    }
+
+    void PlaceAtBottomZOrder() noexcept {
+        if (!IsValid()) {
+            return;
+        }
+        allow_zorder_change_ = true;
+        SetZOrder(HWND_BOTTOM);
+        allow_zorder_change_ = false;
+    }
+
+protected:
+    std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override {
+        switch (msg) {
+            case WM_ERASEBKGND:
+                return 1;
+
+            case WM_NCHITTEST:
+                return HTTRANSPARENT;
+
+            case WM_CLOSE:
+                return 0;
+
+            case WM_SYSCOMMAND:
+                if ((wparam & 0xFFF0u) == SC_CLOSE) {
+                    if (!shutting_down_ && resolve_focus_target_) {
+                        const HWND target = resolve_focus_target_();
+                        if (target != nullptr && target != GetHwnd() && ::IsWindow(target)) {
+                            ::PostMessageW(target, WM_SYSCOMMAND, wparam, lparam);
+                        }
+                    }
+                    return 0;
+                }
+                break;
+
+            case WM_ACTIVATE:
+                if (LOWORD(wparam) != WA_INACTIVE && !shutting_down_ &&
+                    !redirecting_activation_ && resolve_focus_target_) {
+                    const HWND target = resolve_focus_target_();
+                    if (target != nullptr && target != GetHwnd() && ::IsWindow(target)) {
+                        redirecting_activation_ = true;
+                        (void)::SetActiveWindow(target);
+                        redirecting_activation_ = false;
+                        return 0;
+                    }
+                }
+                break;
+
+            case 0x0034:
+                if (wparam == 6u && on_uac_bg_) {
+                    return on_uac_bg_(GetHwnd(), static_cast<size_t>(lparam));
+                }
+                break;
+
+            case WM_WINDOWPOSCHANGING: {
+                auto* wp = reinterpret_cast<WINDOWPOS*>(lparam);
+                if (wp != nullptr) {
+                    wp->hwndInsertAfter = HWND_BOTTOM;
+                    wp->flags |= SWP_NOOWNERZORDER;
+                    if (!allow_zorder_change_) {
+                        wp->flags |= SWP_NOZORDER;
+                    }
+                }
+                return 0;
+            }
+
+            default:
+                break;
+        }
+        return std::nullopt;
+    }
+
+private:
+    UacBgHandler on_uac_bg_;
+    FocusTargetResolver resolve_focus_target_;
+    bool allow_zorder_change_{true};
+    bool shutting_down_{false};
+    bool redirecting_activation_{false};
 };
 
 // ============================================================================
@@ -1315,10 +1402,11 @@ public:
             ctx_.fileOpEngine->SetDesktopLayoutRestoreCallback(nullptr);
         }
 
-        if (registered_shell_hwnd_ != nullptr) {
-            (void)os::ShellHooks::RegisterAsDesktopShellWindow(nullptr);
-            registered_shell_hwnd_ = nullptr;
+        if (shell_proxy_window_ != nullptr) {
+            shell_proxy_window_->ShutdownWindow();
+            shell_proxy_window_.reset();
         }
+        registered_shell_hwnd_ = nullptr;
 
         for (auto& [mon, host_win] : monitor_windows_) {
             (void)mon;
@@ -1327,7 +1415,6 @@ public:
             }
         }
         monitor_windows_.clear();
-        registered_shell_hwnd_ = nullptr;
 
         drag_drop_engine_.Shutdown();
         wallpaper_renderer_.Shutdown();
@@ -1518,9 +1605,6 @@ private:
         for (auto it = monitor_windows_.begin(); it != monitor_windows_.end();) {
             if (!active_handles.contains(it->first)) {
                 if (it->second != nullptr) {
-                    if (it->second->GetHwnd() == registered_shell_hwnd_) {
-                        registered_shell_hwnd_ = nullptr;
-                    }
                     it->second->ShutdownWindow();
                 }
                 it = monitor_windows_.erase(it);
@@ -1543,19 +1627,6 @@ private:
             auto it = monitor_windows_.find(m.handle);
             if (it != monitor_windows_.end() && it->second != nullptr) {
                 it->second->UpdateMonitorTopology(m, hw_id);
-                if (m.is_primary && registered_shell_hwnd_ == nullptr) {
-                    const HWND existing_shell = ::GetShellWindow();
-                    if (existing_shell != nullptr && existing_shell != it->second->GetHwnd()) {
-                        DWORD shell_pid = 0;
-                        ::GetWindowThreadProcessId(existing_shell, &shell_pid);
-                        if (shell_pid != 0 && shell_pid != ::GetCurrentProcessId()) {
-                            (void)os::ShellHooks::DismissForeignExplorerShell(2000);
-                        }
-                    }
-                    if (os::ShellHooks::RegisterAsDesktopShellWindow(it->second->GetHwnd())) {
-                        registered_shell_hwnd_ = it->second->GetHwnd();
-                    }
-                }
             } else {
                 auto host_win = std::make_unique<DesktopHostWindow>(
                     ctx_,
@@ -1569,12 +1640,44 @@ private:
                     [this](shell_view::ShellSortField field, bool asc) { OnExplicitSortItems(field, asc); },
                     [this](HMONITOR active_mon) { ClearSelectionExceptMonitor(active_mon); });
 
-                const bool should_claim_shell_window =
-                    m.is_primary && (registered_shell_hwnd_ == nullptr);
-                if (host_win->CreateAndBind(should_claim_shell_window, &registered_shell_hwnd_)) {
+                if (host_win->CreateAndBind()) {
                     monitor_windows_[m.handle] = std::move(host_win);
                 }
             }
+        }
+
+        // Maintain a single virtual-screen GetShellWindow() proxy across 1-monitor and
+        // multi-monitor topologies so monitor hot-plug/unplug only updates its bounds
+        // without ever requiring a SetShellWindow handoff.
+        const RectI virtual_bounds = QueryVirtualScreenBounds(monitors);
+        if (shell_proxy_window_ == nullptr || !shell_proxy_window_->IsValid()) {
+            shell_proxy_window_ = std::make_unique<DesktopShellProxyWindow>(
+                [this](HWND shell_hwnd, size_t requested_bytes) noexcept -> LRESULT {
+                    return HandleUacDesktopBackgroundRequest(shell_hwnd, requested_bytes);
+                },
+                [this]() noexcept -> HWND {
+                    return ResolveFocusHostWindow();
+                });
+            if (!shell_proxy_window_->CreateAndRegister(virtual_bounds, &registered_shell_hwnd_)) {
+                shell_proxy_window_.reset();
+            }
+        } else {
+            shell_proxy_window_->UpdateBounds(virtual_bounds);
+            if (::GetShellWindow() != shell_proxy_window_->GetHwnd()) {
+                if (os::ShellHooks::RegisterAsDesktopShellWindow(shell_proxy_window_->GetHwnd())) {
+                    registered_shell_hwnd_ = shell_proxy_window_->GetHwnd();
+                }
+            }
+        }
+
+        for (auto& [mon, win] : monitor_windows_) {
+            (void)mon;
+            if (win != nullptr && win->IsValid()) {
+                win->PlaceAtBottomZOrder();
+            }
+        }
+        if (shell_proxy_window_ != nullptr && shell_proxy_window_->IsValid()) {
+            shell_proxy_window_->PlaceAtBottomZOrder();
         }
 
         // Update per-monitor horizontal neighbor edge flags so shared multi-monitor borders
@@ -1859,6 +1962,142 @@ private:
         }
     }
 
+    [[nodiscard]] static RectI QueryVirtualScreenBounds(
+        const std::vector<os::MonitorInfo>& monitors) noexcept {
+        const int32_t vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int32_t vy = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int32_t vw = ::GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int32_t vh = ::GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw > 0 && vh > 0) {
+            return RectI::FromXYWH(vx, vy, vw, vh);
+        }
+        RectI bounds{};
+        bool has_any = false;
+        for (const auto& m : monitors) {
+            if (!has_any) {
+                bounds = m.monitor_rect;
+                has_any = true;
+            } else {
+                bounds.left = (std::min)(bounds.left, m.monitor_rect.left);
+                bounds.top = (std::min)(bounds.top, m.monitor_rect.top);
+                bounds.right = (std::max)(bounds.right, m.monitor_rect.right);
+                bounds.bottom = (std::max)(bounds.bottom, m.monitor_rect.bottom);
+            }
+        }
+        return bounds;
+    }
+
+    [[nodiscard]] HWND ResolveFocusHostWindow() const noexcept {
+        POINT pt{0, 0};
+        if (::GetCursorPos(&pt)) {
+            const HMONITOR cursor_mon = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if (auto it = monitor_windows_.find(cursor_mon);
+                it != monitor_windows_.end() && it->second != nullptr && it->second->IsValid()) {
+                return it->second->GetHwnd();
+            }
+        }
+        HWND fallback = nullptr;
+        for (const auto& [mon, win] : monitor_windows_) {
+            (void)mon;
+            if (win == nullptr || !win->IsValid()) {
+                continue;
+            }
+            if (win->IsPrimary()) {
+                return win->GetHwnd();
+            }
+            if (fallback == nullptr) {
+                fallback = win->GetHwnd();
+            }
+        }
+        return fallback;
+    }
+
+    [[nodiscard]] LRESULT HandleUacDesktopBackgroundRequest(
+        HWND shell_hwnd,
+        size_t requested_bytes) noexcept {
+        if (shell_hwnd == nullptr || !::IsWindow(shell_hwnd)) {
+            return 0;
+        }
+
+        RECT shell_rc{};
+        if (!::GetWindowRect(shell_hwnd, &shell_rc)) {
+            return 0;
+        }
+        const int32_t w = shell_rc.right - shell_rc.left;
+        const int32_t h = shell_rc.bottom - shell_rc.top;
+        if (w <= 0 || h <= 0) {
+            return 0;
+        }
+
+        const uint64_t expected_bytes =
+            static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ull;
+        if (requested_bytes == 0 || static_cast<uint64_t>(requested_bytes) != expected_bytes) {
+            return 0;
+        }
+
+        HANDLE section = ::OpenFileMappingW(
+            FILE_MAP_READ | FILE_MAP_WRITE,
+            FALSE,
+            L"Local\\Microsoft-Windows-DesktopBackground");
+        if (section == nullptr) {
+            return 0;
+        }
+
+        HDC mem_dc = ::CreateCompatibleDC(nullptr);
+        if (mem_dc == nullptr) {
+            ::CloseHandle(section);
+            return 0;
+        }
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = h; // Positive = bottom-up 32bpp BI_RGB, matching consent.exe
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        HBITMAP dib = ::CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, section, 0);
+        bool any_blitted = false;
+        if (dib != nullptr && bits != nullptr) {
+            std::memset(bits, 0, static_cast<size_t>(expected_bytes));
+            HGDIOBJ old_bmp = ::SelectObject(mem_dc, dib);
+            if (old_bmp != nullptr && old_bmp != HGDI_ERROR) {
+                const RectI canvas_rc{0, 0, w, h};
+                for (const auto& [hmon, host_win] : monitor_windows_) {
+                    if (host_win == nullptr) {
+                        continue;
+                    }
+                    const RectI mon_rc = host_win->GetMonitorRect();
+                    const RectI dst_rc{
+                        mon_rc.left - shell_rc.left,
+                        mon_rc.top - shell_rc.top,
+                        mon_rc.right - shell_rc.left,
+                        mon_rc.bottom - shell_rc.top};
+                    const RectI clipped = dst_rc.Intersect(canvas_rc);
+                    if (clipped.IsEmpty()) {
+                        continue;
+                    }
+                    const PointI src_origin{
+                        clipped.left - dst_rc.left,
+                        clipped.top - dst_rc.top};
+                    if (wallpaper_renderer_.BlitMonitorWallpaperToDc(
+                            mem_dc, hmon, clipped, src_origin)) {
+                        any_blitted = true;
+                    }
+                }
+                ::GdiFlush();
+                ::SelectObject(mem_dc, old_bmp);
+            }
+            ::DeleteObject(dib);
+        }
+
+        ::DeleteDC(mem_dc);
+        ::CloseHandle(section);
+        return any_blitted ? 1 : 0;
+    }
+
     ShellHostContext ctx_{};
     bool initialized_{false};
     bool started_{false};
@@ -1869,6 +2108,7 @@ private:
     DesktopStateStore state_store_;
     WallpaperRenderer wallpaper_renderer_;
     shell_view::OleDragDropEngine drag_drop_engine_;
+    std::unique_ptr<DesktopShellProxyWindow> shell_proxy_window_;
     std::unordered_map<HMONITOR, std::unique_ptr<DesktopHostWindow>> monitor_windows_;
 
     core::EventBus::ScopedSubscription topology_sub_;
