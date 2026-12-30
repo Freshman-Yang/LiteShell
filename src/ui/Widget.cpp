@@ -1646,16 +1646,23 @@ void WidgetHost::SetCapturedWidget(Widget* widget) {
         return;
     }
     Widget* prev_captured = captured_widget_;
+    std::weak_ptr<Widget> prev_weak =
+        (prev_captured != nullptr) ? prev_captured->weak_from_this() : std::weak_ptr<Widget>{};
     captured_widget_ = widget;
     if (hwnd_ != nullptr && widget != nullptr && active_pointer_id_ == 0 && ::GetCapture() != hwnd_) {
         ::SetCapture(hwnd_);
     }
-    if (prev_captured != nullptr && !prev_captured->weak_from_this().expired()) {
-        auto prev_guard = prev_captured->weak_from_this().lock();
-        prev_captured->ModifyStateFlags(
+    if (widget != nullptr && hovered_widget_ != nullptr && hovered_widget_ != widget) {
+        MouseEvent leave_ev{};
+        leave_ev.window_pos_dip = last_mouse_pos_dip_;
+        leave_ev.modifiers = QueryCurrentKeyModifiers();
+        UpdateHoveredWidget(nullptr, leave_ev);
+    }
+    if (auto prev_guard = prev_weak.lock()) {
+        prev_guard->ModifyStateFlags(
             WidgetStateFlags::None,
             WidgetStateFlags::Pressed | WidgetStateFlags::Dragging);
-        prev_captured->OnMouseCaptureLost();
+        prev_guard->OnMouseCaptureLost();
     }
 }
 
@@ -2120,7 +2127,11 @@ bool WidgetHost::DispatchMouseButtonDown(
     return ev.handled;
 }
 
-bool WidgetHost::DispatchMouseButtonUp(MouseButton button, PointF window_pos_dip) {
+bool WidgetHost::DispatchMouseButtonUp(
+    MouseButton button,
+    PointF window_pos_dip,
+    bool allow_hover_sync) {
+    const bool had_capture = (captured_widget_ != nullptr);
     const uint8_t btn_bit = MouseButtonMaskBit(button);
     if ((suppressed_mouse_up_mask_ & btn_bit) != 0) {
         suppressed_mouse_up_mask_ &= static_cast<uint8_t>(~btn_bit);
@@ -2181,6 +2192,14 @@ bool WidgetHost::DispatchMouseButtonUp(MouseButton button, PointF window_pos_dip
         }
         ev.local_pos_dip = node->WindowToLocal(window_pos_dip);
         node->OnMouseUp(ev);
+    }
+
+    if (allow_hover_sync && had_capture && captured_widget_ == nullptr) {
+        Widget* hover_hit = (root_ != nullptr) ? root_->HitTest(window_pos_dip) : nullptr;
+        MouseEvent hover_ev{};
+        hover_ev.window_pos_dip = window_pos_dip;
+        hover_ev.modifiers = ev.modifiers;
+        UpdateHoveredWidget(hover_hit, hover_ev);
     }
 
     // Refresh post-click tooltip suppression in case the click toggled the button's tooltip label
@@ -2365,7 +2384,7 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
                 active_pointer_id_ = 0;
                 const PointF pos_dip = screen_lparam_to_dip(lparam);
                 last_mouse_pos_dip_ = pos_dip;
-                DispatchMouseButtonUp(MouseButton::Left, pos_dip);
+                DispatchMouseButtonUp(MouseButton::Left, pos_dip, false);
                 return 0;
             }
             break;
@@ -2403,12 +2422,15 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
 
             Widget* hit = root_->HitTest(pos_dip);
             Widget* active_target = (captured_widget_ != nullptr) ? captured_widget_ : hit;
+            Widget* hover_target = (captured_widget_ != nullptr)
+                ? ((hit == captured_widget_) ? captured_widget_ : nullptr)
+                : hit;
 
             MouseEvent ev{};
             ev.window_pos_dip = pos_dip;
             ev.modifiers = QueryMouseMessageKeyModifiers(wparam);
 
-            UpdateHoveredWidget(hit, ev);
+            UpdateHoveredWidget(hover_target, ev);
 
             // Re-resolve active_target in case OnMouseLeave/OnMouseEnter mutated the tree
             if (active_target != nullptr && active_target->GetHost() != this) {

@@ -577,7 +577,7 @@ private:
         bool is_dblclk_msg) noexcept;
     void NotifyMouseButtonUpForPhantomGuard(MouseButton button) noexcept;
     bool DispatchMouseButtonDown(MouseButton button, PointF window_pos_dip, int32_t click_count);
-    bool DispatchMouseButtonUp(MouseButton button, PointF window_pos_dip);
+    bool DispatchMouseButtonUp(MouseButton button, PointF window_pos_dip, bool allow_hover_sync = true);
     void CancelMouseCaptureAndPress(bool release_os_capture) noexcept;
     void CancelSubtreeAnimations(Widget* subtree_root) noexcept;
     void SyncFrameTimerState(std::optional<bool> visibility_override = std::nullopt) noexcept;

@@ -385,9 +385,15 @@ void VirtualizedViewport::ApplyScrollOffsetImmediate(float scroll_y_dip) {
         SyncScrollBarMetrics();
         SyncRecycledWidgets();
 
+        const bool dragging_scrollbar = v_scrollbar_ && v_scrollbar_->IsDraggingThumb();
+
         // If marquee selection is active, update its document-space endpoint as viewport scrolls!
         if (marquee_box_.IsArmed()) {
             marquee_box_.UpdateDocumentPoint(ViewportLocalToDocument(last_pointer_local_pos_dip_));
+        } else if (dragging_scrollbar) {
+            if (hovered_item_index_.has_value()) {
+                hovered_item_index_.reset();
+            }
         } else if (IsHovered() && !pressed_item_index_.has_value()) {
             const auto hit_idx = ShouldAllowItemHoverAtViewportPoint(last_pointer_local_pos_dip_)
                                      ? HitTestItemAtViewportLocalPoint(last_pointer_local_pos_dip_)
@@ -766,6 +772,18 @@ void VirtualizedViewport::OnPaintOverlay(const PaintContext& ctx) {
     }
 }
 
+void VirtualizedViewport::OnMouseEnter(MouseEvent& event) {
+    last_pointer_local_pos_dip_ = event.local_pos_dip;
+    if (marquee_box_.IsArmed()) {
+        return;
+    }
+    const bool dragging_scrollbar = v_scrollbar_ && v_scrollbar_->IsDraggingThumb();
+    const auto hit_idx = (!dragging_scrollbar && ShouldAllowItemHoverAtViewportPoint(event.local_pos_dip))
+                             ? HitTestItemAtViewportLocalPoint(event.local_pos_dip)
+                             : std::nullopt;
+    SetHoveredItemIndex(hit_idx);
+}
+
 void VirtualizedViewport::OnMouseMove(MouseEvent& event) {
     last_pointer_local_pos_dip_ = event.local_pos_dip;
 
@@ -805,7 +823,8 @@ void VirtualizedViewport::OnMouseMove(MouseEvent& event) {
         return;
     }
 
-    const auto hit_idx = ShouldAllowItemHoverAtViewportPoint(event.local_pos_dip)
+    const bool dragging_scrollbar = v_scrollbar_ && v_scrollbar_->IsDraggingThumb();
+    const auto hit_idx = (!dragging_scrollbar && ShouldAllowItemHoverAtViewportPoint(event.local_pos_dip))
                              ? HitTestItemAtViewportLocalPoint(event.local_pos_dip)
                              : std::nullopt;
     SetHoveredItemIndex(hit_idx);

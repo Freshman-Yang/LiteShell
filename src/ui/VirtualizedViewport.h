@@ -185,6 +185,7 @@ public:
     void Arrange(const RectF& final_rect_dip) override;
     void OnPaint(const PaintContext& ctx) override;
     void OnPaintOverlay(const PaintContext& ctx) override;
+    void OnMouseEnter(MouseEvent& event) override;
     void OnMouseMove(MouseEvent& event) override;
     void OnMouseLeave(MouseEvent& event) override;
     void OnMouseDown(MouseEvent& event) override;
