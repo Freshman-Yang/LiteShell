@@ -10,6 +10,7 @@
 #include "shell_view/OpenWithManager.h"
 #include "shell_view/ShellContextExtensionManager.h"
 
+#include <cstdio>
 #include <cwctype>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -1883,104 +1884,71 @@ void NativeContextMenuHost::InvokeFormatDriveDialog(
 
 namespace {
 
-[[nodiscard]] std::wstring QuoteWin32CommandLineArg(std::wstring_view arg) {
-    const bool needs_quotes =
-        arg.empty() ||
-        arg.find_first_of(L" \t\n\v\"") != std::wstring_view::npos;
-    if (!needs_quotes) {
-        return std::wstring(arg);
-    }
-    std::wstring out;
-    out.reserve(arg.size() + 8);
-    out.push_back(L'"');
-    size_t backslashes = 0;
-    for (wchar_t ch : arg) {
-        if (ch == L'\\') {
-            ++backslashes;
-        } else if (ch == L'"') {
-            out.append(backslashes * 2 + 1, L'\\');
-            out.push_back(L'"');
-            backslashes = 0;
-        } else {
-            if (backslashes > 0) {
-                out.append(backslashes, L'\\');
-                backslashes = 0;
-            }
-            out.push_back(ch);
-        }
-    }
-    if (backslashes > 0) {
-        out.append(backslashes * 2, L'\\');
-    }
-    out.push_back(L'"');
-    return out;
-}
+// Native Windows 11 zipfldr.dll COM handlers (verified on Win11 24H2/26H2):
+// - Compress to > ZIP File:           {888DCA60-FC0A-11CF-8F0F-00C04FD7D062}
+// - Compress to > 7z File:            {21DEF7E5-832F-44D1-9109-E1161753B062}
+// - Compress to > TAR File:           {3DA1A190-B430-49F5-86BF-765D29F7B9F0}
+// - Compress to > Additional options: {812EE37B-5065-4C14-B0D1-A2266454B0C1}
+// - Extract all (CompressedFolder):   {B8CDCB65-B1BF-4B42-9428-1DFDB7EE92AF}
+// - Extract all (ArchiveFolder):      {EE07CEF5-3441-4CFB-870A-4002C724783A}
+constexpr CLSID kClsidZipCompressCommand = {
+    0x888DCA60, 0xFC0A, 0x11CF, {0x8F, 0x0F, 0x00, 0xC0, 0x4F, 0xD7, 0xD0, 0x62}};
+constexpr CLSID kClsidSevenZipCompressCommand = {
+    0x21DEF7E5, 0x832F, 0x44D1, {0x91, 0x09, 0xE1, 0x16, 0x17, 0x53, 0xB0, 0x62}};
+constexpr CLSID kClsidTarCompressCommand = {
+    0x3DA1A190, 0xB430, 0x49F5, {0x86, 0xBF, 0x76, 0x5D, 0x29, 0xF7, 0xB9, 0xF0}};
+constexpr CLSID kClsidCompressWizardCommand = {
+    0x812EE37B, 0x5065, 0x4C14, {0xB0, 0xD1, 0xA2, 0x26, 0x64, 0x54, 0xB0, 0xC1}};
+constexpr CLSID kClsidZipExtractMenuHandler = {
+    0xB8CDCB65, 0xB1BF, 0x4B42, {0x94, 0x28, 0x1D, 0xFD, 0xB7, 0xEE, 0x92, 0xAF}};
+constexpr CLSID kClsidArchiveExtractMenuHandler = {
+    0xEE07CEF5, 0x3441, 0x4CFB, {0x87, 0x0A, 0x40, 0x02, 0xC7, 0x24, 0x78, 0x3A}};
 
-[[nodiscard]] std::wstring ResolveSystemTarExecutablePath() {
-    wchar_t sys_dir[MAX_PATH]{};
-    const UINT len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) {
-        return L"C:\\Windows\\System32\\tar.exe";
-    }
-    std::wstring path(sys_dir, len);
-    if (!path.empty() && path.back() != L'\\') {
-        path.push_back(L'\\');
-    }
-    path += L"tar.exe";
-    return path;
-}
-
-[[nodiscard]] bool RunHiddenProcessAndWait(
-    const std::wstring& exe_path,
-    std::wstring command_line,
-    DWORD* out_exit_code = nullptr) noexcept {
-    if (out_exit_code != nullptr) {
-        *out_exit_code = 1;
-    }
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    const BOOL ok = ::CreateProcessW(
-        exe_path.c_str(),
-        command_line.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
-        nullptr,
-        nullptr,
-        &si,
-        &pi);
-    if (ok == FALSE) {
+[[nodiscard]] bool IsInprocComClsidRegistered(const wchar_t* clsid_braced) noexcept {
+    if (clsid_braced == nullptr || clsid_braced[0] == L'\0') {
         return false;
     }
-    ::WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exit_code = 1;
-    (void)::GetExitCodeProcess(pi.hProcess, &exit_code);
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-    if (out_exit_code != nullptr) {
-        *out_exit_code = exit_code;
+    wchar_t subkey[96]{};
+    const int n = ::swprintf_s(subkey, L"CLSID\\%ls\\InprocServer32", clsid_braced);
+    if (n <= 0) {
+        return false;
     }
-    return exit_code == 0;
+    HKEY hkey = nullptr;
+    if (::RegOpenKeyExW(HKEY_CLASSES_ROOT, subkey, 0, KEY_READ, &hkey) != ERROR_SUCCESS) {
+        return false;
+    }
+    ::RegCloseKey(hkey);
+    return true;
 }
 
-[[nodiscard]] bool PathExistsOnDisk(const std::wstring& path) noexcept {
-    return ::GetFileAttributesW(os::FileSystemUtils::ToExtendedLengthPath(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+struct NativeArchiveCapabilities {
+    bool has_zip_compress{false};
+    bool has_7z_compress{false};
+    bool has_tar_compress{false};
+    bool has_wizard_compress{false};
+    bool has_zip_extract{false};
+    bool has_archive_extract{false};
+};
+
+[[nodiscard]] const NativeArchiveCapabilities& GetNativeArchiveCapabilities() noexcept {
+    static const NativeArchiveCapabilities caps = []() noexcept {
+        NativeArchiveCapabilities c{};
+        c.has_zip_compress = IsInprocComClsidRegistered(L"{888DCA60-FC0A-11CF-8F0F-00C04FD7D062}");
+        c.has_7z_compress = IsInprocComClsidRegistered(L"{21DEF7E5-832F-44D1-9109-E1161753B062}");
+        c.has_tar_compress = IsInprocComClsidRegistered(L"{3DA1A190-B430-49F5-86BF-765D29F7B9F0}");
+        c.has_wizard_compress = IsInprocComClsidRegistered(L"{812EE37B-5065-4C14-B0D1-A2266454B0C1}");
+        c.has_zip_extract = IsInprocComClsidRegistered(L"{B8CDCB65-B1BF-4B42-9428-1DFDB7EE92AF}");
+        c.has_archive_extract = IsInprocComClsidRegistered(L"{EE07CEF5-3441-4CFB-870A-4002C724783A}");
+        return c;
+    }();
+    return caps;
 }
 
-[[nodiscard]] bool CollectCommonParentAndLeafNames(
-    std::span<const std::wstring> raw_paths,
-    std::wstring& out_parent_dir,
-    std::vector<std::wstring>& out_leaf_names) {
-    out_parent_dir.clear();
-    out_leaf_names.clear();
+[[nodiscard]] bool HasCommonPhysicalParent(std::span<const std::wstring> raw_paths) {
     if (raw_paths.empty()) {
         return false;
     }
-    out_leaf_names.reserve(raw_paths.size());
+    std::wstring common_parent;
     for (const auto& raw_p : raw_paths) {
         if (raw_p.empty() || IsVirtualShellNodePath(raw_p) || IsDriveRootPath(raw_p)) {
             return false;
@@ -1997,81 +1965,138 @@ namespace {
         if (parent.empty() || leaf.empty()) {
             return false;
         }
-        if (out_parent_dir.empty()) {
-            out_parent_dir = parent;
-        } else if (!ArePathsEqualCaseAware(out_parent_dir, parent)) {
+        if (common_parent.empty()) {
+            common_parent = parent;
+        } else if (!ArePathsEqualCaseAware(common_parent, parent)) {
             return false;
         }
-        out_leaf_names.push_back(leaf);
     }
-    return !out_parent_dir.empty() && !out_leaf_names.empty();
+    return !common_parent.empty();
 }
 
-[[nodiscard]] std::wstring ExtractArchiveStemName(std::wstring_view leaf_name) {
-    std::wstring lower(leaf_name);
-    for (wchar_t& ch : lower) {
-        ch = static_cast<wchar_t>(::towlower(ch));
-    }
-    if (lower.size() > 7 && lower.ends_with(L".tar.gz")) {
-        return std::wstring(leaf_name.substr(0, leaf_name.size() - 7));
-    }
-    const size_t dot = leaf_name.rfind(L'.');
-    if (dot != std::wstring_view::npos && dot > 0) {
-        return std::wstring(leaf_name.substr(0, dot));
-    }
-    return std::wstring(leaf_name);
-}
-
-[[nodiscard]] std::wstring MakeUniqueArchiveFilePath(
-    const std::wstring& parent_dir,
-    const std::wstring& base_stem,
-    std::wstring_view ext_with_dot) {
-    const std::wstring safe_stem = base_stem.empty() ? std::wstring(L"Archive") : base_stem;
-    std::wstring candidate = SafeJoinPath(parent_dir, safe_stem + std::wstring(ext_with_dot));
-    if (!PathExistsOnDisk(candidate)) {
-        return candidate;
-    }
-    for (int idx = 2; idx <= 999; ++idx) {
-        candidate = SafeJoinPath(
-            parent_dir,
-            safe_stem + L" (" + std::to_wstring(idx) + L")" + std::wstring(ext_with_dot));
-        if (!PathExistsOnDisk(candidate)) {
-            return candidate;
+HRESULT SehInvokeNativeExplorerCommand(
+    REFCLSID clsid,
+    IShellItemArray* items) noexcept {
+    IExplorerCommand* cmd = nullptr;
+    HRESULT hr = E_FAIL;
+    __try {
+        hr = ::CoCreateInstance(
+            clsid,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_IExplorerCommand,
+            reinterpret_cast<void**>(&cmd));
+        if (FAILED(hr) || cmd == nullptr) {
+            return hr;
         }
-    }
-    return candidate;
-}
-
-[[nodiscard]] std::wstring MakeUniqueExtractFolderPath(
-    const std::wstring& parent_dir,
-    const std::wstring& base_stem) {
-    const std::wstring safe_stem = base_stem.empty() ? std::wstring(L"Extracted") : base_stem;
-    std::wstring candidate = SafeJoinPath(parent_dir, safe_stem);
-    if (!PathExistsOnDisk(candidate)) {
-        return candidate;
-    }
-    for (int idx = 2; idx <= 999; ++idx) {
-        candidate = SafeJoinPath(parent_dir, safe_stem + L" (" + std::to_wstring(idx) + L")");
-        if (!PathExistsOnDisk(candidate)) {
-            return candidate;
+        hr = cmd->Invoke(items, nullptr);
+        cmd->Release();
+        cmd = nullptr;
+        return hr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (cmd != nullptr) {
+            cmd->Release();
         }
+        return E_FAIL;
     }
-    return candidate;
 }
 
-[[nodiscard]] std::string WideToUtf8String(std::wstring_view wide) {
-    if (wide.empty()) {
-        return {};
+// Fallback for Windows 11 builds without Velocity feature 61023838 (21H2/22H2/23H2/early 24H2),
+// where CLSID_ZipSendTo ({888DCA60-...}) exposes IDropTarget but not IExplorerCommand.
+HRESULT SehInvokeZipSendToDropTarget(IDataObject* data_obj) noexcept {
+    IDropTarget* drop_target = nullptr;
+    HRESULT hr = E_FAIL;
+    __try {
+        hr = ::CoCreateInstance(
+            kClsidZipCompressCommand,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_IDropTarget,
+            reinterpret_cast<void**>(&drop_target));
+        if (FAILED(hr) || drop_target == nullptr) {
+            return hr;
+        }
+        POINTL pt{0, 0};
+        DWORD effect = DROPEFFECT_COPY;
+        hr = drop_target->DragEnter(data_obj, 0, pt, &effect);
+        if (SUCCEEDED(hr)) {
+            effect = DROPEFFECT_COPY;
+            hr = drop_target->Drop(data_obj, 0, pt, &effect);
+        }
+        drop_target->Release();
+        drop_target = nullptr;
+        return hr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (drop_target != nullptr) {
+            drop_target->Release();
+        }
+        return E_FAIL;
     }
-    const int needed = ::WideCharToMultiByte(
-        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) {
-        return {};
+}
+
+HRESULT SehInvokeNativeExtractContextMenu(
+    REFCLSID clsid,
+    IDataObject* data_obj) noexcept {
+    IShellExtInit* ext_init = nullptr;
+    IContextMenu* cm = nullptr;
+    HMENU hmenu = nullptr;
+    HRESULT hr = E_FAIL;
+    __try {
+        hr = ::CoCreateInstance(
+            clsid,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_IShellExtInit,
+            reinterpret_cast<void**>(&ext_init));
+        if (FAILED(hr) || ext_init == nullptr) {
+            return hr;
+        }
+        hr = ext_init->Initialize(nullptr, data_obj, nullptr);
+        if (FAILED(hr)) {
+            ext_init->Release();
+            ext_init = nullptr;
+            return hr;
+        }
+        hr = ext_init->QueryInterface(IID_IContextMenu, reinterpret_cast<void**>(&cm));
+        ext_init->Release();
+        ext_init = nullptr;
+        if (FAILED(hr) || cm == nullptr) {
+            return hr;
+        }
+        hmenu = ::CreatePopupMenu();
+        if (hmenu == nullptr) {
+            cm->Release();
+            cm = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        hr = cm->QueryContextMenu(hmenu, 0, 1, 100, CMF_NORMAL);
+        if (SUCCEEDED(hr)) {
+            CMINVOKECOMMANDINFOEX ici{};
+            ici.cbSize = sizeof(ici);
+            ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_ASYNCOK;
+            ici.hwnd = nullptr;
+            ici.lpVerb = "extract";
+            ici.lpVerbW = L"extract";
+            ici.nShow = SW_SHOWNORMAL;
+            hr = cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&ici));
+        }
+        ::DestroyMenu(hmenu);
+        hmenu = nullptr;
+        cm->Release();
+        cm = nullptr;
+        return hr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (hmenu != nullptr) {
+            ::DestroyMenu(hmenu);
+        }
+        if (cm != nullptr) {
+            cm->Release();
+        }
+        if (ext_init != nullptr) {
+            ext_init->Release();
+        }
+        return E_FAIL;
     }
-    std::string out(static_cast<size_t>(needed), '\0');
-    (void)::WideCharToMultiByte(
-        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
-    return out;
 }
 
 } // namespace
@@ -2080,140 +2105,113 @@ bool NativeContextMenuHost::IsExtractableArchivePath(std::wstring_view path) noe
     if (path.empty() || IsVirtualShellNodePath(path) || IsDriveRootPath(path)) {
         return false;
     }
+    const auto& caps = GetNativeArchiveCapabilities();
+    if (!caps.has_zip_extract && !caps.has_archive_extract) {
+        return false;
+    }
     std::wstring lower(ExtractLeafFileName(os::FileSystemUtils::StripExtendedLengthPrefix(path)));
     for (wchar_t& ch : lower) {
         ch = static_cast<wchar_t>(::towlower(ch));
     }
-    return lower.ends_with(L".zip") ||
-           lower.ends_with(L".7z") ||
+    if (lower.ends_with(L".zip")) {
+        return caps.has_zip_extract || caps.has_archive_extract;
+    }
+    if (!caps.has_archive_extract) {
+        return false;
+    }
+    return lower.ends_with(L".7z") ||
            lower.ends_with(L".tar") ||
            lower.ends_with(L".tgz") ||
-           lower.ends_with(L".tar.gz");
+           lower.ends_with(L".tbz2") ||
+           lower.ends_with(L".txz") ||
+           lower.ends_with(L".tzst") ||
+           lower.ends_with(L".rar") ||
+           lower.ends_with(L".gz") ||
+           lower.ends_with(L".bz2") ||
+           lower.ends_with(L".xz") ||
+           lower.ends_with(L".zst");
 }
 
 void NativeContextMenuHost::CompressPathsToArchiveAsync(
     core::ThreadPool* thread_pool,
     std::vector<std::wstring> paths,
     BuiltinArchiveFormat format) {
-    std::wstring parent_dir;
-    std::vector<std::wstring> leaf_names;
-    if (!CollectCommonParentAndLeafNames(paths, parent_dir, leaf_names)) {
+    if (!HasCommonPhysicalParent(paths)) {
         return;
     }
 
-    auto task = [parent_dir = std::move(parent_dir),
-                 leaf_names = std::move(leaf_names),
-                 paths = std::move(paths),
-                 format]() {
-        const std::wstring tar_exe = ResolveSystemTarExecutablePath();
-        if (!PathExistsOnDisk(tar_exe)) {
-            return;
-        }
-
-        std::wstring base_stem;
-        if (leaf_names.size() == 1) {
-            const DWORD attrs = ::GetFileAttributesW(
-                os::FileSystemUtils::ToExtendedLengthPath(
-                    os::FileSystemUtils::StripExtendedLengthPrefix(paths[0]))
-                    .c_str());
-            const bool is_dir = (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-            base_stem = is_dir ? leaf_names[0] : ExtractArchiveStemName(leaf_names[0]);
-            if (base_stem.empty()) {
-                base_stem = leaf_names[0];
-            }
-        } else {
-            if (IsDriveRootPath(parent_dir)) {
-                base_stem = (I18n::GetLanguage() == Language::EnUS) ? L"Archive" : std::wstring(ZhUiC(L"归档"));
-            } else {
-                base_stem = ExtractLeafFileName(parent_dir);
-            }
-        }
-
-        std::wstring_view ext = L".zip";
-        bool use_auto_compress = true;
-        switch (format) {
-            case BuiltinArchiveFormat::Zip:
-                ext = L".zip";
-                use_auto_compress = true;
-                break;
-            case BuiltinArchiveFormat::SevenZip:
-                ext = L".7z";
-                use_auto_compress = true;
-                break;
-            case BuiltinArchiveFormat::Tar:
-                ext = L".tar";
-                use_auto_compress = false;
-                break;
-        }
-
-        const std::wstring dest_archive = MakeUniqueArchiveFilePath(parent_dir, base_stem, ext);
-        std::wstring cmd = QuoteWin32CommandLineArg(tar_exe);
-        cmd += L" -C ";
-        cmd += QuoteWin32CommandLineArg(parent_dir);
-        cmd += use_auto_compress ? L" -a -c -f " : L" -c -f ";
-        cmd += QuoteWin32CommandLineArg(dest_archive);
-
-        // Guard Win32 CreateProcessW 32767-char command-line limit using -T response file when large.
-        size_t est_len = cmd.size() + 4;
-        for (const auto& name : leaf_names) {
-            est_len += name.size() + 4;
-        }
-
-        std::wstring temp_list_file;
-        if (est_len > 28000) {
-            wchar_t tmp_dir[MAX_PATH]{};
-            wchar_t tmp_file[MAX_PATH]{};
-            if (::GetTempPathW(MAX_PATH, tmp_dir) > 0 &&
-                ::GetTempFileNameW(tmp_dir, L"lst", 0, tmp_file) != 0) {
-                temp_list_file = tmp_file;
-                HANDLE hf = ::CreateFileW(
-                    temp_list_file.c_str(),
-                    GENERIC_WRITE,
-                    0,
-                    nullptr,
-                    CREATE_ALWAYS,
-                    FILE_ATTRIBUTE_TEMPORARY,
-                    nullptr);
-                if (hf != INVALID_HANDLE_VALUE) {
-                    std::string body;
-                    for (const auto& name : leaf_names) {
-                        body += WideToUtf8String(name);
-                        body.push_back('\n');
-                    }
-                    DWORD written = 0;
-                    (void)::WriteFile(hf, body.data(), static_cast<DWORD>(body.size()), &written, nullptr);
-                    ::CloseHandle(hf);
-                    cmd += L" -T ";
-                    cmd += QuoteWin32CommandLineArg(temp_list_file);
-                } else {
-                    ::DeleteFileW(temp_list_file.c_str());
-                    temp_list_file.clear();
-                }
-            }
-        }
-
-        if (temp_list_file.empty()) {
-            cmd += L" --";
-            for (const auto& name : leaf_names) {
-                cmd.push_back(L' ');
-                cmd += QuoteWin32CommandLineArg(name);
-            }
-        }
-
-        const bool ok = RunHiddenProcessAndWait(tar_exe, std::move(cmd));
-        if (!temp_list_file.empty()) {
-            ::DeleteFileW(temp_list_file.c_str());
-        }
-        if (!ok) {
-            ::DeleteFileW(os::FileSystemUtils::ToExtendedLengthPath(dest_archive).c_str());
-        }
-    };
-
-    if (thread_pool != nullptr && thread_pool->IsRunning()) {
-        thread_pool->SubmitMta(std::move(task));
-    } else {
-        std::thread(std::move(task)).detach();
+    CLSID target_clsid = kClsidZipCompressCommand;
+    switch (format) {
+        case BuiltinArchiveFormat::Zip:
+            target_clsid = kClsidZipCompressCommand;
+            break;
+        case BuiltinArchiveFormat::SevenZip:
+            target_clsid = kClsidSevenZipCompressCommand;
+            break;
+        case BuiltinArchiveFormat::Tar:
+            target_clsid = kClsidTarCompressCommand;
+            break;
+        case BuiltinArchiveFormat::AdditionalOptions:
+            target_clsid = kClsidCompressWizardCommand;
+            break;
     }
+
+    SubmitPersistentShellMenuStaTask(
+        thread_pool,
+        [paths = std::move(paths), target_clsid, format]() mutable noexcept {
+            try {
+                ScopedFailCriticalErrorsGuard err_guard{};
+                struct PidlListGuard {
+                    std::vector<PCIDLIST_ABSOLUTE> pidls;
+                    ~PidlListGuard() noexcept {
+                        for (PCIDLIST_ABSOLUTE pidl : pidls) {
+                            ::CoTaskMemFree(const_cast<PIDLIST_ABSOLUTE>(pidl));
+                        }
+                    }
+                } guard;
+                guard.pidls.reserve(paths.size());
+                for (const auto& raw_p : paths) {
+                    std::wstring clean = os::FileSystemUtils::StripExtendedLengthPrefix(raw_p);
+                    while (clean.size() > 3 && (clean.back() == L'\\' || clean.back() == L'/')) {
+                        clean.pop_back();
+                    }
+                    if (clean.empty()) {
+                        continue;
+                    }
+                    PIDLIST_ABSOLUTE pidl = nullptr;
+                    if (SUCCEEDED(::SHParseDisplayName(clean.c_str(), nullptr, &pidl, 0, nullptr)) &&
+                        pidl != nullptr) {
+                        guard.pidls.push_back(pidl);
+                    }
+                }
+                if (guard.pidls.empty()) {
+                    return;
+                }
+
+                IShellItemArray* item_array = nullptr;
+                const HRESULT hr_arr = ::SHCreateShellItemArrayFromIDLists(
+                    static_cast<UINT>(guard.pidls.size()),
+                    guard.pidls.data(),
+                    &item_array);
+                if (FAILED(hr_arr) || item_array == nullptr) {
+                    return;
+                }
+
+                const HRESULT hr_cmd = SehInvokeNativeExplorerCommand(target_clsid, item_array);
+                if (FAILED(hr_cmd) && format == BuiltinArchiveFormat::Zip) {
+                    IDataObject* data_obj = nullptr;
+                    if (SUCCEEDED(item_array->BindToHandler(
+                            nullptr, BHID_DataObject, IID_PPV_ARGS(&data_obj))) &&
+                        data_obj != nullptr) {
+                        (void)SehInvokeZipSendToDropTarget(data_obj);
+                        data_obj->Release();
+                    }
+                }
+
+                item_array->Release();
+            } catch (...) {
+            }
+        });
 }
 
 void NativeContextMenuHost::ExtractArchiveToSubfolderAsync(
@@ -2227,48 +2225,59 @@ void NativeContextMenuHost::ExtractArchiveToSubfolderAsync(
         return;
     }
 
-    auto task = [clean = std::move(clean)]() {
-        const std::wstring tar_exe = ResolveSystemTarExecutablePath();
-        if (!PathExistsOnDisk(tar_exe)) {
-            return;
-        }
-        const std::wstring parent_dir = SafeExtractParentPath(clean);
-        const std::wstring leaf = ExtractLeafFileName(clean);
-        if (parent_dir.empty() || leaf.empty()) {
-            return;
-        }
-        const std::wstring dest_dir = MakeUniqueExtractFolderPath(parent_dir, ExtractArchiveStemName(leaf));
-        if (::CreateDirectoryW(os::FileSystemUtils::ToExtendedLengthPath(dest_dir).c_str(), nullptr) == FALSE &&
-            ::GetLastError() != ERROR_ALREADY_EXISTS) {
-            return;
-        }
+    const bool is_zip = (ToLowerExt(clean) == L".zip");
 
-        std::wstring cmd = QuoteWin32CommandLineArg(tar_exe);
-        cmd += L" -x -f ";
-        cmd += QuoteWin32CommandLineArg(clean);
-        cmd += L" -C ";
-        cmd += QuoteWin32CommandLineArg(dest_dir);
+    SubmitPersistentShellMenuStaTask(
+        thread_pool,
+        [clean = std::move(clean), is_zip]() mutable noexcept {
+            try {
+                ScopedFailCriticalErrorsGuard err_guard{};
+                IShellItem* item = nullptr;
+                if (FAILED(::SHCreateItemFromParsingName(
+                        clean.c_str(), nullptr, IID_PPV_ARGS(&item))) ||
+                    item == nullptr) {
+                    return;
+                }
+                IDataObject* data_obj = nullptr;
+                const HRESULT hr_do = item->BindToHandler(
+                    nullptr, BHID_DataObject, IID_PPV_ARGS(&data_obj));
+                item->Release();
+                if (FAILED(hr_do) || data_obj == nullptr) {
+                    return;
+                }
 
-        const bool ok = RunHiddenProcessAndWait(tar_exe, std::move(cmd));
-        if (!ok) {
-            // Remove destination folder only if it remained empty on failure.
-            (void)::RemoveDirectoryW(os::FileSystemUtils::ToExtendedLengthPath(dest_dir).c_str());
-        }
-    };
+                const auto& caps = GetNativeArchiveCapabilities();
+                if (is_zip) {
+                    HRESULT hr = E_FAIL;
+                    if (caps.has_zip_extract) {
+                        hr = SehInvokeNativeExtractContextMenu(
+                            kClsidZipExtractMenuHandler, data_obj);
+                    }
+                    if (FAILED(hr) && caps.has_archive_extract) {
+                        (void)SehInvokeNativeExtractContextMenu(
+                            kClsidArchiveExtractMenuHandler, data_obj);
+                    }
+                } else if (caps.has_archive_extract) {
+                    (void)SehInvokeNativeExtractContextMenu(
+                        kClsidArchiveExtractMenuHandler, data_obj);
+                }
 
-    if (thread_pool != nullptr && thread_pool->IsRunning()) {
-        thread_pool->SubmitMta(std::move(task));
-    } else {
-        std::thread(std::move(task)).detach();
-    }
+                data_obj->Release();
+            } catch (...) {
+            }
+        });
 }
 
 std::optional<ui::PopupMenuItem> NativeContextMenuHost::BuildCompressToSubmenuItem(
     std::span<const std::wstring> selected_paths,
     core::ThreadPool* thread_pool) {
-    std::wstring parent_dir;
-    std::vector<std::wstring> leaf_names;
-    if (!CollectCommonParentAndLeafNames(selected_paths, parent_dir, leaf_names)) {
+    if (!HasCommonPhysicalParent(selected_paths)) {
+        return std::nullopt;
+    }
+
+    const auto& caps = GetNativeArchiveCapabilities();
+    if (!caps.has_zip_compress && !caps.has_7z_compress &&
+        !caps.has_tar_compress && !caps.has_wizard_compress) {
         return std::nullopt;
     }
 
@@ -2290,9 +2299,25 @@ std::optional<ui::PopupMenuItem> NativeContextMenuHost::BuildCompressToSubmenuIt
         compress_sub.submenu_items.push_back(std::move(it));
     };
 
-    add_fmt(is_en ? L"ZIP file" : ZhUiC(L"ZIP 文件"), BuiltinArchiveFormat::Zip);
-    add_fmt(is_en ? L"7z file" : ZhUiC(L"7z 文件"), BuiltinArchiveFormat::SevenZip);
-    add_fmt(is_en ? L"TAR file" : ZhUiC(L"TAR 文件"), BuiltinArchiveFormat::Tar);
+    if (caps.has_zip_compress) {
+        add_fmt(is_en ? L"ZIP file" : ZhUiC(L"ZIP 文件"), BuiltinArchiveFormat::Zip);
+    }
+    if (caps.has_7z_compress) {
+        add_fmt(is_en ? L"7z file" : ZhUiC(L"7z 文件"), BuiltinArchiveFormat::SevenZip);
+    }
+    if (caps.has_tar_compress) {
+        add_fmt(is_en ? L"TAR file" : ZhUiC(L"TAR 文件"), BuiltinArchiveFormat::Tar);
+    }
+    if (caps.has_wizard_compress) {
+        if (!compress_sub.submenu_items.empty()) {
+            ui::PopupMenuItem sep{};
+            sep.is_separator = true;
+            compress_sub.submenu_items.push_back(std::move(sep));
+        }
+        add_fmt(
+            is_en ? L"Additional options" : ZhUiC(L"其他选项"),
+            BuiltinArchiveFormat::AdditionalOptions);
+    }
     return compress_sub;
 }
 
