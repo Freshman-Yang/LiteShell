@@ -180,7 +180,11 @@ private:
     struct CardEntry {
         TrackedWindowInstance instance;
         HTHUMBNAIL dwm_thumbnail = nullptr;
+        HWND dwm_thumb_source_hwnd = nullptr;
         bool dwm_thumb_valid = false;
+        bool dwm_thumb_is_proxy = false;
+        bool dwm_proxy_awaiting_iconic_bitmap = false;
+        uint64_t dwm_proxy_registered_tick_ms = 0;
         SizeI source_size_px{0, 0};
         RectF card_rect_dip{};
         RectF close_btn_rect_dip{};
@@ -214,6 +218,16 @@ private:
         HMONITOR monitor) const noexcept;
     void LayoutAdaptiveCardStrip(float avail_mon_w_dip, HMONITOR monitor);
     void RecalculateListCardRects() noexcept;
+    [[nodiscard]] static HWND ResolveThumbnailProxyHwnd(
+        const TrackedWindowInstance& inst) noexcept;
+    [[nodiscard]] static bool IsDwmPlaceholderSize(
+        HWND src_hwnd,
+        SIZE src_size,
+        HMONITOR fallback_mon,
+        int32_t tolerance_px = 3) noexcept;
+    void TryRegisterMainWindowThumbnail(CardEntry& card, HMONITOR monitor) noexcept;
+    void PollProxyThumbnails();
+    void RelayoutCardsAndSyncThumbnails();
     void UnregisterAllDwmThumbnails() noexcept;
     void SyncDwmThumbnailProperties();
     void UpdateFlyoutPlacement();

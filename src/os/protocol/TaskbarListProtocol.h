@@ -91,6 +91,9 @@ struct TaskbarWindowProgressEntry {
     TaskbarOverlayIconInfo overlay;
     std::wstring thumbnail_tooltip;
     std::optional<RectI> thumbnail_clip;
+    uint32_t tab_properties = 0; // ITaskbarList4 STPFLAG (STPF_*)
+    bool has_tab_properties = false;
+    uint64_t tab_order_seq = 0;  // Monotonic RegisterTab / SetTabActive order for deterministic selection
     std::vector<DecodedIconBitmap> thumb_image_list;
     std::vector<TaskbarThumbButton> thumb_buttons;
     uint64_t thumb_bar_revision = 0;
@@ -142,6 +145,13 @@ public:
     static inline constexpr UINT kMsgTaskbandSetOverlayDescription = WM_USER + 85; // 0x0455
     static inline constexpr UINT kMsgTaskbandSetTabProperties      = WM_USER + 87; // 0x0457
 
+    // ITaskbarList4::SetTabProperties STPFLAG bitmasks (shobjidl_core.h)
+    static inline constexpr uint32_t kStpfNone                      = 0x00000000u;
+    static inline constexpr uint32_t kStpfUseAppThumbnailAlways     = 0x00000001u;
+    static inline constexpr uint32_t kStpfUseAppThumbnailWhenActive = 0x00000002u;
+    static inline constexpr uint32_t kStpfUseAppPeekAlways          = 0x00000004u;
+    static inline constexpr uint32_t kStpfUseAppPeekWhenActive      = 0x00000008u;
+
     TaskbarListProtocol() = default;
     ~TaskbarListProtocol() noexcept = default;
 
@@ -179,6 +189,14 @@ public:
         DWORD main_pid,
         bool allow_same_pid_fallback) const noexcept;
 
+    // Resolves an ITaskbarList3/4 RegisterTab / proxy window that can provide a custom
+    // DWM iconic thumbnail (e.g. NetEase Cloud Music's album-art proxy HWND) for main_hwnd.
+    // Returns nullptr if main_hwnd has no live proxy tab window.
+    [[nodiscard]] const TaskbarWindowProgressEntry* FindThumbnailProxyStateForWindow(
+        HWND main_hwnd,
+        DWORD main_pid,
+        bool allow_same_pid_fallback) const noexcept;
+
     // Stateless parser for unit testing or external inspection.
     [[nodiscard]] static std::optional<TaskbarListEvent> ParseCopyDataPayload(
         const COPYDATASTRUCT* cds);
@@ -188,6 +206,7 @@ private:
     TaskbarWindowProgressEntry* TryGetOrCreateEntry(HWND hwnd);
 
     std::unordered_map<HWND, TaskbarWindowProgressEntry> window_states_;
+    uint64_t next_tab_seq_ = 0;
     EventCallback callback_;
 };
 

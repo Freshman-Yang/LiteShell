@@ -866,7 +866,8 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
         bool changed = RemoveTrackedWindow(event.hwnd);
         for (auto& [tracked_hwnd, inst] : tracked_windows_) {
             (void)tracked_hwnd;
-            if (inst.thumb_bar_target_hwnd == event.hwnd) {
+            if (inst.thumb_bar_target_hwnd == event.hwnd ||
+                inst.thumbnail_proxy_hwnd == event.hwnd) {
                 SyncWindowProgressState(inst);
                 changed = true;
             }
@@ -905,16 +906,20 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
             // route their ThumbBar / tooltip updates to their owning tracked main window instead.
             const bool is_proxy_thumb_event =
                 (event.command == os::TaskbarListCommand::RegisterTab ||
+                 event.command == os::TaskbarListCommand::SetTabActive ||
+                 event.command == os::TaskbarListCommand::SetTabProperties ||
                  event.command == os::TaskbarListCommand::ThumbBarAddButtons ||
                  event.command == os::TaskbarListCommand::ThumbBarUpdateButtons ||
                  event.command == os::TaskbarListCommand::ThumbBarSetImageList ||
-                 event.command == os::TaskbarListCommand::SetThumbnailTooltip);
+                 event.command == os::TaskbarListCommand::SetThumbnailTooltip ||
+                 event.command == os::TaskbarListCommand::SetThumbnailClip);
             if (!is_proxy_thumb_event) {
                 return;
             }
 
             auto resolve_owner_tracked = [&]() -> decltype(tracked_windows_.end()) {
-                if (event.command == os::TaskbarListCommand::RegisterTab &&
+                if ((event.command == os::TaskbarListCommand::RegisterTab ||
+                     event.command == os::TaskbarListCommand::SetTabActive) &&
                     event.related_hwnd != nullptr) {
                     if (auto rel_it = tracked_windows_.find(event.related_hwnd);
                         rel_it != tracked_windows_.end()) {
@@ -937,7 +942,8 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
                     }
                 }
                 for (auto wit = tracked_windows_.begin(); wit != tracked_windows_.end(); ++wit) {
-                    if (wit->second.thumb_bar_target_hwnd == event.hwnd) {
+                    if (wit->second.thumb_bar_target_hwnd == event.hwnd ||
+                        wit->second.thumbnail_proxy_hwnd == event.hwnd) {
                         return wit;
                     }
                 }
@@ -978,6 +984,8 @@ void WindowTracker::HandleTaskbarListEvent(const os::TaskbarListEvent& event) {
          event.command == os::TaskbarListCommand::SetProgressState ||
          event.command == os::TaskbarListCommand::SetThumbnailTooltip ||
          event.command == os::TaskbarListCommand::SetThumbnailClip ||
+         event.command == os::TaskbarListCommand::SetTabProperties ||
+         event.command == os::TaskbarListCommand::SetTabActive ||
          event.command == os::TaskbarListCommand::ThumbBarAddButtons ||
          event.command == os::TaskbarListCommand::ThumbBarUpdateButtons ||
          event.command == os::TaskbarListCommand::ThumbBarSetImageList);
@@ -1334,6 +1342,9 @@ void WindowTracker::SyncWindowProgressState(TrackedWindowInstance& instance) con
         instance.thumb_buttons.clear();
         instance.thumb_bar_revision = 0;
         instance.thumb_bar_target_hwnd = nullptr;
+        instance.thumbnail_proxy_hwnd = nullptr;
+        instance.thumbnail_tab_properties = 0;
+        instance.thumbnail_proxy_clip.reset();
         return;
     }
 
@@ -1387,6 +1398,33 @@ void WindowTracker::SyncWindowProgressState(TrackedWindowInstance& instance) con
         instance.thumb_buttons.clear();
         instance.thumb_bar_revision = 0;
         instance.thumb_bar_target_hwnd = nullptr;
+    }
+
+    const os::TaskbarWindowProgressEntry* proxy_entry =
+        taskbar_list_protocol_->FindThumbnailProxyStateForWindow(
+            instance.hwnd,
+            instance.process_id,
+            same_pid_count <= 1);
+    if (proxy_entry != nullptr) {
+        instance.thumbnail_proxy_hwnd = proxy_entry->hwnd;
+        if (proxy_entry->has_tab_properties) {
+            instance.thumbnail_tab_properties = proxy_entry->tab_properties;
+        } else {
+            // ExplorerFrame.dll mirrors ITaskbarList4::SetTabProperties onto the tab HWND
+            // as "ITaskList_TabProperties", so apps already running before shell start still
+            // expose their STPFLAG without needing to resend WM_USER+87.
+            instance.thumbnail_tab_properties = static_cast<uint32_t>(
+                reinterpret_cast<uintptr_t>(
+                    ::GetPropW(proxy_entry->hwnd, L"ITaskList_TabProperties")));
+        }
+        instance.thumbnail_proxy_clip = proxy_entry->thumbnail_clip;
+        if (instance.thumbnail_tooltip.empty() && !proxy_entry->thumbnail_tooltip.empty()) {
+            instance.thumbnail_tooltip = proxy_entry->thumbnail_tooltip;
+        }
+    } else {
+        instance.thumbnail_proxy_hwnd = nullptr;
+        instance.thumbnail_tab_properties = 0;
+        instance.thumbnail_proxy_clip.reset();
     }
 }
 

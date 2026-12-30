@@ -674,6 +674,32 @@ void TaskbarListProtocol::ApplyParsedEvent(
                 if (ev.related_hwnd != nullptr && ::IsWindow(ev.related_hwnd)) {
                     state->parent_mdi_hwnd = ev.related_hwnd;
                 }
+                state->tab_order_seq = ++next_tab_seq_;
+                break;
+
+            case TaskbarListCommand::SetTabActive: {
+                bool changed = false;
+                if (ev.related_hwnd != nullptr && ::IsWindow(ev.related_hwnd) &&
+                    state->parent_mdi_hwnd == nullptr) {
+                    state->parent_mdi_hwnd = ev.related_hwnd;
+                    changed = true;
+                }
+                if (state->tab_order_seq != next_tab_seq_ || state->tab_order_seq == 0) {
+                    state->tab_order_seq = ++next_tab_seq_;
+                    changed = true;
+                }
+                if (!changed) {
+                    return;
+                }
+                break;
+            }
+
+            case TaskbarListCommand::SetTabProperties:
+                if (state->has_tab_properties && state->tab_properties == ev.tab_properties) {
+                    return;
+                }
+                state->tab_properties = ev.tab_properties;
+                state->has_tab_properties = true;
                 break;
 
             case TaskbarListCommand::ThumbBarSetImageList:
@@ -850,6 +876,63 @@ const TaskbarWindowProgressEntry* TaskbarListProtocol::FindThumbBarStateForWindo
     }
 
     return (owner_match != nullptr) ? owner_match : pid_match;
+}
+
+const TaskbarWindowProgressEntry* TaskbarListProtocol::FindThumbnailProxyStateForWindow(
+    HWND main_hwnd,
+    DWORD main_pid,
+    bool allow_same_pid_fallback) const noexcept {
+    if (main_hwnd == nullptr) {
+        return nullptr;
+    }
+
+    // 1. Prefer explicit ITaskbarList3::RegisterTab(hwndTab, main_hwnd) child window.
+    //    Deterministic ranking across unordered_map buckets when multiple tabs exist:
+    //      (a) hosts ThumbBar buttons, (b) most recently registered/activated, (c) HWND value.
+    const TaskbarWindowProgressEntry* best_tab = nullptr;
+    for (const auto& [entry_hwnd, entry] : window_states_) {
+        if (entry_hwnd == main_hwnd || entry_hwnd == nullptr || !::IsWindow(entry_hwnd)) {
+            continue;
+        }
+        if (entry.parent_mdi_hwnd != main_hwnd) {
+            continue;
+        }
+        if (best_tab == nullptr) {
+            best_tab = &entry;
+            continue;
+        }
+        const bool cur_has_tb = !entry.thumb_buttons.empty();
+        const bool best_has_tb = !best_tab->thumb_buttons.empty();
+        if (cur_has_tb != best_has_tb) {
+            if (cur_has_tb) {
+                best_tab = &entry;
+            }
+            continue;
+        }
+        if (entry.tab_order_seq != best_tab->tab_order_seq) {
+            if (entry.tab_order_seq > best_tab->tab_order_seq) {
+                best_tab = &entry;
+            }
+            continue;
+        }
+        if (reinterpret_cast<uintptr_t>(entry_hwnd) <
+            reinterpret_cast<uintptr_t>(best_tab->hwnd)) {
+            best_tab = &entry;
+        }
+    }
+    if (best_tab != nullptr) {
+        return best_tab;
+    }
+
+    // 2. Fallback: if a proxy window (different from main_hwnd) registered ThumbBar buttons
+    //    (e.g. app was already running before shell restart and only re-sent ThumbBar* messages),
+    //    reuse that same proxy window as the candidate custom iconic thumbnail source.
+    if (const auto* tb = FindThumbBarStateForWindow(main_hwnd, main_pid, allow_same_pid_fallback);
+        tb != nullptr && tb->hwnd != nullptr && tb->hwnd != main_hwnd && ::IsWindow(tb->hwnd)) {
+        return tb;
+    }
+
+    return nullptr;
 }
 
 } // namespace liteshell::os

@@ -798,7 +798,7 @@ public:
             // on the unified card surface without nested boxes.
             const RectF& pbox = card.preview_box_rect_dip;
 
-            if (!card.dwm_thumb_valid) {
+            if (!card.dwm_thumb_valid && !card.dwm_proxy_awaiting_iconic_bitmap) {
                 if (ID2D1Bitmap1* snap_bmp =
                         owner_->ResolveOrCaptureSnapshotBitmap(card.instance.hwnd)) {
                     const D2D1_SIZE_U snap_sz = snap_bmp->GetPixelSize();
@@ -2126,27 +2126,14 @@ void ThumbnailPeekFlyout::TrimSnapshots() noexcept {
     }
 }
 
-bool ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
+bool ThumbnailPeekFlyout::IsDwmPlaceholderSize(
     HWND src_hwnd,
     SIZE src_size,
-    bool is_iconic,
-    bool has_iconic_bmp,
-    HMONITOR fallback_mon) noexcept {
-    if (src_size.cx <= 32 || src_size.cy <= 16) {
-        return false;
-    }
-    if (!is_iconic || has_iconic_bmp) {
-        return true;
-    }
-
-    const int32_t min_iconic_bar_h = (std::max)(48, ::GetSystemMetrics(SM_CYMINIMIZED) + 16);
-    if (src_size.cy <= min_iconic_bar_h) {
-        return false;
-    }
-
-    // When DWM has evicted/hibernated a minimized window's surface (e.g. AlwaysHibernateThumbnails == 0,
-    // SWP_HIDEWINDOW/SWP_SHOWWINDOW while iconic, or GPU swapchain suspended), DwmQueryThumbnailSourceSize
-    // reports a synthetic grey-gradient iconic placeholder scaled by DPI:
+    HMONITOR fallback_mon,
+    int32_t tolerance_px) noexcept {
+    // When DWM has evicted/hibernated a minimized window's surface (or a hidden window has not
+    // provided an iconic bitmap yet), DwmQueryThumbnailSourceSize reports a synthetic grey-gradient
+    // iconic placeholder scaled by DPI:
     //   - 200x110 DIP on older Win10/11 builds (e.g. 250x138 @ 125% DPI)
     //   - 200x130 DIP on Win11 26H2+ (e.g. 400x260 @ 200% DPI)
     HMONITOR mon = (src_hwnd != nullptr)
@@ -2168,7 +2155,6 @@ bool ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
         {200.0, 130.0},
     };
 
-    bool matches_dwm_placeholder_size = false;
     for (uint32_t dpi : candidate_dpis) {
         if (dpi < 96u) {
             dpi = 96u;
@@ -2178,18 +2164,34 @@ bool ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
                 static_cast<int32_t>(std::lround(ph_dip[0] * static_cast<double>(dpi) / 96.0));
             const int32_t ph_h =
                 static_cast<int32_t>(std::lround(ph_dip[1] * static_cast<double>(dpi) / 96.0));
-            if (std::abs(static_cast<int32_t>(src_size.cx) - ph_w) <= 3 &&
-                std::abs(static_cast<int32_t>(src_size.cy) - ph_h) <= 3) {
-                matches_dwm_placeholder_size = true;
-                break;
+            if (std::abs(static_cast<int32_t>(src_size.cx) - ph_w) <= tolerance_px &&
+                std::abs(static_cast<int32_t>(src_size.cy) - ph_h) <= tolerance_px) {
+                return true;
             }
         }
-        if (matches_dwm_placeholder_size) {
-            break;
-        }
+    }
+    return false;
+}
+
+bool ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
+    HWND src_hwnd,
+    SIZE src_size,
+    bool is_iconic,
+    bool has_iconic_bmp,
+    HMONITOR fallback_mon) noexcept {
+    if (src_size.cx <= 32 || src_size.cy <= 16) {
+        return false;
+    }
+    if (!is_iconic || has_iconic_bmp) {
+        return true;
     }
 
-    if (!matches_dwm_placeholder_size) {
+    const int32_t min_iconic_bar_h = (std::max)(48, ::GetSystemMetrics(SM_CYMINIMIZED) + 16);
+    if (src_size.cy <= min_iconic_bar_h) {
+        return false;
+    }
+
+    if (!IsDwmPlaceholderSize(src_hwnd, src_size, fallback_mon)) {
         return true;
     }
 
@@ -2210,6 +2212,27 @@ bool ThumbnailPeekFlyout::IsDwmThumbnailSourceUsable(
     }
 
     return false;
+}
+
+HWND ThumbnailPeekFlyout::ResolveThumbnailProxyHwnd(
+    const TrackedWindowInstance& inst) noexcept {
+    if (inst.thumbnail_proxy_hwnd == nullptr ||
+        inst.thumbnail_proxy_hwnd == inst.hwnd ||
+        !::IsWindow(inst.thumbnail_proxy_hwnd)) {
+        return nullptr;
+    }
+    if ((inst.thumbnail_tab_properties &
+         os::TaskbarListProtocol::kStpfUseAppThumbnailAlways) != 0) {
+        return nullptr;
+    }
+    if ((inst.thumbnail_tab_properties &
+         os::TaskbarListProtocol::kStpfUseAppThumbnailWhenActive) != 0 &&
+        inst.is_active &&
+        !inst.is_minimized &&
+        (inst.hwnd == nullptr || ::IsIconic(inst.hwnd) == FALSE)) {
+        return nullptr;
+    }
+    return inst.thumbnail_proxy_hwnd;
 }
 
 void ThumbnailPeekFlyout::OnWindowTitleUpdated(HWND hwnd, std::wstring_view new_title) {
@@ -2242,6 +2265,7 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
     bool removed_any = false;
     bool state_changed = false;
     bool thumb_layout_changed = false;
+    bool clip_only_changed = false;
 
     for (auto it = cards_.begin(); it != cards_.end();) {
         const HWND hwnd = it->instance.hwnd;
@@ -2258,7 +2282,8 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
             it = cards_.erase(it);
             removed_any = true;
         } else {
-            if (it->instance.is_active != tracked->is_active ||
+            const bool active_changed = (it->instance.is_active != tracked->is_active);
+            if (active_changed ||
                 it->instance.is_minimized != tracked->is_minimized ||
                 it->instance.aumid != tracked->aumid ||
                 it->instance.title != tracked->title ||
@@ -2274,6 +2299,36 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
                 it->instance.runtime_icon_changed = tracked->runtime_icon_changed;
                 it->instance.runtime_icon_bitmap = tracked->runtime_icon_bitmap;
                 state_changed = true;
+                if (active_changed &&
+                    (tracked->thumbnail_tab_properties &
+                     os::TaskbarListProtocol::kStpfUseAppThumbnailWhenActive) != 0) {
+                    thumb_layout_changed = true;
+                }
+            }
+            auto rects_differ = [](const std::optional<RectI>& a,
+                                   const std::optional<RectI>& b) noexcept {
+                if (a.has_value() != b.has_value()) {
+                    return true;
+                }
+                if (!a.has_value()) {
+                    return false;
+                }
+                return a->left != b->left || a->top != b->top ||
+                       a->right != b->right || a->bottom != b->bottom;
+            };
+            if (rects_differ(it->instance.thumbnail_clip, tracked->thumbnail_clip)) {
+                it->instance.thumbnail_clip = tracked->thumbnail_clip;
+                clip_only_changed = true;
+            }
+            if (rects_differ(it->instance.thumbnail_proxy_clip, tracked->thumbnail_proxy_clip)) {
+                it->instance.thumbnail_proxy_clip = tracked->thumbnail_proxy_clip;
+                clip_only_changed = true;
+            }
+            if (it->instance.thumbnail_proxy_hwnd != tracked->thumbnail_proxy_hwnd ||
+                it->instance.thumbnail_tab_properties != tracked->thumbnail_tab_properties) {
+                it->instance.thumbnail_proxy_hwnd = tracked->thumbnail_proxy_hwnd;
+                it->instance.thumbnail_tab_properties = tracked->thumbnail_tab_properties;
+                thumb_layout_changed = true;
             }
             if (it->instance.thumb_bar_revision != tracked->thumb_bar_revision ||
                 it->instance.thumb_bar_target_hwnd != tracked->thumb_bar_target_hwnd) {
@@ -2313,6 +2368,13 @@ void ThumbnailPeekFlyout::OnTrackedWindowsChanged() {
         if (::GetCursorPos(&pt)) {
             ReconcileHoverWithCursorScreenPoint(PointI{pt.x, pt.y});
         }
+    } else if (clip_only_changed) {
+        current_group_.instances.clear();
+        current_group_.instances.reserve(cards_.size());
+        for (const auto& card : cards_) {
+            current_group_.instances.push_back(card.instance);
+        }
+        RelayoutCardsAndSyncThumbnails();
     } else if (state_changed) {
         widget_host_.InvalidateAll();
         PaintFlyoutFrame();
@@ -2631,10 +2693,12 @@ float ThumbnailPeekFlyout::ResolveCardAspectRatio(
     int32_t src_w = 0;
     int32_t src_h = 0;
 
-    if (card.instance.thumbnail_clip.has_value() &&
-        !card.instance.thumbnail_clip->IsEmpty()) {
-        src_w = card.instance.thumbnail_clip->Width();
-        src_h = card.instance.thumbnail_clip->Height();
+    const std::optional<RectI>& active_clip =
+        card.dwm_thumb_is_proxy ? card.instance.thumbnail_proxy_clip
+                                : card.instance.thumbnail_clip;
+    if (active_clip.has_value() && !active_clip->IsEmpty()) {
+        src_w = active_clip->Width();
+        src_h = active_clip->Height();
     } else if (card.dwm_thumb_valid &&
                card.source_size_px.width > 0 &&
                card.source_size_px.height > 0) {
@@ -2919,38 +2983,57 @@ void ThumbnailPeekFlyout::RebuildCardsAndThumbnails() {
         CardEntry card{};
         card.instance = current_group_.instances[i];
 
-        if (card.instance.hwnd && ::IsWindow(card.instance.hwnd) && GetHwnd() != nullptr) {
-            const bool is_iconic = (::IsIconic(card.instance.hwnd) != FALSE);
-            BOOL has_iconic_bmp = FALSE;
-            if (SUCCEEDED(::DwmGetWindowAttribute(
-                    card.instance.hwnd,
-                    DWMWA_HAS_ICONIC_BITMAP,
-                    &has_iconic_bmp,
-                    sizeof(has_iconic_bmp))) &&
-                has_iconic_bmp) {
-                (void)::DwmInvalidateIconicBitmaps(card.instance.hwnd);
+        if (GetHwnd() != nullptr) {
+            bool proxy_claimed = false;
+            if (HWND proxy_hwnd = ResolveThumbnailProxyHwnd(card.instance); proxy_hwnd != nullptr) {
+                HTHUMBNAIL proxy_thumb = nullptr;
+                if (SUCCEEDED(::DwmRegisterThumbnail(GetHwnd(), proxy_hwnd, &proxy_thumb)) &&
+                    proxy_thumb != nullptr) {
+                    SIZE proxy_sz{};
+                    if (SUCCEEDED(::DwmQueryThumbnailSourceSize(proxy_thumb, &proxy_sz)) &&
+                        proxy_sz.cx > 32 && proxy_sz.cy > 16) {
+                        const bool proxy_visible = (::IsWindowVisible(proxy_hwnd) != FALSE);
+                        const bool proxy_iconic = (::IsIconic(proxy_hwnd) != FALSE);
+                        if (!IsDwmPlaceholderSize(proxy_hwnd, proxy_sz, mon, 1)) {
+                            // Immediate custom iconic bitmap (e.g. NetEase Cloud Music album art)
+                            // or visible proxy tab surface.
+                            card.dwm_thumbnail = proxy_thumb;
+                            card.dwm_thumb_source_hwnd = proxy_hwnd;
+                            card.dwm_thumb_is_proxy = true;
+                            card.source_size_px = SizeI{proxy_sz.cx, proxy_sz.cy};
+                            card.dwm_thumb_valid = true;
+                            proxy_claimed = true;
+                        } else if (!proxy_visible && !proxy_iconic) {
+                            // DwmRegisterThumbnail just dispatched WM_DWMSENDICONICTHUMBNAIL to
+                            // this hidden proxy; keep it registered briefly (hidden) so lazy
+                            // iconic-bitmap responders can supply their HBITMAP via DWM, or fall
+                            // back cleanly to the main window if it stays a placeholder.
+                            card.dwm_thumbnail = proxy_thumb;
+                            card.dwm_thumb_source_hwnd = proxy_hwnd;
+                            card.dwm_thumb_is_proxy = true;
+                            card.dwm_proxy_awaiting_iconic_bitmap = true;
+                            card.dwm_proxy_registered_tick_ms = ::GetTickCount64();
+                            card.dwm_thumb_valid = false;
+                            proxy_claimed = true;
+                        } else if (IsDwmThumbnailSourceUsable(
+                                       proxy_hwnd, proxy_sz, proxy_iconic, false, mon)) {
+                            card.dwm_thumbnail = proxy_thumb;
+                            card.dwm_thumb_source_hwnd = proxy_hwnd;
+                            card.dwm_thumb_is_proxy = true;
+                            card.source_size_px = SizeI{proxy_sz.cx, proxy_sz.cy};
+                            card.dwm_thumb_valid = true;
+                            proxy_claimed = true;
+                        } else {
+                            (void)::DwmUnregisterThumbnail(proxy_thumb);
+                        }
+                    } else {
+                        (void)::DwmUnregisterThumbnail(proxy_thumb);
+                    }
+                }
             }
 
-            // Tier 1: Always register DWM thumbnail first; Windows 11 DWM may retain a live
-            // composition surface for recently minimized windows (or when AlwaysHibernateThumbnails == 1).
-            // If DWM only returns (0,0), a collapsed classic iconic titlebar, or its synthetic
-            // 200x110 DIP grey iconic placeholder, fall back cleanly to Tier 2 (cached pre-minimize
-            // snapshot) or Tier 3 (48 DIP high-res fallback card).
-            HTHUMBNAIL thumb = nullptr;
-            if (SUCCEEDED(::DwmRegisterThumbnail(GetHwnd(), card.instance.hwnd, &thumb)) &&
-                thumb != nullptr) {
-                SIZE src_size{};
-                if (SUCCEEDED(::DwmQueryThumbnailSourceSize(thumb, &src_size)) &&
-                    IsDwmThumbnailSourceUsable(
-                        card.instance.hwnd, src_size, is_iconic, has_iconic_bmp != FALSE, mon)) {
-                    card.dwm_thumbnail = thumb;
-                    card.source_size_px = SizeI{src_size.cx, src_size.cy};
-                    card.dwm_thumb_valid = true;
-                } else {
-                    (void)::DwmUnregisterThumbnail(thumb);
-                    card.dwm_thumbnail = nullptr;
-                    card.dwm_thumb_valid = false;
-                }
+            if (!proxy_claimed) {
+                TryRegisterMainWindowThumbnail(card, mon);
             }
         }
 
@@ -2961,6 +3044,148 @@ void ThumbnailPeekFlyout::RebuildCardsAndThumbnails() {
     LayoutAdaptiveCardStrip(avail_mon_w_dip, mon);
     UpdateFlyoutPlacement();
     SyncDwmThumbnailProperties();
+}
+
+void ThumbnailPeekFlyout::TryRegisterMainWindowThumbnail(
+    CardEntry& card,
+    HMONITOR monitor) noexcept {
+    if (card.instance.hwnd == nullptr || !::IsWindow(card.instance.hwnd) || GetHwnd() == nullptr) {
+        return;
+    }
+
+    const bool is_iconic = (::IsIconic(card.instance.hwnd) != FALSE);
+
+    // Tier 1: Always register DWM thumbnail first; Windows 11 DWM may retain a live
+    // composition surface for recently minimized windows (or when AlwaysHibernateThumbnails == 1).
+    // If DWM only returns (0,0), a collapsed classic iconic titlebar, or its synthetic
+    // 200x110 / 200x130 DIP grey iconic placeholder, fall back cleanly to Tier 2 (cached
+    // pre-minimize snapshot) or Tier 3 (48 DIP high-res fallback card).
+    HTHUMBNAIL thumb = nullptr;
+    if (SUCCEEDED(::DwmRegisterThumbnail(GetHwnd(), card.instance.hwnd, &thumb)) &&
+        thumb != nullptr) {
+        SIZE src_size{};
+        if (SUCCEEDED(::DwmQueryThumbnailSourceSize(thumb, &src_size)) &&
+            IsDwmThumbnailSourceUsable(card.instance.hwnd, src_size, is_iconic, false, monitor)) {
+            card.dwm_thumbnail = thumb;
+            card.dwm_thumb_source_hwnd = card.instance.hwnd;
+            card.dwm_thumb_is_proxy = false;
+            card.dwm_proxy_awaiting_iconic_bitmap = false;
+            card.source_size_px = SizeI{src_size.cx, src_size.cy};
+            card.dwm_thumb_valid = true;
+        } else {
+            (void)::DwmUnregisterThumbnail(thumb);
+            card.dwm_thumbnail = nullptr;
+            card.dwm_thumb_source_hwnd = nullptr;
+            card.dwm_thumb_is_proxy = false;
+            card.dwm_proxy_awaiting_iconic_bitmap = false;
+            card.dwm_thumb_valid = false;
+        }
+    }
+}
+
+void ThumbnailPeekFlyout::RelayoutCardsAndSyncThumbnails() {
+    if (!is_open_ || list_mode_ || cards_.empty()) {
+        return;
+    }
+
+    const HMONITOR mon = (anchor_monitor_ != nullptr)
+                             ? anchor_monitor_
+                             : ::MonitorFromPoint(
+                                   POINT{anchor_button_rect_.left, anchor_button_rect_.top},
+                                   MONITOR_DEFAULTTOPRIMARY);
+    const uint32_t dpi = os::Win32Window::GetDpiForMonitorSafe(mon);
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    float avail_mon_w_dip = 1280.0f;
+    if (::GetMonitorInfoW(mon, &mi)) {
+        avail_mon_w_dip = PhysicalToDip(mi.rcMonitor.right - mi.rcMonitor.left, dpi) - 12.0f;
+    }
+    avail_mon_w_dip = (std::max)(200.0f, avail_mon_w_dip);
+
+    hovered_card_index_.reset();
+    hovered_close_button_ = false;
+    hovered_thumb_btn_index_.reset();
+    pressed_card_index_.reset();
+    pressed_close_button_ = false;
+    pressed_thumb_btn_index_.reset();
+
+    LayoutAdaptiveCardStrip(avail_mon_w_dip, mon);
+    UpdateFlyoutPlacement();
+    SyncDwmThumbnailProperties();
+    PaintFlyoutFrame();
+
+    POINT pt{};
+    if (::GetCursorPos(&pt)) {
+        ReconcileHoverWithCursorScreenPoint(PointI{pt.x, pt.y});
+    }
+}
+
+void ThumbnailPeekFlyout::PollProxyThumbnails() {
+    if (!is_open_ || list_mode_ || cards_.empty()) {
+        return;
+    }
+
+    constexpr uint64_t kProxyIconicWaitBudgetMs = 180;
+    const HMONITOR mon = (anchor_monitor_ != nullptr)
+                             ? anchor_monitor_
+                             : ::MonitorFromPoint(
+                                   POINT{anchor_button_rect_.left, anchor_button_rect_.top},
+                                   MONITOR_DEFAULTTOPRIMARY);
+    const uint64_t now_ms = ::GetTickCount64();
+    bool needs_relayout = false;
+
+    for (auto& card : cards_) {
+        if (!card.dwm_thumb_is_proxy || card.dwm_thumbnail == nullptr) {
+            continue;
+        }
+
+        if (card.dwm_thumb_source_hwnd == nullptr || !::IsWindow(card.dwm_thumb_source_hwnd)) {
+            (void)::DwmUnregisterThumbnail(card.dwm_thumbnail);
+            card.dwm_thumbnail = nullptr;
+            card.dwm_thumb_source_hwnd = nullptr;
+            card.dwm_thumb_is_proxy = false;
+            card.dwm_proxy_awaiting_iconic_bitmap = false;
+            card.dwm_thumb_valid = false;
+            TryRegisterMainWindowThumbnail(card, mon);
+            needs_relayout = true;
+            continue;
+        }
+
+        SIZE cur_sz{};
+        const bool query_ok =
+            SUCCEEDED(::DwmQueryThumbnailSourceSize(card.dwm_thumbnail, &cur_sz)) &&
+            cur_sz.cx > 32 && cur_sz.cy > 16;
+
+        if (card.dwm_proxy_awaiting_iconic_bitmap) {
+            if (query_ok && !IsDwmPlaceholderSize(card.dwm_thumb_source_hwnd, cur_sz, mon, 1)) {
+                card.dwm_proxy_awaiting_iconic_bitmap = false;
+                card.source_size_px = SizeI{cur_sz.cx, cur_sz.cy};
+                card.dwm_thumb_valid = true;
+                needs_relayout = true;
+            } else if (now_ms >= card.dwm_proxy_registered_tick_ms &&
+                       (now_ms - card.dwm_proxy_registered_tick_ms) >= kProxyIconicWaitBudgetMs) {
+                (void)::DwmUnregisterThumbnail(card.dwm_thumbnail);
+                card.dwm_thumbnail = nullptr;
+                card.dwm_thumb_source_hwnd = nullptr;
+                card.dwm_thumb_is_proxy = false;
+                card.dwm_proxy_awaiting_iconic_bitmap = false;
+                card.dwm_thumb_valid = false;
+                TryRegisterMainWindowThumbnail(card, mon);
+                needs_relayout = true;
+            }
+        } else if (card.dwm_thumb_valid && query_ok &&
+                   !IsDwmPlaceholderSize(card.dwm_thumb_source_hwnd, cur_sz, mon, 1) &&
+                   (cur_sz.cx != card.source_size_px.width ||
+                    cur_sz.cy != card.source_size_px.height)) {
+            card.source_size_px = SizeI{cur_sz.cx, cur_sz.cy};
+            needs_relayout = true;
+        }
+    }
+
+    if (needs_relayout) {
+        RelayoutCardsAndSyncThumbnails();
+    }
 }
 
 void ThumbnailPeekFlyout::RecalculateListCardRects() noexcept {
@@ -2990,7 +3215,10 @@ void ThumbnailPeekFlyout::UnregisterAllDwmThumbnails() noexcept {
         if (card.dwm_thumbnail != nullptr) {
             ::DwmUnregisterThumbnail(card.dwm_thumbnail);
             card.dwm_thumbnail = nullptr;
+            card.dwm_thumb_source_hwnd = nullptr;
             card.dwm_thumb_valid = false;
+            card.dwm_thumb_is_proxy = false;
+            card.dwm_proxy_awaiting_iconic_bitmap = false;
         }
     }
 }
@@ -3003,19 +3231,33 @@ void ThumbnailPeekFlyout::SyncDwmThumbnailProperties() {
 
         if (!card.dwm_thumb_valid) {
             DWM_THUMBNAIL_PROPERTIES hide_props{};
-            hide_props.dwFlags = DWM_TNP_VISIBLE;
-            hide_props.fVisible = FALSE;
+            if (card.dwm_proxy_awaiting_iconic_bitmap) {
+                // Keep the thumbnail active with the card's destination rect at 0 opacity so
+                // DWM dispatches WM_DWMSENDICONICTHUMBNAIL at target size without flashing the
+                // synthetic grey placeholder.
+                const RectI box_px = DipToPxRect(card.preview_box_rect_dip);
+                hide_props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
+                hide_props.rcDestination = os::Win32Window::ToWin32Rect(box_px);
+                hide_props.fVisible = TRUE;
+                hide_props.opacity = 0;
+            } else {
+                hide_props.dwFlags = DWM_TNP_VISIBLE;
+                hide_props.fVisible = FALSE;
+            }
             (void)::DwmUpdateThumbnailProperties(card.dwm_thumbnail, &hide_props);
             continue;
         }
 
+        const std::optional<RectI>& active_clip =
+            card.dwm_thumb_is_proxy ? card.instance.thumbnail_proxy_clip
+                                    : card.instance.thumbnail_clip;
+
         const RectI box_px = DipToPxRect(card.preview_box_rect_dip);
         int32_t src_w = card.source_size_px.width;
         int32_t src_h = card.source_size_px.height;
-        if (card.instance.thumbnail_clip.has_value() &&
-            !card.instance.thumbnail_clip->IsEmpty()) {
-            src_w = card.instance.thumbnail_clip->Width();
-            src_h = card.instance.thumbnail_clip->Height();
+        if (active_clip.has_value() && !active_clip->IsEmpty()) {
+            src_w = active_clip->Width();
+            src_h = active_clip->Height();
         }
 
         const RectI dest_px = FitAspectRatioBox(box_px, src_w, src_h);
@@ -3028,10 +3270,9 @@ void ThumbnailPeekFlyout::SyncDwmThumbnailProperties() {
         props.opacity = 255;
         props.fSourceClientAreaOnly = FALSE;
 
-        if (card.instance.thumbnail_clip.has_value() &&
-            !card.instance.thumbnail_clip->IsEmpty()) {
+        if (active_clip.has_value() && !active_clip->IsEmpty()) {
             props.dwFlags |= DWM_TNP_RECTSOURCE;
-            props.rcSource = os::Win32Window::ToWin32Rect(*card.instance.thumbnail_clip);
+            props.rcSource = os::Win32Window::ToWin32Rect(*active_clip);
         }
 
         (void)::DwmUpdateThumbnailProperties(card.dwm_thumbnail, &props);
@@ -3483,6 +3724,7 @@ std::optional<LRESULT> ThumbnailPeekFlyout::HandleMessage(
                 }
                 ReconcileHoverWithCursorScreenPoint(screen_pt);
             }
+            PollProxyThumbnails();
             return 0;
         }
     }

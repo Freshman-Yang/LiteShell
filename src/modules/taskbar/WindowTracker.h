@@ -49,6 +49,9 @@ struct TrackedWindowInstance {
     std::vector<os::ResolvedThumbButton> thumb_buttons;
     uint64_t thumb_bar_revision = 0;
     HWND thumb_bar_target_hwnd = nullptr; // Actual HWND that registered ThumbBar (main or RegisterTab proxy)
+    HWND thumbnail_proxy_hwnd = nullptr;  // RegisterTab / proxy HWND supplying custom DWM iconic thumbnail
+    uint32_t thumbnail_tab_properties = 0; // ITaskbarList4 STPFLAG (STPF_*)
+    std::optional<RectI> thumbnail_proxy_clip;
 
     [[nodiscard]] bool HasVisibleThumbButtons() const noexcept {
         for (const auto& btn : thumb_buttons) {
