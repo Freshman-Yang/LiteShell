@@ -78,6 +78,13 @@ public:
     // Removes stale downloaded/extracted update folders from previous sessions.
     void CleanupStaleUpdatesAsync();
 
+    // Loads cached release notes, records current version, and triggers on_updated(cur_ver)
+    // after notify_delay_ms when an upgrade from a previously seen version is detected.
+    void InitializeStartupState(
+        uint32_t notify_delay_ms,
+        bool allow_auto_check,
+        std::function<void(const std::string&)> on_updated);
+
     // Schedules a delayed silent startup check (interruptible via Shutdown()).
     void ScheduleAutoCheck(uint32_t delay_ms, std::function<bool()> should_run_cb);
 

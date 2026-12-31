@@ -1123,7 +1123,11 @@ void SettingsDialogWindow::SettingsRootWidget::BuildLiteShellTab(const core::App
             : (!upd.release_notes_zh.empty() ? upd.release_notes_zh : upd.release_notes_en);
         const bool show_update_details =
             !is_latest_ignored &&
-            (upd.state == UpdateState::Available ||
+            !(upd.state == UpdateState::Idle && has_active_ignored_ver) &&
+            (upd.state == UpdateState::Idle ||
+             upd.state == UpdateState::Checking ||
+             upd.state == UpdateState::UpToDate ||
+             upd.state == UpdateState::Available ||
              upd.state == UpdateState::Downloading ||
              upd.state == UpdateState::Extracting ||
              upd.state == UpdateState::ReadyToDeploy) &&

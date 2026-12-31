@@ -1827,12 +1827,18 @@ void NotificationCenterWindow::RenderFrame() {
             const float card_h = item.height_dip;
             item.card_rect = RectF::FromXYWH(kOuterPadXDip, card_y, card_w, card_h);
 
+            const bool is_update_completed =
+                (item.data.source == NotificationToastSource::InternalAction &&
+                 item.data.activationType == L"liteshell:open-settings-updates" &&
+                 item.data.launchArgs.empty());
             const float meta_top = card_y + kCardPadTopDip;
             const float close_x = item.card_rect.right - 8.0f - kActionBtnSizeDip;
             const float action_y = meta_top + (kMetaRowHeightDip - kActionBtnSizeDip) * 0.5f;
             const float mute_x = close_x - kActionBtnGapDip - kActionBtnSizeDip;
             item.close_btn_rect = RectF::FromXYWH(close_x, action_y, kActionBtnSizeDip, kActionBtnSizeDip);
-            item.mute_btn_rect = RectF::FromXYWH(mute_x, action_y, kActionBtnSizeDip, kActionBtnSizeDip);
+            item.mute_btn_rect = is_update_completed
+                ? RectF{}
+                : RectF::FromXYWH(mute_x, action_y, kActionBtnSizeDip, kActionBtnSizeDip);
 
             if (card_y + card_h < list_clip.top || card_y > list_clip.bottom) {
                 continue;
@@ -1895,7 +1901,7 @@ void NotificationCenterWindow::RenderFrame() {
                         glyph_role = ThemeBrushRole::Danger;
                     }
                 } else if (item.data.source == NotificationToastSource::InternalAction) {
-                    glyph = FluentIconGlyph::Download;
+                    glyph = is_update_completed ? FluentIconGlyph::CheckMark : FluentIconGlyph::Download;
                 }
                 if (auto* fb = brushes->GetOrCreateSolidBrush(badge_bg)) {
                     dc->FillRoundedRectangle(
@@ -1932,13 +1938,13 @@ void NotificationCenterWindow::RenderFrame() {
             };
 
             draw_item_btn(item.close_btn_rect, HitZone::ItemCloseButton, FluentIconGlyph::Cancel, 0.42f);
-            if (is_card_hovered) {
+            if (is_card_hovered && !is_update_completed) {
                 draw_item_btn(item.mute_btn_rect, HitZone::ItemMuteButton, FluentIconGlyph::RingerSilent, 0.0f);
             }
 
             // Relative timestamp (right-aligned before close button when not hovered)
             const float meta_text_x = icon_x + kIconBoxDip + kIconRightGapDip;
-            float meta_right_x = is_card_hovered ? (mute_x - 6.0f) : (close_x - 6.0f);
+            float meta_right_x = (is_card_hovered && !is_update_completed) ? (mute_x - 6.0f) : (close_x - 6.0f);
             if (!is_card_hovered && subtle_text_br != nullptr) {
                 const std::wstring time_str = FormatRelativeTime(item.created_filetime);
                 if (!time_str.empty()) {

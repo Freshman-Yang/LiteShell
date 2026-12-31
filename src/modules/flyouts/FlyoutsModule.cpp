@@ -266,6 +266,36 @@ public:
             });
 
             update_service_->CleanupStaleUpdatesAsync();
+            const bool allow_auto_check = (ctx_.configCenter == nullptr) ||
+                                          ctx_.configCenter->GetConfig().general.auto_check_updates;
+            auto* event_bus = ctx_.eventBus;
+            update_service_->InitializeStartupState(
+                1500,
+                allow_auto_check,
+                [this, alive, event_bus](const std::string& new_ver) {
+                    if (!alive || !alive->load(std::memory_order_acquire) || event_bus == nullptr) {
+                        return;
+                    }
+                    event_bus->PostCallbackToMainThread([this, alive, event_bus, new_ver]() {
+                        if (!alive || !alive->load(std::memory_order_acquire) ||
+                            shutting_down_.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        const std::wstring ver_w = os::FileSystemUtils::Utf8ToWide(new_ver);
+                        ShowNotificationToastEvent toast{};
+                        toast.source = NotificationToastSource::InternalAction;
+                        toast.appName = L"LiteShell";
+                        toast.appId = L"LiteShell.Updater";
+                        toast.activationType = L"liteshell:open-settings-updates";
+                        toast.title = I18n::IsEnglish()
+                            ? std::format(L"Updated to v{}", ver_w)
+                            : ZhUiStr(std::format(L"已更新至 v{}", ver_w));
+                        toast.body = I18n::IsEnglish()
+                            ? L"Click to open Settings and view release notes"
+                            : std::wstring(ZhUiStr(L"点击打开 LiteShell 设置查看更新日志"));
+                        event_bus->Publish(toast);
+                    });
+                });
             update_service_->ScheduleAutoCheck(20000, [this, alive]() {
                 if (!alive || !alive->load(std::memory_order_acquire) ||
                     shutting_down_.load(std::memory_order_acquire)) {

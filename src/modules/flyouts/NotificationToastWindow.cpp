@@ -1121,7 +1121,10 @@ void NotificationToastWindow::RenderFrame() {
                     glyph_role = ThemeBrushRole::Danger;
                 }
             } else if (card.data.source == NotificationToastSource::InternalAction) {
-                glyph = FluentIconGlyph::Download;
+                const bool is_update_completed =
+                    (card.data.activationType == L"liteshell:open-settings-updates" &&
+                     card.data.launchArgs.empty());
+                glyph = is_update_completed ? FluentIconGlyph::CheckMark : FluentIconGlyph::Download;
             }
             badge_bg.a *= op;
             if (auto* b = brushes->GetOrCreateSolidBrush(badge_bg)) {
@@ -1140,15 +1143,21 @@ void NotificationToastWindow::RenderFrame() {
         }
 
         // Top-right action buttons (Close + Mute app)
+        const bool is_update_completed =
+            (card.data.source == NotificationToastSource::InternalAction &&
+             card.data.activationType == L"liteshell:open-settings-updates" &&
+             card.data.launchArgs.empty());
         const float close_x = card_x + card_w - kCardPadX - kActionBtnSizeDip + 4.0f;
         const float btn_y = card_y + kCardPadTop - 2.0f;
         const float mute_x = close_x - kActionBtnGapDip - kActionBtnSizeDip;
         card.close_btn_rect = RectF::FromXYWH(close_x, btn_y, kActionBtnSizeDip, kActionBtnSizeDip);
-        card.mute_btn_rect = RectF::FromXYWH(mute_x, btn_y, kActionBtnSizeDip, kActionBtnSizeDip);
+        card.mute_btn_rect = is_update_completed
+            ? RectF{}
+            : RectF::FromXYWH(mute_x, btn_y, kActionBtnSizeDip, kActionBtnSizeDip);
 
         // Text column geometry
         const float text_x = icon_x + kIconBoxDip + kIconRightGapDip;
-        const float header_right = is_hovered ? (mute_x - 6.0f) : (close_x - 4.0f);
+        const float header_right = (is_hovered && !is_update_completed) ? (mute_x - 6.0f) : (close_x - 4.0f);
         const float header_w = (std::max)(40.0f, header_right - text_x);
         const float text_w = (std::max)(40.0f, (card_x + card_w - kCardPadX) - text_x);
 
@@ -1187,7 +1196,9 @@ void NotificationToastWindow::RenderFrame() {
                     brushes->DrawIconGlyph(dc, glyph, rc, ib, 11.5f);
                 }
             };
-            draw_action_btn(card.mute_btn_rect, CardHitPart::MuteButton, FluentIconGlyph::RingerSilent);
+            if (!is_update_completed) {
+                draw_action_btn(card.mute_btn_rect, CardHitPart::MuteButton, FluentIconGlyph::RingerSilent);
+            }
             draw_action_btn(card.close_btn_rect, CardHitPart::CloseButton, FluentIconGlyph::Cancel);
         }
 

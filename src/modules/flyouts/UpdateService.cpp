@@ -4,6 +4,11 @@
 #include "common/UpdateSignatureVerifier.h"
 #include "os/system/FileSystemUtils.h"
 
+#pragma warning(push, 0)
+#define TOML_EXCEPTIONS 1
+#include <toml++/toml.hpp>
+#pragma warning(pop)
+
 #include <shlobj.h>
 #include <winhttp.h>
 
@@ -11,7 +16,9 @@
 #include <array>
 #include <cctype>
 #include <fstream>
+#include <map>
 #include <optional>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -28,6 +35,174 @@ inline constexpr std::wstring_view kGithubApiLatestUrl =
     L"https://api.github.com/repos/Freshman-Yang/LiteShell/releases/latest";
 
 inline constexpr uint64_t kMaxApiResponseBytes = 1024ULL * 1024ULL; // 1 MB
+inline constexpr uintmax_t kMaxUpdateStateFileBytes = 256ULL * 1024ULL; // 256 KB
+
+struct CachedReleaseNotes {
+    std::string release_notes_zh;
+    std::string release_notes_en;
+    std::string release_url;
+
+    bool operator==(const CachedReleaseNotes&) const noexcept = default;
+};
+
+struct UpdateStateCache {
+    std::string last_seen_version;
+    std::map<std::string, CachedReleaseNotes> releases;
+};
+
+enum class UpdateStateLoadStatus {
+    Ok,
+    Missing,
+    ReadError,
+    ParseError,
+};
+
+std::mutex& GetUpdateStateFileMutex() noexcept {
+    static std::mutex m;
+    return m;
+}
+
+[[nodiscard]] std::filesystem::path GetUpdateStateFilePath() {
+    const auto local_root = os::FileSystemUtils::ResolveLocalStateRootDirectory(nullptr);
+    if (local_root.empty()) {
+        return {};
+    }
+    return local_root / L"state" / L"update_state.toml";
+}
+
+[[nodiscard]] UpdateStateLoadStatus LoadUpdateStateCacheUnlocked(UpdateStateCache& out) {
+    out = UpdateStateCache{};
+    const auto path = GetUpdateStateFilePath();
+    if (path.empty()) {
+        return UpdateStateLoadStatus::ReadError;
+    }
+    std::error_code ec;
+    const auto file_status = std::filesystem::status(path, ec);
+    if (ec) {
+        return UpdateStateLoadStatus::ReadError;
+    }
+    if (file_status.type() == std::filesystem::file_type::not_found) {
+        return UpdateStateLoadStatus::Missing;
+    }
+    if (file_status.type() != std::filesystem::file_type::regular) {
+        return UpdateStateLoadStatus::ReadError;
+    }
+    const uintmax_t file_size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return UpdateStateLoadStatus::ReadError;
+    }
+    if (file_size > kMaxUpdateStateFileBytes) {
+        return UpdateStateLoadStatus::ParseError;
+    }
+    std::string content;
+    if (!os::FileSystemUtils::ReadTextFileUtf8(path, content)) {
+        return UpdateStateLoadStatus::ReadError;
+    }
+    try {
+        const toml::table tbl = toml::parse(content);
+        out.last_seen_version = update_security::NormalizeSemVerString(
+            tbl["last_seen_version"].value_or(std::string{}));
+        if (const auto* releases_tbl = tbl["releases"].as_table()) {
+            for (const auto& [k, v] : *releases_tbl) {
+                const auto* rel_tbl = v.as_table();
+                if (!rel_tbl) {
+                    continue;
+                }
+                const std::string ver = update_security::NormalizeSemVerString(k.str());
+                if (ver.empty()) {
+                    continue;
+                }
+                CachedReleaseNotes entry{};
+                entry.release_notes_zh = (*rel_tbl)["release_notes_zh"].value_or(std::string{});
+                entry.release_notes_en = (*rel_tbl)["release_notes_en"].value_or(std::string{});
+                const std::string url = (*rel_tbl)["release_url"].value_or(std::string{});
+                if (url.starts_with("https://github.com/")) {
+                    entry.release_url = url;
+                }
+                if (!entry.release_notes_zh.empty() || !entry.release_notes_en.empty() ||
+                    !entry.release_url.empty()) {
+                    out.releases[ver] = std::move(entry);
+                }
+            }
+        }
+    } catch (...) {
+        out = UpdateStateCache{};
+        return UpdateStateLoadStatus::ParseError;
+    }
+    return UpdateStateLoadStatus::Ok;
+}
+
+void SaveUpdateStateCacheUnlocked(const UpdateStateCache& st) {
+    const auto path = GetUpdateStateFilePath();
+    if (path.empty()) {
+        return;
+    }
+    toml::table tbl;
+    if (!st.last_seen_version.empty()) {
+        tbl.insert_or_assign("last_seen_version", st.last_seen_version);
+    }
+    if (!st.releases.empty()) {
+        toml::table releases_tbl;
+        for (const auto& [ver, entry] : st.releases) {
+            if (ver.empty() || (entry.release_notes_zh.empty() &&
+                                entry.release_notes_en.empty() &&
+                                entry.release_url.empty())) {
+                continue;
+            }
+            toml::table rel_tbl;
+            rel_tbl.insert_or_assign("release_notes_zh", entry.release_notes_zh);
+            rel_tbl.insert_or_assign("release_notes_en", entry.release_notes_en);
+            rel_tbl.insert_or_assign("release_url", entry.release_url);
+            releases_tbl.insert_or_assign(ver, std::move(rel_tbl));
+        }
+        if (!releases_tbl.empty()) {
+            tbl.insert_or_assign("releases", std::move(releases_tbl));
+        }
+    }
+    std::ostringstream oss;
+    oss << tbl << "\n";
+    const std::string serialized = oss.str();
+    (void)os::FileSystemUtils::WriteTextFileAtomic(path, serialized);
+}
+
+void SaveReleaseNotesCache(
+    const std::string& version,
+    const std::string& notes_zh,
+    const std::string& notes_en,
+    const std::string& release_url) {
+    const std::string ver = update_security::NormalizeSemVerString(version);
+    const std::string safe_url =
+        release_url.starts_with("https://github.com/") ? release_url : std::string{};
+    if (ver.empty() || (notes_zh.empty() && notes_en.empty() && safe_url.empty())) {
+        return;
+    }
+    const std::string cur_ver = UpdateService::GetCurrentVersionString();
+    std::scoped_lock lock(GetUpdateStateFileMutex());
+    UpdateStateCache st{};
+    const UpdateStateLoadStatus load_status = LoadUpdateStateCacheUnlocked(st);
+    if (load_status == UpdateStateLoadStatus::ReadError) {
+        return;
+    }
+    bool dirty = (load_status != UpdateStateLoadStatus::Ok);
+    if (UpdateService::IsNewerVersion(ver, cur_ver)) {
+        for (auto it = st.releases.begin(); it != st.releases.end();) {
+            if (UpdateService::IsNewerVersion(it->first, cur_ver) && it->first != ver) {
+                it = st.releases.erase(it);
+                dirty = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+    CachedReleaseNotes next_entry{notes_zh, notes_en, safe_url};
+    if (const auto it = st.releases.find(ver); it == st.releases.end() || it->second != next_entry) {
+        st.releases[ver] = std::move(next_entry);
+        dirty = true;
+    }
+    if (dirty) {
+        SaveUpdateStateCacheUnlocked(st);
+    }
+}
 
 [[nodiscard]] std::wstring Utf8ToWide(std::string_view utf8) {
     if (utf8.empty()) {
@@ -1124,6 +1299,7 @@ struct UpdateService::SharedState {
     UpdateSnapshot snapshot{};
     StateChangedCallback state_changed_cb;
     ActiveHttpAbortState http_abort{};
+    bool check_succeeded_this_session = false;
 
     void NotifyStateChanged(const UpdateSnapshot& snap) {
         StateChangedCallback cb;
@@ -1187,9 +1363,11 @@ void UpdateService::SharedState::RunCheckWorker(
                     state->snapshot.download_url.clear();
                     state->snapshot.sha256_url.clear();
                     state->snapshot.sig_url.clear();
-                    state->snapshot.release_notes_zh.clear();
-                    state->snapshot.release_notes_en.clear();
-                    state->snapshot.release_url.clear();
+                    if (state->snapshot.latest_version != state->snapshot.current_version) {
+                        state->snapshot.release_notes_zh.clear();
+                        state->snapshot.release_notes_en.clear();
+                        state->snapshot.release_url.clear();
+                    }
                     state->snapshot.expected_size = 0;
                     state->snapshot.update_package_dir.clear();
                 }
@@ -1221,22 +1399,42 @@ void UpdateService::SharedState::RunCheckWorker(
 
         const std::string current_ver = UpdateService::GetCurrentVersionString();
         if (!UpdateService::IsNewerVersion(latest_norm, current_ver)) {
+            std::string cur_notes_zh;
+            std::string cur_notes_en;
+            std::string cur_release_url;
+            const bool matched_current = (latest_norm == current_ver);
+            if (matched_current) {
+                ParseBilingualReleaseNotes(rel.body, latest_norm, cur_notes_zh, cur_notes_en);
+                if (rel.html_url.starts_with("https://github.com/")) {
+                    cur_release_url = rel.html_url;
+                }
+                SaveReleaseNotesCache(current_ver, cur_notes_zh, cur_notes_en, cur_release_url);
+            }
+
             UpdateSnapshot snap;
             {
                 std::scoped_lock lock(state->mutex);
+                state->check_succeeded_this_session = true;
                 state->snapshot.last_check_was_auto = is_auto;
-                state->snapshot.latest_version = latest_norm;
                 state->snapshot.download_url.clear();
                 state->snapshot.sha256_url.clear();
                 state->snapshot.sig_url.clear();
-                state->snapshot.release_notes_zh.clear();
-                state->snapshot.release_notes_en.clear();
-                state->snapshot.release_url.clear();
+                if (matched_current) {
+                    state->snapshot.latest_version = latest_norm;
+                    state->snapshot.release_notes_zh = std::move(cur_notes_zh);
+                    state->snapshot.release_notes_en = std::move(cur_notes_en);
+                    state->snapshot.release_url = std::move(cur_release_url);
+                } else if (state->snapshot.latest_version != current_ver) {
+                    state->snapshot.latest_version = latest_norm;
+                    state->snapshot.release_notes_zh.clear();
+                    state->snapshot.release_notes_en.clear();
+                    state->snapshot.release_url.clear();
+                }
                 state->snapshot.expected_size = 0;
                 state->snapshot.update_package_dir.clear();
                 state->snapshot.deploy_launched = false;
                 state->snapshot.error = UpdateErrorKind::None;
-                state->snapshot.state = is_auto ? UpdateState::Idle : UpdateState::UpToDate;
+                state->snapshot.state = UpdateState::UpToDate;
                 snap = state->snapshot;
             }
             state->NotifyStateChanged(snap);
@@ -1273,6 +1471,7 @@ void UpdateService::SharedState::RunCheckWorker(
         ParseBilingualReleaseNotes(rel.body, latest_norm, release_notes_zh, release_notes_en);
         std::string release_url =
             rel.html_url.starts_with("https://github.com/") ? rel.html_url : std::string{};
+        SaveReleaseNotesCache(latest_norm, release_notes_zh, release_notes_en, release_url);
 
         // Reuse cached ZIP package only after full cryptographic signature, version, and SHA-256 verification.
         // Never trust or reuse pre-extracted scripts under %LOCALAPPDATA%.
@@ -1292,6 +1491,7 @@ void UpdateService::SharedState::RunCheckWorker(
                 UpdateSnapshot snap;
                 {
                     std::scoped_lock lock(state->mutex);
+                    state->check_succeeded_this_session = true;
                     state->snapshot.last_check_was_auto = is_auto;
                     state->snapshot.latest_version = latest_norm;
                     state->snapshot.download_url = matched_url;
@@ -1317,6 +1517,7 @@ void UpdateService::SharedState::RunCheckWorker(
         UpdateSnapshot snap;
         {
             std::scoped_lock lock(state->mutex);
+            state->check_succeeded_this_session = true;
             state->snapshot.last_check_was_auto = is_auto;
             state->snapshot.latest_version = latest_norm;
             state->snapshot.download_url = std::move(matched_url);
@@ -1353,9 +1554,10 @@ void UpdateService::SharedState::StartCheck(
             state->snapshot.state == UpdateState::Extracting) {
             return;
         }
-        // Silent startup auto-check should not overwrite an already-discovered/ready update
+        // Silent startup auto-check should not repeat a successful check or overwrite an available/ready update
         if (is_auto &&
-            (state->snapshot.state == UpdateState::Available ||
+            (state->check_succeeded_this_session ||
+             state->snapshot.state == UpdateState::Available ||
              state->snapshot.state == UpdateState::ReadyToDeploy)) {
             return;
         }
@@ -1760,6 +1962,96 @@ void UpdateService::CleanupStaleUpdatesAsync() {
                     std::filesystem::remove_all(entry.path(), ec);
                 }
             }
+        } catch (...) {
+        }
+    }).detach();
+}
+
+void UpdateService::InitializeStartupState(
+    uint32_t notify_delay_ms,
+    bool allow_auto_check,
+    std::function<void(const std::string&)> on_updated) {
+    const std::string cur_ver = GetCurrentVersionString();
+    bool just_updated = false;
+    bool has_cached_notes = false;
+    CachedReleaseNotes cur_notes{};
+    {
+        std::scoped_lock lock(GetUpdateStateFileMutex());
+        UpdateStateCache st{};
+        const UpdateStateLoadStatus load_status = LoadUpdateStateCacheUnlocked(st);
+        if (load_status != UpdateStateLoadStatus::ReadError) {
+            just_updated = !st.last_seen_version.empty() &&
+                           IsNewerVersion(cur_ver, st.last_seen_version);
+            if (const auto it = st.releases.find(cur_ver); it != st.releases.end()) {
+                cur_notes = it->second;
+                has_cached_notes = !cur_notes.release_notes_zh.empty() ||
+                                   !cur_notes.release_notes_en.empty() ||
+                                   !cur_notes.release_url.empty();
+            }
+            bool dirty = (load_status != UpdateStateLoadStatus::Ok) ||
+                         (st.last_seen_version != cur_ver);
+            st.last_seen_version = cur_ver;
+            for (auto it = st.releases.begin(); it != st.releases.end();) {
+                if (IsNewerVersion(cur_ver, it->first)) {
+                    it = st.releases.erase(it);
+                    dirty = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (dirty) {
+                SaveUpdateStateCacheUnlocked(st);
+            }
+        }
+    }
+
+    if (has_cached_notes || just_updated) {
+        UpdateSnapshot snap;
+        {
+            std::scoped_lock lock(state_->mutex);
+            if (has_cached_notes) {
+                state_->snapshot.latest_version = cur_ver;
+                state_->snapshot.release_notes_zh = cur_notes.release_notes_zh;
+                state_->snapshot.release_notes_en = cur_notes.release_notes_en;
+                state_->snapshot.release_url = cur_notes.release_url;
+            }
+            if (just_updated && state_->snapshot.state == UpdateState::Idle) {
+                state_->snapshot.state = UpdateState::UpToDate;
+            }
+            snap = state_->snapshot;
+        }
+        state_->NotifyStateChanged(snap);
+    }
+
+    if (!just_updated) {
+        return;
+    }
+
+    if (!has_cached_notes && allow_auto_check) {
+        CheckForUpdatesAsync(true);
+    }
+
+    if (!on_updated) {
+        return;
+    }
+
+    auto state = state_;
+    std::thread([state, notify_delay_ms, cur_ver, cb = std::move(on_updated)]() {
+        try {
+            constexpr uint32_t kStepMs = 200;
+            uint32_t elapsed = 0;
+            while (elapsed < notify_delay_ms) {
+                if (!state || state->http_abort.shutting_down.load(std::memory_order_acquire)) {
+                    return;
+                }
+                const uint32_t sleep_ms = (std::min)(kStepMs, notify_delay_ms - elapsed);
+                ::Sleep(sleep_ms);
+                elapsed += sleep_ms;
+            }
+            if (!state || state->http_abort.shutting_down.load(std::memory_order_acquire)) {
+                return;
+            }
+            cb(cur_ver);
         } catch (...) {
         }
     }).detach();
