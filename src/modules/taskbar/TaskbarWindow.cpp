@@ -700,6 +700,9 @@ void TaskbarWindow::ApplyThemeAndMaterial() {
         SetCornerPreference(os::WindowCornerMode::DoNotRound);
     }
 
+    if (status_strip_ && status_strip_->RefreshClockMetrics(false)) {
+        (void)SyncHorizontalStripBudgets();
+    }
     widget_host_.InvalidateAll();
     StartOrStopFrameTimer();
     PaintTaskbarFrame();
@@ -1135,7 +1138,7 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
         } else {
             Show(SW_SHOWNOACTIVATE);
             if (status_strip_) {
-                status_strip_->RefreshClockText();
+                (void)status_strip_->RefreshClockText(false);
                 status_strip_->RefreshBatteryState();
                 (void)status_strip_->RefreshImeState();
             }
@@ -1363,10 +1366,10 @@ void TaskbarWindow::ExpandTaskbarOverlay() {
     SyncAutoHideEdgePollTimer();
     // Expand full 48 DIP taskbar as top-level overlay WITHOUT recalculating SPI_SETWORKAREA!
     // Apply target HWND geometry immediately so rapid clicks never desync between HWND and widget coordinates.
-    UpdateWindowBoundsForState(false);
     if (status_strip_) {
         (void)status_strip_->RefreshClockText(false);
     }
+    UpdateWindowBoundsForState(false);
     ArmMinuteAlignedClockTimer();
     PaintTaskbarFrame();
 }
@@ -2074,7 +2077,10 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
                         }
                         if (status_strip_) {
-                            status_strip_->RefreshClockText();
+                            const auto clock_res = status_strip_->RefreshClockText(false);
+                            if (clock_res.width_changed) {
+                                (void)SyncHorizontalStripBudgets();
+                            }
                             status_strip_->RefreshBatteryState();
                             (void)status_strip_->RefreshImeState();
                         }
@@ -2098,7 +2104,10 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
         if (wparam == PBT_APMRESUMEAUTOMATIC ||
             wparam == PBT_APMRESUMESUSPEND) {
             if (status_strip_) {
-                status_strip_->RefreshClockText();
+                const auto clock_res = status_strip_->RefreshClockText(false);
+                if (clock_res.width_changed) {
+                    (void)SyncHorizontalStripBudgets();
+                }
                 status_strip_->RefreshBatteryState();
                 (void)status_strip_->RefreshImeState();
             }
@@ -2110,7 +2119,10 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
         }
     } else if (msg == WM_TIMECHANGE || msg == WM_INPUTLANGCHANGE) {
         if (status_strip_) {
-            (void)status_strip_->RefreshClockText(false);
+            const auto clock_res = status_strip_->RefreshClockText(false);
+            if (clock_res.width_changed) {
+                (void)SyncHorizontalStripBudgets();
+            }
             (void)status_strip_->RefreshImeState();
         }
         ArmMinuteAlignedClockTimer();

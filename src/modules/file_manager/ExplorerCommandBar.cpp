@@ -1107,28 +1107,9 @@ float ExplorerCommandBar::MeasureButtonWidthDip(
         return kIconBtnWidthDip;
     }
     const std::wstring& text = btn->GetText();
-    float text_w = 0.0f;
     BrushAndFontCache* brushes = (GetHost() != nullptr) ? GetHost()->GetBrushes() : nullptr;
-    if (brushes != nullptr && !text.empty()) {
-        auto layout = brushes->GetOrCreateTextLayout(
-            text,
-            btn->GetTextFormatRole(),
-            600.0f,
-            kControlHeightDip,
-            false);
-        if (layout) {
-            DWRITE_TEXT_METRICS tm{};
-            if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                text_w = std::ceil(tm.widthIncludingTrailingWhitespace);
-            }
-        }
-    }
-    if (text_w <= 1.0f && !text.empty()) {
-        for (wchar_t ch : text) {
-            text_w += (ch > 0x00FF) ? 14.0f : 7.8f;
-        }
-        text_w = std::ceil(text_w);
-    }
+    const float text_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+        brushes, text, btn->GetTextFormatRole(), 600.0f));
 
     float content_w = btn->GetPadding().Horizontal() + text_w + 4.0f;
     if (btn->GetContentLayout() == ui::ButtonContentLayout::IconAndTextHorizontal) {

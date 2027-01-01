@@ -1726,16 +1726,9 @@ void NotificationCenterWindow::RenderFrame() {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             DWRITE_WORD_WRAPPING_NO_WRAP);
 
-        float clear_text_w = 48.0f;
-        if (clear_fmt != nullptr) {
-            if (auto layout = brushes->GetOrCreateTextLayout(
-                    clear_text, clear_fmt, 140.0f, kHeaderBtnHeightDip, false)) {
-                DWRITE_TEXT_METRICS m{};
-                if (SUCCEEDED(layout->GetMetrics(&m))) {
-                    clear_text_w = std::ceil(m.widthIncludingTrailingWhitespace);
-                }
-            }
-        }
+        const float clear_text_w = (clear_fmt != nullptr)
+            ? std::ceil(brushes->MeasureSingleLineWidthDip(clear_text, clear_fmt, 140.0f))
+            : 48.0f;
         const float clear_w = (std::max)(56.0f, clear_text_w + 16.0f);
         clear_btn_rect_ = RectF::FromXYWH(
             right_cursor - clear_w,

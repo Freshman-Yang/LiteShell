@@ -258,6 +258,8 @@ void BrushAndFontCache::Shutdown() noexcept {
     previous_formats_.clear();
     text_layout_lru_.clear();
     text_layout_cache_.clear();
+    single_line_width_lru_.clear();
+    single_line_width_cache_.clear();
     cjk_font_fallback_.Reset();
     battery_bolt_geometry_.Reset();
     battery_bolt_cutout_geometry_.Reset();
@@ -389,6 +391,8 @@ void BrushAndFontCache::UpdateFromTheme(const ResolvedTheme& theme) {
         }
         text_layout_lru_.clear();
         text_layout_cache_.clear();
+        single_line_width_lru_.clear();
+        single_line_width_cache_.clear();
         (void)RebuildSemanticTextFormats(active_theme_);
         typography_generation_.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -408,6 +412,8 @@ void BrushAndFontCache::RefreshForLanguageChange() {
     }
     text_layout_lru_.clear();
     text_layout_cache_.clear();
+    single_line_width_lru_.clear();
+    single_line_width_cache_.clear();
     (void)RebuildSemanticTextFormats(active_theme_);
     typography_generation_.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -1059,6 +1065,195 @@ ComPtr<IDWriteTextLayout> BrushAndFontCache::CreateTextLayout(
         enable_ellipsis_trimming);
 }
 
+namespace {
+
+[[nodiscard]] float DefaultFontSizeDipForRole(TextFormatRole role) noexcept {
+    switch (role) {
+    case TextFormatRole::Caption:
+        return 12.0f;
+    case TextFormatRole::Body:
+    case TextFormatRole::BodyStrong:
+        return 14.0f;
+    case TextFormatRole::Subtitle:
+        return 16.0f;
+    case TextFormatRole::Title:
+        return 20.0f;
+    case TextFormatRole::Header:
+        return 24.0f;
+    case TextFormatRole::Monospace:
+        return 13.0f;
+    case TextFormatRole::IconSmall:
+        return 12.0f;
+    case TextFormatRole::IconRegular:
+        return 16.0f;
+    case TextFormatRole::IconMedium:
+        return 20.0f;
+    case TextFormatRole::IconLarge:
+        return 24.0f;
+    case TextFormatRole::Count:
+    default:
+        return 14.0f;
+    }
+}
+
+} // namespace
+
+float BrushAndFontCache::EstimateSingleLineWidthDip(
+    std::wstring_view text,
+    float font_size_dip) noexcept {
+    if (text.empty()) {
+        return 0.0f;
+    }
+    const float safe_size = (std::isfinite(font_size_dip) && font_size_dip > 1.0f)
+        ? font_size_dip
+        : 14.0f;
+    const float scale = safe_size / 14.0f;
+    float w = 0.0f;
+    for (const wchar_t ch : text) {
+        // 0x2E80+ covers CJK, Hangul Syllables (AC00-D7AF), and Fullwidth forms (FF00+);
+        // 0x1100-0x11FF covers Hangul Jamo.
+        if (ch >= 0x2E80 || (ch >= 0x1100 && ch <= 0x11FF)) {
+            w += 14.0f;
+        } else if (ch >= 0x80) {
+            w += 8.4f;
+        } else if (ch == L'W' || ch == L'M' || ch == L'w' || ch == L'm' ||
+                   ch == L'@' || ch == L'%') {
+            w += 11.2f;
+        } else if (ch == L'i' || ch == L'l' || ch == L'I' || ch == L'1' ||
+                   ch == L't' || ch == L'f' || ch == L'r' || ch == L'j' ||
+                   ch == L' ' || ch == L'.' || ch == L',' || ch == L':' ||
+                   ch == L';' || ch == L'\'' || ch == L'"' || ch == L'!' ||
+                   ch == L'|' || ch == L'(' || ch == L')' || ch == L'[' ||
+                   ch == L']' || ch == L'/' || ch == L'\\') {
+            w += 4.6f;
+        } else if (ch >= L'A' && ch <= L'Z') {
+            w += 9.0f;
+        } else {
+            w += 7.6f;
+        }
+    }
+    return w * scale;
+}
+
+float BrushAndFontCache::EstimateSingleLineWidthDip(
+    std::wstring_view text,
+    TextFormatRole role) noexcept {
+    return EstimateSingleLineWidthDip(text, DefaultFontSizeDipForRole(role));
+}
+
+float BrushAndFontCache::MeasureSingleLineWidthDip(
+    std::wstring_view text,
+    IDWriteTextFormat* format,
+    float max_width_dip) const noexcept {
+    if (text.empty()) {
+        return 0.0f;
+    }
+    const float fallback_size = (format != nullptr) ? format->GetFontSize() : 14.0f;
+    if (format != nullptr) {
+        const bool cacheable = (text.size() <= kMaxCachedSingleLineTextLength);
+        uint64_t cache_key = 0;
+        if (cacheable) {
+            cache_key = ComputeFnv1aHash(text.data(), text.size() * sizeof(wchar_t));
+            cache_key ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(format));
+            cache_key *= kFnv1aPrime64;
+
+            std::unique_lock lock(cache_mutex_);
+            auto it = single_line_width_cache_.find(cache_key);
+            if (it != single_line_width_cache_.end() &&
+                it->second.format.Get() == format &&
+                it->second.text == text) {
+                single_line_width_lru_.splice(
+                    single_line_width_lru_.begin(),
+                    single_line_width_lru_,
+                    it->second.lru_iterator);
+                return it->second.width_dip;
+            }
+        }
+
+        const float safe_max_w = (std::isfinite(max_width_dip) && max_width_dip >= 1.0f)
+            ? (std::max)(8192.0f, max_width_dip)
+            : 8192.0f;
+        const float safe_max_h = (std::max)(64.0f, fallback_size * 2.0f);
+        if (auto layout = CreateTextLayout(
+                text,
+                format,
+                safe_max_w,
+                safe_max_h,
+                /*enable_ellipsis_trimming=*/false)) {
+            if (format->GetWordWrapping() != DWRITE_WORD_WRAPPING_NO_WRAP) {
+                (void)layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(layout->GetMetrics(&metrics))) {
+                const float measured_w = (std::max)(
+                    0.0f,
+                    (std::max)(metrics.width, metrics.widthIncludingTrailingWhitespace));
+                if (cacheable) {
+                    try {
+                        CachedSingleLineWidthEntry entry{};
+                        entry.text.assign(text);
+                        entry.format = format;
+                        entry.width_dip = measured_w;
+
+                        std::unique_lock lock(cache_mutex_);
+                        auto existing = single_line_width_cache_.find(cache_key);
+                        if (existing != single_line_width_cache_.end()) {
+                            single_line_width_lru_.erase(existing->second.lru_iterator);
+                            single_line_width_cache_.erase(existing);
+                        }
+                        while (single_line_width_cache_.size() >= kMaxCachedSingleLineWidths &&
+                               !single_line_width_lru_.empty()) {
+                            const uint64_t oldest_key = single_line_width_lru_.back();
+                            single_line_width_lru_.pop_back();
+                            single_line_width_cache_.erase(oldest_key);
+                        }
+                        auto [inserted_it, inserted] =
+                            single_line_width_cache_.emplace(cache_key, std::move(entry));
+                        if (inserted) {
+                            try {
+                                single_line_width_lru_.push_front(cache_key);
+                                inserted_it->second.lru_iterator = single_line_width_lru_.begin();
+                            } catch (...) {
+                                single_line_width_cache_.erase(inserted_it);
+                            }
+                        }
+                    } catch (...) {
+                    }
+                }
+                return measured_w;
+            }
+        }
+    }
+    return EstimateSingleLineWidthDip(text, fallback_size);
+}
+
+float BrushAndFontCache::MeasureSingleLineWidthDip(
+    std::wstring_view text,
+    TextFormatRole role,
+    float max_width_dip) const noexcept {
+    if (text.empty()) {
+        return 0.0f;
+    }
+    if (IDWriteTextFormat* format = GetTextFormat(role)) {
+        return MeasureSingleLineWidthDip(text, format, max_width_dip);
+    }
+    return EstimateSingleLineWidthDip(text, role);
+}
+
+float BrushAndFontCache::MeasureSingleLineWidthDip(
+    const BrushAndFontCache* brushes,
+    std::wstring_view text,
+    TextFormatRole role,
+    float max_width_dip) noexcept {
+    if (text.empty()) {
+        return 0.0f;
+    }
+    if (brushes != nullptr) {
+        return brushes->MeasureSingleLineWidthDip(text, role, max_width_dip);
+    }
+    return EstimateSingleLineWidthDip(text, role);
+}
+
 ComPtr<IDWriteTextLayout> BrushAndFontCache::GetOrCreateTextLayout(
     std::wstring_view text,
     IDWriteTextFormat* format,
@@ -1158,16 +1353,22 @@ ComPtr<IDWriteTextLayout> BrushAndFontCache::GetOrCreateTextLayout(
 void BrushAndFontCache::ClearTextLayoutCache() noexcept {
     std::list<uint64_t> old_lru;
     std::unordered_map<uint64_t, CachedTextLayoutEntry> old_cache;
+    std::list<uint64_t> old_width_lru;
+    std::unordered_map<uint64_t, CachedSingleLineWidthEntry> old_width_cache;
     {
         std::unique_lock lock(cache_mutex_);
         old_lru.swap(text_layout_lru_);
         old_cache.swap(text_layout_cache_);
+        old_width_lru.swap(single_line_width_lru_);
+        old_width_cache.swap(single_line_width_cache_);
     }
 }
 
 void BrushAndFontCache::TrimTransientCaches() noexcept {
     std::list<uint64_t> old_lru;
     std::unordered_map<uint64_t, CachedTextLayoutEntry> old_layouts;
+    std::list<uint64_t> old_width_lru;
+    std::unordered_map<uint64_t, CachedSingleLineWidthEntry> old_width_cache;
     std::unordered_map<uint32_t, ComPtr<ID2D1SolidColorBrush>> old_custom_brushes;
     std::unordered_map<uint32_t, ComPtr<ID2D1SolidColorBrush>> old_prev_brushes;
     std::array<ComPtr<IDWriteTextFormat>, static_cast<size_t>(TextFormatRole::Count)> old_prev_semantic_formats{};
@@ -1177,6 +1378,8 @@ void BrushAndFontCache::TrimTransientCaches() noexcept {
         std::unique_lock lock(cache_mutex_);
         old_lru.swap(text_layout_lru_);
         old_layouts.swap(text_layout_cache_);
+        old_width_lru.swap(single_line_width_lru_);
+        old_width_cache.swap(single_line_width_cache_);
         old_custom_brushes.swap(custom_solid_brushes_);
         old_prev_brushes.swap(previous_solid_brushes_);
         old_prev_semantic_formats.swap(previous_semantic_formats_);

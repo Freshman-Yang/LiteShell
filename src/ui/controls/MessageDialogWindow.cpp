@@ -933,22 +933,11 @@ private:
 
         std::vector<float> min_needed_widths(n, kButtonMinWidthMultiDip);
         for (size_t i = 0; i < n; ++i) {
-            float label_w = 48.0f;
-            if (services_.brush_cache != nullptr) {
-                const bool is_strong = (req_.buttons[i].style != MessageDialogButtonStyle::Secondary);
-                auto measure_layout = services_.brush_cache->CreateTextLayout(
-                    req_.buttons[i].label,
-                    is_strong ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body,
-                    240.0f,
-                    kButtonHeightDip,
-                    /*enable_ellipsis_trimming=*/false);
-                if (measure_layout) {
-                    DWRITE_TEXT_METRICS m{};
-                    if (SUCCEEDED(measure_layout->GetMetrics(&m))) {
-                        label_w = std::ceil(m.widthIncludingTrailingWhitespace);
-                    }
-                }
-            }
+            const bool is_strong = (req_.buttons[i].style != MessageDialogButtonStyle::Secondary);
+            const core::TextFormatRole label_role =
+                is_strong ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body;
+            const float label_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+                services_.brush_cache, req_.buttons[i].label, label_role, 240.0f));
             const float floor_w = (n == 1) ? kButtonMinWidthSingleDip : kButtonMinWidthMultiDip;
             min_needed_widths[i] = (std::max)(floor_w, label_w + kButtonPadXDip * 2.0f);
         }

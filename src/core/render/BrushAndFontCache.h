@@ -391,6 +391,36 @@ public:
         float max_height_dip,
         bool enable_ellipsis_trimming = true) const;
 
+    // Estimates single-line text width (in DIPs) when DirectWrite is unavailable.
+    [[nodiscard]] static float EstimateSingleLineWidthDip(
+        std::wstring_view text,
+        float font_size_dip = 14.0f) noexcept;
+
+    [[nodiscard]] static float EstimateSingleLineWidthDip(
+        std::wstring_view text,
+        TextFormatRole role) noexcept;
+
+    // Measures exact single-line text width (in DIPs) using a NO_WRAP DirectWrite layout.
+    // Results are memoized in a lightweight width-only LRU (never holds IDWriteTextLayout
+    // or pollutes the draw layout cache), making hot-path paint calls cheap. Automatically
+    // falls back to EstimateSingleLineWidthDip if DirectWrite is unavailable.
+    [[nodiscard]] float MeasureSingleLineWidthDip(
+        std::wstring_view text,
+        IDWriteTextFormat* format,
+        float max_width_dip = 8192.0f) const noexcept;
+
+    [[nodiscard]] float MeasureSingleLineWidthDip(
+        std::wstring_view text,
+        TextFormatRole role,
+        float max_width_dip = 8192.0f) const noexcept;
+
+    // Null-safe convenience overload for layout code where BrushAndFontCache may be absent.
+    [[nodiscard]] static float MeasureSingleLineWidthDip(
+        const BrushAndFontCache* brushes,
+        std::wstring_view text,
+        TextFormatRole role,
+        float max_width_dip = 8192.0f) noexcept;
+
     // Retrieves or creates a cached read-only DirectWrite text layout (LRU-bounded).
     // Callers must NOT mutate the returned IDWriteTextLayout (use CreateTextLayout if mutating ranges/alignment).
     [[nodiscard]] Microsoft::WRL::ComPtr<IDWriteTextLayout> GetOrCreateTextLayout(
@@ -554,6 +584,17 @@ private:
     };
     std::list<uint64_t> text_layout_lru_;
     std::unordered_map<uint64_t, CachedTextLayoutEntry> text_layout_cache_;
+
+    inline static constexpr size_t kMaxCachedSingleLineWidths = 256;
+    inline static constexpr size_t kMaxCachedSingleLineTextLength = 256;
+    struct CachedSingleLineWidthEntry {
+        std::wstring text;
+        Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
+        float width_dip{0.0f};
+        std::list<uint64_t>::iterator lru_iterator;
+    };
+    mutable std::list<uint64_t> single_line_width_lru_;
+    mutable std::unordered_map<uint64_t, CachedSingleLineWidthEntry> single_line_width_cache_;
 
     [[nodiscard]] Microsoft::WRL::ComPtr<ID2D1StrokeStyle> GetOrCreateRoundStrokeStyle();
     bool TryDrawCustomVectorGlyph(

@@ -50,48 +50,6 @@ thread_local TaskbarContextMenus* g_hooked_taskbar_menu = nullptr;
     return std::wstring(TrZhEn(zh, en));
 }
 
-[[nodiscard]] float EstimateMenuLabelWidthDip(std::wstring_view text) noexcept {
-    float w = 0.0f;
-    for (const wchar_t ch : text) {
-        if (ch >= 0x2E80) {
-            w += 14.0f;
-        } else if (ch == L'W' || ch == L'M' || ch == L'w' || ch == L'm') {
-            w += 11.5f;
-        } else if (ch == L'i' || ch == L'l' || ch == L'I' || ch == L'1' ||
-                   ch == L't' || ch == L'f' || ch == L'r' || ch == L'j' ||
-                   ch == L' ' || ch == L'.' || ch == L',' || ch == L'(' || ch == L')') {
-            w += 4.8f;
-        } else if (ch >= L'A' && ch <= L'Z') {
-            w += 9.2f;
-        } else {
-            w += 7.6f;
-        }
-    }
-    return std::ceil(w);
-}
-
-[[nodiscard]] float MeasureMenuLabelWidthDip(
-    core::BrushAndFontCache* brushes,
-    std::wstring_view text) noexcept {
-    if (text.empty()) {
-        return 0.0f;
-    }
-    if (brushes != nullptr) {
-        if (auto layout = brushes->CreateTextLayout(
-                text,
-                core::TextFormatRole::Body,
-                600.0f,
-                TaskbarContextMenus::kItemHeightDip,
-                false)) {
-            DWRITE_TEXT_METRICS metrics{};
-            if (SUCCEEDED(layout->GetMetrics(&metrics))) {
-                return std::ceil(metrics.widthIncludingTrailingWhitespace);
-            }
-        }
-    }
-    return EstimateMenuLabelWidthDip(text);
-}
-
 [[nodiscard]] bool EndsWithCaseInsensitiveMenu(
     std::wstring_view str,
     std::wstring_view suffix) noexcept {
@@ -606,7 +564,8 @@ public:
             if (item.is_separator) {
                 continue;
             }
-            const float label_w = MeasureMenuLabelWidthDip(widget_host_.GetBrushes(), item.label);
+            const float label_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+                widget_host_.GetBrushes(), item.label, core::TextFormatRole::Body, 600.0f));
             const float row_needed = kOuterPaddingDip * 2.0f + 34.0f + label_w + 12.0f;
             sub_width_dip = (std::max)(sub_width_dip, row_needed);
         }
@@ -2393,7 +2352,8 @@ void TaskbarContextMenus::LayoutItemsAndPositionWindow(
         if (item.is_separator) {
             continue;
         }
-        const float label_w = MeasureMenuLabelWidthDip(ctx_.brushFontCache, item.label);
+        const float label_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+            ctx_.brushFontCache, item.label, core::TextFormatRole::Body, 600.0f));
         const float right_reserve = !item.submenu_items.empty()
                                         ? 28.0f
                                         : (item.shortcut_hint.empty() ? 10.0f : 52.0f);

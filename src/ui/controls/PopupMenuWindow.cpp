@@ -1202,45 +1202,6 @@ float PopupMenuWindow::MeasureIdealMenuWidthDip(
     uint32_t /*dpi*/,
     float min_w_dip,
     float max_w_dip) const {
-    auto estimate_text_width_dip = [](std::wstring_view text, float scale) noexcept -> float {
-        float w = 0.0f;
-        for (const wchar_t ch : text) {
-            if (ch >= 0x2E80) {
-                w += 14.0f * scale;
-            } else if (ch == L'W' || ch == L'M' || ch == L'w' || ch == L'm') {
-                w += 11.5f * scale;
-            } else if (ch == L'i' || ch == L'l' || ch == L'I' || ch == L'1' ||
-                       ch == L't' || ch == L'f' || ch == L'r' || ch == L'j' ||
-                       ch == L' ' || ch == L'.' || ch == L',' || ch == L'(' || ch == L')') {
-                w += 4.8f * scale;
-            } else if (ch >= L'A' && ch <= L'Z') {
-                w += 9.2f * scale;
-            } else {
-                w += 7.6f * scale;
-            }
-        }
-        return std::ceil(w);
-    };
-
-    auto measure_text_width_dip = [this, &estimate_text_width_dip](
-                                      std::wstring_view text,
-                                      core::TextFormatRole role,
-                                      float fallback_scale) noexcept -> float {
-        if (text.empty()) {
-            return 0.0f;
-        }
-        if (services_.brush_cache != nullptr) {
-            if (auto layout = services_.brush_cache->GetOrCreateTextLayout(
-                    text, role, 600.0f, kItemHeightDip, false)) {
-                DWRITE_TEXT_METRICS tm{};
-                if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                    return std::ceil((std::max)(tm.width, tm.widthIncludingTrailingWhitespace));
-                }
-            }
-        }
-        return estimate_text_width_dip(text, fallback_scale);
-    };
-
     float max_row_w = min_w_dip;
     for (const auto& slot : slots_) {
         if (slot.data.is_separator) {
@@ -1248,14 +1209,18 @@ float PopupMenuWindow::MeasureIdealMenuWidthDip(
         }
         const core::TextFormatRole label_role =
             slot.data.is_default ? core::TextFormatRole::BodyStrong : core::TextFormatRole::Body;
-        const float label_w = measure_text_width_dip(slot.data.label, label_role, 1.0f);
+        const float label_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+            services_.brush_cache, slot.data.label, label_role, 600.0f));
 
         float trailing_w = 14.0f;
         if (slot.data.HasSubmenu()) {
             trailing_w = 10.0f + 28.0f;
         } else if (!slot.data.shortcut_hint.empty()) {
-            const float hint_w = measure_text_width_dip(
-                slot.data.shortcut_hint, core::TextFormatRole::Caption, 12.0f / 14.0f);
+            const float hint_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+                services_.brush_cache,
+                slot.data.shortcut_hint,
+                core::TextFormatRole::Caption,
+                600.0f));
             trailing_w = 14.0f + (hint_w + 22.0f);
         }
 

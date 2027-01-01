@@ -318,7 +318,6 @@ void StatusAreaStripView::Initialize(
         show_touch_keyboard_button_ = false;
     }
 
-    RecomputeClockWidthDip();
     (void)RefreshClockText(false);
     RecalculateSlotRects();
 }
@@ -1476,11 +1475,6 @@ StatusAreaStripView::ClockRefreshResult StatusAreaStripView::RefreshClockText(
         return res;
     }
 
-    const bool lang_or_format_changed =
-        (cached_clock_lang_ != cur_lang) ||
-        (cached_date_format_ != clock_date_format_) ||
-        (cached_date_pad_zero_ != clock_date_pad_zero_);
-
     res.minute_changed = minute_key_changed;
 
     cached_year_ = st.wYear;
@@ -1519,22 +1513,27 @@ StatusAreaStripView::ClockRefreshResult StatusAreaStripView::RefreshClockText(
         }
         full_clock_tooltip_ = FormatClockTooltip(st, cur_lang);
 
-        if (lang_or_format_changed) {
-            const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
-            const float prev_pref_w = GetPreferredWidthDip();
-            RecomputeClockWidthDip();
-            if (std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
-                std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) {
-                RecalculateSlotRects();
-                res.width_changed = true;
-                if (notify_width_change && preferred_width_changed_cb_) {
-                    preferred_width_changed_cb_();
-                }
-            }
+        if (RefreshClockMetrics(notify_width_change)) {
+            res.width_changed = true;
         }
     }
 
     return res;
+}
+
+bool StatusAreaStripView::RefreshClockMetrics(bool notify_width_change) noexcept {
+    const float prev_base_w = GetBaseWidthWithoutPinnedTrayDip();
+    const float prev_pref_w = GetPreferredWidthDip();
+    RecomputeClockWidthDip();
+    if (std::abs(GetBaseWidthWithoutPinnedTrayDip() - prev_base_w) > 0.5f ||
+        std::abs(GetPreferredWidthDip() - prev_pref_w) > 0.5f) {
+        RecalculateSlotRects();
+        if (notify_width_change && preferred_width_changed_cb_) {
+            preferred_width_changed_cb_();
+        }
+        return true;
+    }
+    return false;
 }
 
 void StatusAreaStripView::InvalidateClockRect() noexcept {
@@ -1642,8 +1641,8 @@ bool StatusAreaStripView::TickTimers(float delta_ms) {
         }
     }
 
-    const auto clock_res = RefreshClockText();
-    if (clock_res.text_changed) {
+    const auto clock_res = RefreshClockText(true);
+    if (clock_res.text_changed || clock_res.width_changed) {
         if (clock_res.width_changed) {
             Invalidate();
         } else {
@@ -2346,10 +2345,7 @@ void StatusAreaStripView::RecomputeClockWidthDip() noexcept {
         return;
     }
 
-    auto measure_width = [this, clock_fmt](std::wstring_view sample, bool with_colons) -> float {
-        if (sample.empty()) {
-            return 0.0f;
-        }
+    auto measure_colon_time_width = [this, clock_fmt](std::wstring_view sample) -> float {
         auto layout = ctx_.brushFontCache->CreateTextLayout(
             sample,
             clock_fmt,
@@ -2359,9 +2355,7 @@ void StatusAreaStripView::RecomputeClockWidthDip() noexcept {
         if (!layout) {
             return 0.0f;
         }
-        if (with_colons) {
-            ApplyClockColonSpacing(layout.Get(), sample, 0.35f);
-        }
+        ApplyClockColonSpacing(layout.Get(), sample, 0.35f);
         DWRITE_TEXT_METRICS metrics{};
         if (FAILED(layout->GetMetrics(&metrics))) {
             return 0.0f;
@@ -2371,22 +2365,24 @@ void StatusAreaStripView::RecomputeClockWidthDip() noexcept {
 
     // Anchor the two-digit seconds slot to the widest proportional two-digit pair ("88")
     // so ticking seconds never push HH:mm: left or right.
-    const float raw_sec_w = measure_width(L"88", false);
+    const float raw_sec_w = ctx_.brushFontCache->MeasureSingleLineWidthDip(L"88", clock_fmt, 240.0f);
     seconds_slot_width_dip_ = (raw_sec_w > 1.0f) ? (std::ceil(raw_sec_w) + 0.5f) : 15.0f;
 
     const float time_w = show_clock_seconds_
-        ? (measure_width(L"88:88:", true) + seconds_slot_width_dip_)
-        : measure_width(L"88:88", true);
+        ? (measure_colon_time_width(L"88:88:") + seconds_slot_width_dip_)
+        : measure_colon_time_width(L"88:88");
 
-    SYSTEMTIME wide_date_st{};
-    wide_date_st.wYear = 2028;
-    wide_date_st.wMonth = 12;
-    wide_date_st.wDay = 28;
-    wide_date_st.wDayOfWeek = 3; // Wed / 周三
-    const Language cur_lang = I18n::GetLanguage();
-    const std::wstring wide_date_sample =
-        FormatClockDate(wide_date_st, clock_date_format_, clock_date_pad_zero_, cur_lang);
-    const float date_w = measure_width(wide_date_sample, false);
+    std::wstring date_sample = date_text_;
+    if (date_sample.empty()) {
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+        date_sample = FormatClockDate(
+            st,
+            clock_date_format_,
+            clock_date_pad_zero_,
+            I18n::GetLanguage());
+    }
+    const float date_w = ctx_.brushFontCache->MeasureSingleLineWidthDip(date_sample, clock_fmt, 240.0f);
 
     const float content_w = (std::max)(time_w, date_w);
     if (content_w <= 0.5f) {

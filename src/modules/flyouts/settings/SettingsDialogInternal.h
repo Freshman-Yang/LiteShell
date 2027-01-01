@@ -672,7 +672,6 @@ private:
     [[nodiscard]] static std::vector<NavTab> GetVisibleNavTabs();
     [[nodiscard]] float EstimateTextWidthDip(
         std::wstring_view text,
-        float per_ascii_dip = 7.2f,
         core::TextFormatRole role = core::TextFormatRole::Caption) const noexcept;
     [[nodiscard]] float ComputeSidebarWidthDip() const noexcept;
     struct PowerGridMetrics {

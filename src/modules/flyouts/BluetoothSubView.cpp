@@ -2505,23 +2505,12 @@ std::wstring BluetoothSubView::GetTooltipTextAt(PointF local_pos_dip) const {
         if (!hdr_status.empty()) {
             const RectF st_rc = GetHeaderStatusRectLocal();
             if (st_rc.Contains(local_pos_dip)) {
-                bool truncated = false;
-                if (const WidgetHost* host = GetHost(); host != nullptr && host->GetBrushes() != nullptr) {
-                    if (auto tl = host->GetBrushes()->CreateTextLayout(
-                            hdr_status,
-                            TextFormatRole::Caption,
-                            4096.0f,
-                            kHeaderHeightDip,
-                            false)) {
-                        DWRITE_TEXT_METRICS tm{};
-                        if (SUCCEEDED(tl->GetMetrics(&tm))) {
-                            truncated = (tm.widthIncludingTrailingWhitespace > st_rc.Width() - 1.5f);
-                        }
-                    }
-                } else {
-                    truncated = (static_cast<float>(hdr_status.size()) * 7.5f > st_rc.Width());
-                }
-                if (truncated) {
+                const WidgetHost* host = GetHost();
+                const core::BrushAndFontCache* brushes =
+                    (host != nullptr) ? host->GetBrushes() : nullptr;
+                const float status_w = core::BrushAndFontCache::MeasureSingleLineWidthDip(
+                    brushes, hdr_status, TextFormatRole::Caption, 4096.0f);
+                if (status_w > st_rc.Width() - 1.5f) {
                     return hdr_status;
                 }
             }

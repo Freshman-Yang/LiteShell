@@ -130,7 +130,7 @@ public:
     inline static constexpr float kSystemPillIconGapDip = 7.0f;
     inline static constexpr float kCompactSystemPillIconGapDip = 8.0f;
     inline static constexpr float kClockWidthPrimaryDip = 74.0f;
-    inline static constexpr float kClockMinWidthFullDip = 52.0f;
+    inline static constexpr float kClockMinWidthFullDip = 44.0f;
     inline static constexpr float kClockMaxWidthFullDip = 116.0f;
     inline static constexpr float kClockHorizontalPadDip = 12.0f;
     inline static constexpr float kClockWidthCompactDip = 44.0f;
@@ -330,6 +330,7 @@ public:
     void SetShowTouchKeyboardButton(bool show) noexcept;
     bool RefreshBatteryState() noexcept;
     ClockRefreshResult RefreshClockText(bool notify_width_change = false) noexcept;
+    bool RefreshClockMetrics(bool notify_width_change = false) noexcept;
 
     // Testable snapshot overrides & rich hover summary formatters
     void SetSnapshotsForTesting(

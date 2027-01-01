@@ -2553,24 +2553,8 @@ void AddressBreadcrumbBar::Arrange(const RectF& final_rect_dip) {
 
     auto measure_action_btn_w = [&](const std::shared_ptr<ui::ButtonControl>& btn) -> float {
         const std::wstring& text = btn->GetText();
-        float text_w = 0.0f;
-        if (brushes != nullptr && !text.empty()) {
-            auto layout = brushes->GetOrCreateTextLayout(
-                text,
-                btn->GetTextFormatRole(),
-                600.0f,
-                kInnerControlHeightDip,
-                false);
-            if (layout) {
-                DWRITE_TEXT_METRICS tm{};
-                if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                    text_w = std::ceil(tm.widthIncludingTrailingWhitespace);
-                }
-            }
-        }
-        if (text_w <= 1.0f && !text.empty()) {
-            text_w = static_cast<float>(DirectoryEnumerator::ComputeVisualLengthWeight(text)) * 8.0f + 6.0f;
-        }
+        const float text_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+            brushes, text, btn->GetTextFormatRole(), 600.0f));
         constexpr float kActionIconDip = 13.5f;
         return btn->GetPadding().Horizontal() + kActionIconDip + btn->GetIconTextGap() + text_w + 4.0f;
     };
@@ -2715,26 +2699,8 @@ void AddressBreadcrumbBar::RebuildSegmentLayout(BrushAndFontCache* brushes) {
     const size_t n = segments_.size();
     std::vector<float> cap_widths(n, 28.0f);
     for (size_t i = 0; i < n; ++i) {
-        float text_w = 0.0f;
-        if (brushes != nullptr) {
-            auto layout = brushes->GetOrCreateTextLayout(
-                segments_[i].label,
-                TextFormatRole::Body,
-                400.0f,
-                (std::max)(1.0f, pill_h),
-                false);
-            if (layout) {
-                DWRITE_TEXT_METRICS tm{};
-                if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                    text_w = tm.widthIncludingTrailingWhitespace;
-                }
-            }
-        }
-        if (text_w <= 1.0f) {
-            text_w = static_cast<float>(
-                         DirectoryEnumerator::ComputeVisualLengthWeight(segments_[i].label)) *
-                     7.2f;
-        }
+        const float text_w = core::BrushAndFontCache::MeasureSingleLineWidthDip(
+            brushes, segments_[i].label, TextFormatRole::Body, 400.0f);
         cap_widths[i] = std::clamp(text_w + 16.0f, 28.0f, 210.0f);
     }
 

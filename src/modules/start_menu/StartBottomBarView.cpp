@@ -318,24 +318,19 @@ RectF StartBottomBarView::GetUserCardRectLocal() const noexcept {
         cached_measured_typography_gen_ == typography_gen &&
         cached_measured_name_ == user_profile_.display_name) {
         text_w_dip = cached_name_width_dip_;
-    } else if (brushes != nullptr) {
-        if (auto layout = brushes->CreateTextLayout(
-                user_profile_.display_name,
-                TextFormatRole::Body,
-                1024.0f,
-                card_h,
-                false)) {
-            DWRITE_TEXT_METRICS metrics{};
-            if (SUCCEEDED(layout->GetMetrics(&metrics))) {
-                text_w_dip = std::ceil((std::max)(0.0f, metrics.widthIncludingTrailingWhitespace));
-                cached_measured_name_ = user_profile_.display_name;
-                cached_measured_dpi_ = dpi;
-                cached_measured_typography_gen_ = typography_gen;
-                cached_name_width_dip_ = text_w_dip;
-            }
-        }
+    } else if (brushes != nullptr && brushes->GetTextFormat(TextFormatRole::Body) != nullptr) {
+        text_w_dip = std::ceil(brushes->MeasureSingleLineWidthDip(
+            user_profile_.display_name,
+            TextFormatRole::Body,
+            1024.0f));
+        cached_measured_name_ = user_profile_.display_name;
+        cached_measured_dpi_ = dpi;
+        cached_measured_typography_gen_ = typography_gen;
+        cached_name_width_dip_ = text_w_dip;
     } else {
-        text_w_dip = static_cast<float>(user_profile_.display_name.size()) * 8.0f;
+        text_w_dip = std::ceil(core::BrushAndFontCache::EstimateSingleLineWidthDip(
+            user_profile_.display_name,
+            TextFormatRole::Body));
     }
 
     const float content_w = hide_user_avatar_

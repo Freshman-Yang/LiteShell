@@ -374,19 +374,9 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
                     : ZhUiStr(std::format(L"剩余 {} 分钟", snapshot_.remaining_minutes));
             }
 
-            float badge_w = is_en ? 72.0f : 78.0f;
-            auto rem_layout = ctx.brushes->GetOrCreateTextLayout(
-                rem_text,
-                TextFormatRole::Caption,
-                120.0f,
-                20.0f,
-                false);
-            if (rem_layout) {
-                DWRITE_TEXT_METRICS tm{};
-                if (SUCCEEDED(rem_layout->GetMetrics(&tm))) {
-                    badge_w = std::clamp(tm.widthIncludingTrailingWhitespace + 14.0f, 52.0f, 116.0f);
-                }
-            }
+            const float rem_w = ctx.brushes->MeasureSingleLineWidthDip(
+                rem_text, TextFormatRole::Caption, 120.0f);
+            const float badge_w = std::clamp(rem_w + 14.0f, 52.0f, 116.0f);
 
             const RectF badge_rc = RectF::FromXYWH(
                 right_limit - badge_w,

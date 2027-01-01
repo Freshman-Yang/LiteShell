@@ -519,35 +519,9 @@ float MiniOsdOverlayWindow::ComputeDesiredPillWidthDip() const noexcept {
     // Matches Mode B layout: 16 DIP left + 20 DIP icon + 6 DIP gap + text + 16 DIP right + 2 DIP slack
     constexpr float kToastChromeWidthDip = 60.0f;
     const float max_text_w = (std::max)(60.0f, kToastMaxWidthDip - kToastChromeWidthDip);
-
-    if (ctx_.brushFontCache != nullptr && !message_text_.empty()) {
-        if (auto layout = ctx_.brushFontCache->CreateTextLayout(
-                message_text_, TextFormatRole::Body, max_text_w, kPillHeightDip, true)) {
-            DWRITE_TEXT_METRICS metrics{};
-            if (SUCCEEDED(layout->GetMetrics(&metrics))) {
-                const float text_w = std::ceil(metrics.widthIncludingTrailingWhitespace);
-                return std::clamp(text_w + kToastChromeWidthDip, kToastMinWidthDip, kToastMaxWidthDip);
-            }
-        }
-    }
-
-    float est_w = 0.0f;
-    for (const wchar_t ch : message_text_) {
-        if (ch >= 0x2E80) {
-            est_w += 14.0f;
-        } else if (ch == L'W' || ch == L'M' || ch == L'w' || ch == L'm') {
-            est_w += 11.5f;
-        } else if (ch == L'i' || ch == L'l' || ch == L'I' || ch == L'1' ||
-                   ch == L't' || ch == L'f' || ch == L'r' || ch == L'j' ||
-                   ch == L' ' || ch == L'.' || ch == L',' || ch == L'(' || ch == L')') {
-            est_w += 4.8f;
-        } else if (ch >= L'A' && ch <= L'Z') {
-            est_w += 9.2f;
-        } else {
-            est_w += 7.6f;
-        }
-    }
-    return std::clamp(std::ceil(est_w) + kToastChromeWidthDip, kToastMinWidthDip, kToastMaxWidthDip);
+    const float text_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+        ctx_.brushFontCache, message_text_, TextFormatRole::Body, max_text_w));
+    return std::clamp(text_w + kToastChromeWidthDip, kToastMinWidthDip, kToastMaxWidthDip);
 }
 
 HMONITOR MiniOsdOverlayWindow::ResolveActiveMonitor() const noexcept {

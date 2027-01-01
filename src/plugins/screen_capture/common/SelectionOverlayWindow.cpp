@@ -246,16 +246,8 @@ struct SelectionOverlayWindow::Impl {
             if (text.empty() || ctx.brushFontCache == nullptr || !label_format) {
                 return 0.0f;
             }
-            auto layout = ctx.brushFontCache->CreateTextLayout(
-                text, label_format.Get(), 4096.0f, 256.0f, false);
-            if (!layout) {
-                return 0.0f;
-            }
-            DWRITE_TEXT_METRICS metrics{};
-            if (FAILED(layout->GetMetrics(&metrics))) {
-                return 0.0f;
-            }
-            return std::ceil(metrics.widthIncludingTrailingWhitespace);
+            return std::ceil(ctx.brushFontCache->MeasureSingleLineWidthDip(
+                text, label_format.Get(), 4096.0f));
         };
 
         const float pad_x = std::round(6.0f * ui_scale);

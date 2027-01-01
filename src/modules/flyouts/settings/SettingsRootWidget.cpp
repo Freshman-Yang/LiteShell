@@ -792,22 +792,14 @@ bool SettingsDialogWindow::SettingsRootWidget::IsTextTruncatedDip(
     if (text.empty() || avail_w_dip <= 1.0f) {
         return false;
     }
+    (void)avail_h_dip;
     const ui::WidgetHost* host = GetHost();
-    core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
+    const core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
     if (brushes == nullptr && owner_ != nullptr) {
         brushes = owner_->ctx_.brushFontCache;
     }
-    if (brushes != nullptr) {
-        if (auto tl = brushes->CreateTextLayout(
-                text, role, 8192.0f, (std::max)(16.0f, avail_h_dip), false)) {
-            tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            DWRITE_TEXT_METRICS tm{};
-            if (SUCCEEDED(tl->GetMetrics(&tm))) {
-                return tm.widthIncludingTrailingWhitespace > (avail_w_dip - 1.0f);
-            }
-        }
-    }
-    return EstimateTextWidthDip(text, 7.2f, role) > (avail_w_dip - 1.0f);
+    return core::BrushAndFontCache::MeasureSingleLineWidthDip(brushes, text, role) >
+           (avail_w_dip - 1.0f);
 }
 
 float SettingsDialogWindow::SettingsRootWidget::ComputeInlineButtonTextAvailWidthDip(
@@ -1130,7 +1122,7 @@ std::wstring SettingsDialogWindow::SettingsRootWidget::GetTooltipTextAt(PointF l
         }
         if (!row.right_meta_text.empty()) {
             right_ctrl_left -=
-                EstimateTextWidthDip(row.right_meta_text, 7.2f, core::TextFormatRole::Body) +
+                EstimateTextWidthDip(row.right_meta_text, core::TextFormatRole::Body) +
                 14.0f;
         }
 
@@ -1167,22 +1159,8 @@ std::wstring SettingsDialogWindow::SettingsRootWidget::GetTooltipTextAt(PointF l
         bool show_badge = false;
         float badge_w = 0.0f;
         if (!row.badge_text.empty()) {
-            float measured_badge_text_w =
-                EstimateTextWidthDip(row.badge_text, 6.8f, core::TextFormatRole::Caption);
-            const ui::WidgetHost* host = GetHost();
-            core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
-            if (brushes == nullptr && owner_ != nullptr) {
-                brushes = owner_->ctx_.brushFontCache;
-            }
-            if (brushes != nullptr) {
-                if (auto mlayout = brushes->CreateTextLayout(
-                        row.badge_text, core::TextFormatRole::Caption, 400.0f, kBadgeHeightDip, false)) {
-                    DWRITE_TEXT_METRICS btm{};
-                    if (SUCCEEDED(mlayout->GetMetrics(&btm))) {
-                        measured_badge_text_w = std::ceil(btm.widthIncludingTrailingWhitespace);
-                    }
-                }
-            }
+            const float measured_badge_text_w =
+                EstimateTextWidthDip(row.badge_text, core::TextFormatRole::Caption);
             const float desired_badge_w = (std::max)(34.0f, measured_badge_text_w + kBadgePadXDip * 2.0f);
             const float max_badge_w = avail_text_w - kMinTitleWithBadgeDip - kBadgeGapDip;
             if (max_badge_w >= 34.0f) {
@@ -1208,24 +1186,8 @@ std::wstring SettingsDialogWindow::SettingsRootWidget::GetTooltipTextAt(PointF l
         }
 
         if (show_badge) {
-            float title_used_w = (std::min)(
-                title_max_w, EstimateTextWidthDip(row.title, 7.2f, core::TextFormatRole::Body));
-            const ui::WidgetHost* host = GetHost();
-            core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
-            if (brushes == nullptr && owner_ != nullptr) {
-                brushes = owner_->ctx_.brushFontCache;
-            }
-            if (brushes != nullptr) {
-                if (auto tlayout = brushes->CreateTextLayout(
-                        row.title, core::TextFormatRole::Body, title_max_w, title_h, true)) {
-                    tlayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                    DWRITE_TEXT_METRICS tm{};
-                    if (SUCCEEDED(tlayout->GetMetrics(&tm))) {
-                        title_used_w =
-                            (std::min)(title_max_w, std::ceil(tm.widthIncludingTrailingWhitespace));
-                    }
-                }
-            }
+            const float title_used_w = (std::min)(
+                title_max_w, EstimateTextWidthDip(row.title, core::TextFormatRole::Body));
             const float bx = text_x + title_used_w + kBadgeGapDip;
             const float clamped_bw = (std::min)(badge_w, right_ctrl_left - bx);
             const float badge_y = has_subtitle
@@ -2280,22 +2242,13 @@ std::vector<SettingsDialogWindow::NavTab> SettingsDialogWindow::SettingsRootWidg
 
 float SettingsDialogWindow::SettingsRootWidget::EstimateTextWidthDip(
     std::wstring_view text,
-    float per_ascii_dip,
     core::TextFormatRole role) const noexcept {
-    if (owner_ && owner_->ctx_.brushFontCache) {
-        if (auto layout = owner_->ctx_.brushFontCache->CreateTextLayout(
-                text, role, 600.0f, 32.0f, false)) {
-            DWRITE_TEXT_METRICS tm{};
-            if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                return std::ceil(tm.widthIncludingTrailingWhitespace);
-            }
-        }
+    const ui::WidgetHost* host = GetHost();
+    const core::BrushAndFontCache* brushes = (host != nullptr) ? host->GetBrushes() : nullptr;
+    if (brushes == nullptr && owner_ != nullptr) {
+        brushes = owner_->ctx_.brushFontCache;
     }
-    float w = 0.0f;
-    for (wchar_t ch : text) {
-        w += (ch >= 0x80) ? (per_ascii_dip * 1.85f) : per_ascii_dip;
-    }
-    return w;
+    return std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(brushes, text, role));
 }
 
 float SettingsDialogWindow::SettingsRootWidget::ComputeSidebarWidthDip() const noexcept {
@@ -2306,7 +2259,7 @@ float SettingsDialogWindow::SettingsRootWidget::ComputeSidebarWidthDip() const n
         const std::wstring_view label = TrZhEn(tab.zh, tab.en);
         max_label_w = (std::max)(
             max_label_w,
-            EstimateTextWidthDip(label, 8.0f, core::TextFormatRole::BodyStrong));
+            EstimateTextWidthDip(label, core::TextFormatRole::BodyStrong));
     }
     const float computed = kNavHorzInsetDip * 2.0f + 38.0f + max_label_w + 14.0f;
     return std::clamp(computed, kMinSidebarWidthDip, kMaxSidebarWidthDip);
@@ -2324,7 +2277,7 @@ SettingsDialogWindow::SettingsRootWidget::PowerGridMetrics SettingsDialogWindow:
 float SettingsDialogWindow::SettingsRootWidget::ComputeInlineButtonWidthDip(const InlineActionBtn& btn) const noexcept {
     float w = 0.0f;
     if (btn.has_color_preview) {
-        const float text_w = EstimateTextWidthDip(btn.label, 7.6f, core::TextFormatRole::Monospace);
+        const float text_w = EstimateTextWidthDip(btn.label, core::TextFormatRole::Monospace);
         w = (std::max)(104.0f, 10.0f + 14.0f + 8.0f + text_w + 12.0f);
     } else if (btn.label.empty()) {
         w = 32.0f;
@@ -5729,15 +5682,9 @@ void SettingsDialogWindow::SettingsRootWidget::PaintContentViewport(
         bool show_badge = false;
         float badge_w = 0.0f;
         if (!row.badge_text.empty()) {
-            float measured_badge_text_w =
-                EstimateTextWidthDip(row.badge_text, 6.8f, core::TextFormatRole::Caption);
-            if (auto mlayout = ctx.brushes->GetOrCreateTextLayout(
-                    row.badge_text, core::TextFormatRole::Caption, 400.0f, kBadgeHeightDip, false)) {
-                DWRITE_TEXT_METRICS btm{};
-                if (SUCCEEDED(mlayout->GetMetrics(&btm))) {
-                    measured_badge_text_w = std::ceil(btm.widthIncludingTrailingWhitespace);
-                }
-            }
+            const float measured_badge_text_w = std::ceil(
+                ctx.brushes->MeasureSingleLineWidthDip(
+                    row.badge_text, core::TextFormatRole::Caption, 400.0f));
             const float desired_badge_w = (std::max)(34.0f, measured_badge_text_w + kBadgePadXDip * 2.0f);
             const float max_badge_w = avail_text_w - kMinTitleWithBadgeDip - kBadgeGapDip;
             if (max_badge_w >= 34.0f) {

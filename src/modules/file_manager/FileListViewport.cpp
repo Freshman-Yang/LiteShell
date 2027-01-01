@@ -2102,19 +2102,9 @@ void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
     if (col_kind == FileListDetailsColumnKind::CloudStatus) {
         float status_w = 58.0f;
         if (brush_cache_ != nullptr) {
-            if (auto hdr_layout = brush_cache_->CreateTextLayout(
-                    Tr(StringId::FileMgrColStatus),
-                    TextFormatRole::BodyStrong,
-                    4096.0f,
-                    kDetailsHeaderHeightDip,
-                    false)) {
-                DWRITE_TEXT_METRICS hdr_tm{};
-                if (SUCCEEDED(hdr_layout->GetMetrics(&hdr_tm))) {
-                    status_w = (std::max)(
-                        status_w,
-                        std::ceil(hdr_tm.widthIncludingTrailingWhitespace) + 28.0f);
-                }
-            }
+            const float hdr_w = std::ceil(brush_cache_->MeasureSingleLineWidthDip(
+                Tr(StringId::FileMgrColStatus), TextFormatRole::BodyStrong, 4096.0f));
+            status_w = (std::max)(status_w, hdr_w + 28.0f);
         }
         SetColumnWidthByIndex(column_index, status_w);
         return;
@@ -2188,19 +2178,11 @@ void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
     //   2. Currently visible viewport rows + Top-32 visual-weight candidates (< 0.3ms on 100K items)
     float max_text_width_dip = 48.0f;
     if (brush_cache_ != nullptr) {
-        if (auto hdr_layout = brush_cache_->CreateTextLayout(
-                Tr(GetColumnHeaderTitleId(col_kind, use_date_added)),
-                TextFormatRole::BodyStrong,
-                4096.0f,
-                kDetailsHeaderHeightDip,
-                false)) {
-            DWRITE_TEXT_METRICS hdr_tm{};
-            if (SUCCEEDED(hdr_layout->GetMetrics(&hdr_tm))) {
-                max_text_width_dip = (std::max)(
-                    max_text_width_dip,
-                    std::ceil(hdr_tm.widthIncludingTrailingWhitespace) + 20.0f);
-            }
-        }
+        const float hdr_w = std::ceil(brush_cache_->MeasureSingleLineWidthDip(
+            Tr(GetColumnHeaderTitleId(col_kind, use_date_added)),
+            TextFormatRole::BodyStrong,
+            4096.0f));
+        max_text_width_dip = (std::max)(max_text_width_dip, hdr_w + 20.0f);
     }
 
     const TextFormatRole cell_role =
@@ -2211,23 +2193,8 @@ void FileListViewport::AutoFitColumnWidthSampled(size_t column_index) {
         if (text.empty()) {
             continue;
         }
-        float measured_w = 0.0f;
-        if (brush_cache_ != nullptr) {
-            if (auto layout = brush_cache_->CreateTextLayout(
-                    text,
-                    cell_role,
-                    8192.0f,
-                    kDetailsRowHeightDip,
-                    false)) {
-                DWRITE_TEXT_METRICS tm{};
-                if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                    measured_w = std::ceil(tm.widthIncludingTrailingWhitespace);
-                }
-            }
-        }
-        if (measured_w <= 0.0f) {
-            measured_w = static_cast<float>(DirectoryEnumerator::ComputeVisualLengthWeight(text)) * 7.6f;
-        }
+        const float measured_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+            brush_cache_, text, cell_role, 8192.0f));
         max_text_width_dip = (std::max)(max_text_width_dip, measured_w);
     }
 
@@ -3718,23 +3685,8 @@ bool FileListViewport::ShouldStartOleDragOnItem(
         return true;
     }
 
-    float exact_text_w = 0.0f;
-    if (brush_cache_ != nullptr && !entry.display_name.empty()) {
-        if (auto layout = brush_cache_->CreateTextLayout(
-                entry.display_name,
-                TextFormatRole::Body,
-                8192.0f,
-                kDetailsRowHeightDip,
-                false)) {
-            DWRITE_TEXT_METRICS tm{};
-            if (SUCCEEDED(layout->GetMetrics(&tm))) {
-                exact_text_w = std::ceil(tm.widthIncludingTrailingWhitespace);
-            }
-        }
-    }
-    if (exact_text_w <= 0.0f) {
-        exact_text_w = static_cast<float>(entry.visual_name_weight) * 7.5f;
-    }
+    const float exact_text_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+        brush_cache_, entry.display_name, TextFormatRole::Body, 8192.0f));
 
     const float raw_icon_left_dip = GetDetailsIconLeftOffsetDip();
     const float raw_right_dip = (std::min)(
