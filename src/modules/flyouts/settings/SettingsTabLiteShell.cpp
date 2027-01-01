@@ -8,13 +8,13 @@ using namespace settings_detail;
 void SettingsDialogWindow::SettingsRootWidget::BuildLauncherTab(const core::AppConfig& app_cfg) {
     AddSectionHeader(std::wstring(TrZhEn(L"LiteShell 组件", L"LiteShell components")));
 
-    // --- 1. Launcher Search Folders (Win+S) Component ---
+    // --- 1. Launcher (Win+S) Component ---
     {
         SettingRow r{};
         r.kind = RowKind::Disclosure;
         r.title = std::wstring(TrZhEn(
-            L"启动器检索目录 (Win+S)",
-            L"Launcher search folders (Win+S)"));
+            L"启动器 (Win+S)",
+            L"Launcher (Win+S)"));
         r.height_dip = kCardRowCompactHeightDip;
         r.toggle_on = launcher_roots_expanded_;
         r.on_toggle = [this](bool next_val) {
@@ -29,13 +29,52 @@ void SettingsDialogWindow::SettingsRootWidget::BuildLauncherTab(const core::AppC
         const auto effective_roots = core::ResolveEffectiveLauncherScanRoots(app_cfg.launcher_plugin);
         const bool is_default_state = core::AreLauncherScanRootsDefault(app_cfg.launcher_plugin);
 
+        // Setting header row: "启动器检索目录" with "+ 添加目录" and "恢复默认" on the right
+        {
+            SettingRow header_row{};
+            header_row.kind = RowKind::ActionPair;
+            header_row.is_child_row = true;
+            header_row.exclude_from_unified_width = true;
+            header_row.title = std::wstring(TrZhEn(
+                L"启动器检索目录",
+                L"Launcher search folders"));
+            header_row.height_dip = kCardRowCompactHeightDip;
+            {
+                InlineActionBtn add_btn{};
+                add_btn.label = std::wstring(TrZhEn(L"添加目录", L"Add folder"));
+                add_btn.icon = core::FluentIconGlyph::Add;
+                add_btn.on_click = [this](const RectI&) {
+                    if (owner_) owner_->BrowseAndAddCustomScanFolder();
+                };
+                header_row.buttons.push_back(std::move(add_btn));
+            }
+            {
+                InlineActionBtn restore_btn{};
+                restore_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Restore defaults"));
+                restore_btn.icon = core::FluentIconGlyph::History;
+                restore_btn.enabled = !is_default_state;
+                restore_btn.on_click = [this](const RectI&) {
+                    if (!owner_ || !owner_->ctx_.configCenter) return;
+                    auto cfg = owner_->ctx_.configCenter->GetConfig();
+                    cfg.launcher_plugin.scan_roots_customized = false;
+                    cfg.launcher_plugin.scan_roots.clear();
+                    cfg.launcher_plugin.custom_roots.clear();
+                    cfg.launcher_plugin.custom_paths.clear();
+                    cfg.launcher_plugin.disabled_default_sources.clear();
+                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
+                };
+                header_row.buttons.push_back(std::move(restore_btn));
+            }
+            rows_.push_back(std::move(header_row));
+        }
+
         if (effective_roots.empty()) {
             SettingRow empty_r{};
             empty_r.kind = RowKind::EmptyHint;
             empty_r.is_child_row = true;
             empty_r.title = std::wstring(TrZhEn(
-                L"暂无搜索目录，可点击下方“添加目录”或“恢复默认”",
-                L"No folders configured. Click 'Add folder' or 'Restore defaults' below."));
+                L"暂无搜索目录，可点击上方“添加目录”或“恢复默认”",
+                L"No folders configured. Click 'Add folder' or 'Restore defaults' above."));
             empty_r.height_dip = 48.0f;
             rows_.push_back(std::move(empty_r));
         } else {
@@ -79,42 +118,6 @@ void SettingsDialogWindow::SettingsRootWidget::BuildLauncherTab(const core::AppC
 
                 rows_.push_back(std::move(r));
             }
-        }
-
-        // Action row below scan root list: "+ 添加目录" and "恢复默认" together on the right
-        {
-            SettingRow action_row{};
-            action_row.kind = RowKind::ActionPair;
-            action_row.is_child_row = true;
-            action_row.exclude_from_unified_width = true;
-            action_row.height_dip = kCardRowCompactHeightDip;
-            {
-                InlineActionBtn add_btn{};
-                add_btn.label = std::wstring(TrZhEn(L"添加目录", L"Add folder"));
-                add_btn.icon = core::FluentIconGlyph::Add;
-                add_btn.on_click = [this](const RectI&) {
-                    if (owner_) owner_->BrowseAndAddCustomScanFolder();
-                };
-                action_row.buttons.push_back(std::move(add_btn));
-            }
-            {
-                InlineActionBtn restore_btn{};
-                restore_btn.label = std::wstring(TrZhEn(L"恢复默认", L"Restore defaults"));
-                restore_btn.icon = core::FluentIconGlyph::History;
-                restore_btn.enabled = !is_default_state;
-                restore_btn.on_click = [this](const RectI&) {
-                    if (!owner_ || !owner_->ctx_.configCenter) return;
-                    auto cfg = owner_->ctx_.configCenter->GetConfig();
-                    cfg.launcher_plugin.scan_roots_customized = false;
-                    cfg.launcher_plugin.scan_roots.clear();
-                    cfg.launcher_plugin.custom_roots.clear();
-                    cfg.launcher_plugin.custom_paths.clear();
-                    cfg.launcher_plugin.disabled_default_sources.clear();
-                    (void)owner_->ctx_.configCenter->SaveConfig(cfg, true);
-                };
-                action_row.buttons.push_back(std::move(restore_btn));
-            }
-            rows_.push_back(std::move(action_row));
         }
     }
 
