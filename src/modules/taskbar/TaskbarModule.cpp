@@ -5,6 +5,7 @@
 #include "os/services/AudioEndpointService.h"
 #include "os/services/PrivacyAccessService.h"
 #include "os/system/FileSystemUtils.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/ShellHooks.h"
 #include "os/window/WorkAreaManager.h"
 #include "core/bus/EventBus.h"
@@ -904,7 +905,7 @@ private:
 
             app_strip->SetDismissThumbnailPeekCallback([this]() {
                 if (context_menus_.IsMenuOpen() ||
-                    ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0)) {
+                    os::uiaccess::IsAsyncKeyDownWithFallback(VK_RBUTTON)) {
                     thumbnail_peek_flyout_.DismissImmediately();
                 } else {
                     thumbnail_peek_flyout_.RequestGraceDismiss();
@@ -1854,10 +1855,7 @@ private:
         } else {
             // Snapshot pre-invoke foreground and visible windows BEFORE focus handoff.
             tray_popup_session_.BeginInvocation(entry, button, is_double_click, origin);
-            tray_yield_mouse_was_down_ =
-                ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-                ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+            tray_yield_mouse_was_down_ = os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
         }
 
         if (is_double_click) {
@@ -1884,16 +1882,11 @@ private:
             return;
         }
 
-        // Demote AFTER DispatchMouseCallback (ActivateTrayTargetWindow):
-        // - Drops TaskbarWindow out of ZBID_UIACCESS (band=2) to band=1 top of non-topmost,
-        //   strictly below all band=1 WS_EX_TOPMOST tray menus and above normal app windows.
-        // - Ordering taskbar first, then overflow flyout keeps overflow above taskbar.
+        // Yield topmost re-assertion while the Band-1 tray popup menu is active
+        // (prevents TaskbarWindow WM_MOUSEMOVE from climbing above #32768 menus,
+        // and runs the session watchdog timer for auto-hide pin-open & PostMenuLaunchWatch).
         if (primary_taskbar_ && primary_taskbar_->IsValid()) {
             primary_taskbar_->SetTrayZOrderYielded(true);
-            tray_popup_session_.DemoteWindowBehindActivePopups(primary_taskbar_->GetHwnd());
-        }
-        if (tray_overflow_flyout_.IsFlyoutOpen()) {
-            tray_overflow_flyout_.DemoteBehindActiveTrayPopups();
         }
     }
 
@@ -1928,7 +1921,8 @@ private:
 
         const uint64_t now_ms = ::GetTickCount64();
         const bool menu_active = tray_popup_session_.IsTrayMenuOrPopupActive();
-        const bool esc_down = (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+        const uint32_t input_mask = os::uiaccess::QueryAsyncInputMaskWithFallback();
+        const bool esc_down = (input_mask & liteshell::uiaccess::AsyncInputBit::kEscape) != 0;
         if (esc_down && menu_active) {
             tray_popup_session_.MarkMenuCancelled();
         }
@@ -1954,9 +1948,7 @@ private:
 
         // 3. Outside-click safety valve for non-activating persistent custom tray popups
         const bool mouse_down =
-            ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-            ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-            ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+            (input_mask & liteshell::uiaccess::AsyncInputBit::kPrimaryMouseMask) != 0;
         const bool just_pressed = mouse_down && !tray_yield_mouse_was_down_;
         tray_yield_mouse_was_down_ = mouse_down;
         if (just_pressed && menu_active && !tray_popup_session_.IsNativeMenuOrMenuModeActive()) {
@@ -1978,12 +1970,6 @@ private:
 
         if (menu_active) {
             tray_popup_session_.MarkPopupOrMenuSeen(now_ms);
-            if (primary_taskbar_ && primary_taskbar_->IsValid()) {
-                tray_popup_session_.DemoteWindowBehindActivePopups(primary_taskbar_->GetHwnd());
-            }
-            if (tray_overflow_flyout_.IsFlyoutOpen()) {
-                tray_overflow_flyout_.DemoteBehindActiveTrayPopups();
-            }
             return;
         }
 
@@ -2014,14 +2000,6 @@ private:
                 if (ev.hwnd != nullptr &&
                     tray_popup_session_.IsActiveInvocationPopupWindow(ev.hwnd)) {
                     tray_popup_session_.MarkPopupOrMenuSeen(now_ms);
-                    if (primary_taskbar_ && primary_taskbar_->IsValid() &&
-                        primary_taskbar_->IsTrayZOrderYielded()) {
-                        tray_popup_session_.DemoteWindowBehindActivePopups(
-                            primary_taskbar_->GetHwnd());
-                    }
-                    if (tray_overflow_flyout_.IsFlyoutOpen()) {
-                        tray_overflow_flyout_.DemoteBehindActiveTrayPopups();
-                    }
                 } else if (!tray_popup_session_.IsTrayMenuOrPopupActive() &&
                            tray_popup_session_.ShouldTreatAsOpenedAppWindow(
                                ev.hwnd, /*from_activation=*/false, ignore_hwnd)) {
@@ -2033,14 +2011,6 @@ private:
                 if (ev.hwnd != nullptr &&
                     tray_popup_session_.IsActiveInvocationPopupWindow(ev.hwnd)) {
                     tray_popup_session_.MarkPopupOrMenuSeen(now_ms);
-                    if (primary_taskbar_ && primary_taskbar_->IsValid() &&
-                        primary_taskbar_->IsTrayZOrderYielded()) {
-                        tray_popup_session_.DemoteWindowBehindActivePopups(
-                            primary_taskbar_->GetHwnd());
-                    }
-                    if (tray_overflow_flyout_.IsFlyoutOpen()) {
-                        tray_overflow_flyout_.DemoteBehindActiveTrayPopups();
-                    }
                 } else if (tray_popup_session_.HasForegroundShiftedToUnrelatedWindow() ||
                            (!tray_popup_session_.IsTrayMenuOrPopupActive() &&
                             tray_popup_session_.ShouldTreatAsOpenedAppWindow(

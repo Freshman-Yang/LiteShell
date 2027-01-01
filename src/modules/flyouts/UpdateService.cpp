@@ -1,6 +1,5 @@
 #include "UpdateService.h"
 
-#include "common/MediumLaunchBridgeProtocol.h"
 #include "common/UpdateSignatureVerifier.h"
 #include "os/system/FileSystemUtils.h"
 
@@ -2262,24 +2261,7 @@ bool UpdateService::LaunchHotDeploy() {
         };
 
         HANDLE hChildProcess = nullptr;
-        bool bridge_ok = false;
-        DWORD bridge_err = ERROR_SUCCESS;
-        uint32_t bridge_pid = 0;
-        const auto bridge_status = launch_bridge::TryCreateProcessViaMediumBridge(
-            cmd_line, sys_dir, SW_HIDE, bridge_ok, bridge_err, bridge_pid, false);
-
-        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
-            if (!bridge_ok || bridge_pid == 0) {
-                report_result(UpdateState::Error, UpdateErrorKind::DeployLaunchFailed);
-                return;
-            }
-            hChildProcess = ::OpenProcess(
-                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, bridge_pid);
-            if (hChildProcess == nullptr) {
-                report_result(UpdateState::Error, UpdateErrorKind::DeployLaunchFailed);
-                return;
-            }
-        } else {
+        {
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             si.dwFlags = STARTF_USESHOWWINDOW;

@@ -18,6 +18,7 @@
 #include "core/render/TextureResourcePool.h"
 #include "os/input/InputHookThread.h"
 #include "os/system/FileSystemUtils.h"
+#include "os/system/UiAccessClient.h"
 #include "ui/controls/MessageDialogWindow.h"
 #include "os/system/PowerAndSession.h"
 #include "os/services/WindowsUpdateService.h"
@@ -147,9 +148,7 @@ struct AsyncModuleLifetime {
 };
 
 [[nodiscard]] bool IsAnyMouseButtonDown() noexcept {
-    return ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-           ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-           ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+    return os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
 }
 
 [[nodiscard]] bool IsCursorOnTaskbarWindow(POINT pt) noexcept {
@@ -450,12 +449,18 @@ protected:
                 if (is_visible_) {
                     POINT pt{0, 0};
                     ::GetCursorPos(&pt);
-                    const bool lbutton_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                    const uint32_t input_mask = os::uiaccess::QueryAsyncInputMaskWithFallback();
+                    const uint32_t primary_bit = (::GetSystemMetrics(SM_SWAPBUTTON) != 0)
+                        ? liteshell::uiaccess::AsyncInputBit::kRButton
+                        : liteshell::uiaccess::AsyncInputBit::kLButton;
+                    const bool primary_btn_down = (input_mask & primary_bit) != 0;
+                    const bool any_mouse_down =
+                        (input_mask & liteshell::uiaccess::AsyncInputBit::kPrimaryMouseMask) != 0;
                     const bool on_taskbar = IsCursorOnTaskbarWindow(pt);
                     const bool in_start_button =
                         !::IsRectEmpty(&last_anchor_button_rect_) &&
                         ::PtInRect(&last_anchor_button_rect_, pt) != FALSE;
-                    if (in_start_button || (lbutton_down && on_taskbar)) {
+                    if (in_start_button || (primary_btn_down && on_taskbar)) {
                         return 0;
                     }
                     const uint64_t now_ms = ::GetTickCount64();
@@ -463,7 +468,7 @@ protected:
                         (last_open_tick_ms_ != 0 && now_ms >= last_open_tick_ms_ &&
                          (now_ms - last_open_tick_ms_) < kOpenDeactivateGraceMs);
                     const bool in_start_menu = GetWindowBounds().Contains(PointI{pt.x, pt.y});
-                    if (in_open_grace && (!IsAnyMouseButtonDown() || in_start_menu || on_taskbar)) {
+                    if (in_open_grace && (!any_mouse_down || in_start_menu || on_taskbar)) {
                         return 0;
                     }
                     last_deactivate_tick_ms_ = now_ms;
@@ -540,9 +545,10 @@ protected:
                     drag_watch_timer_active_ = false;
                     return 0;
                 }
+                const uint32_t drag_mask = os::uiaccess::QueryAsyncInputMaskWithFallback();
                 const bool mouse_still_down =
-                    ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                    ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                    (drag_mask & (liteshell::uiaccess::AsyncInputBit::kLButton |
+                                  liteshell::uiaccess::AsyncInputBit::kRButton)) != 0;
                 if (!mouse_still_down) {
                     ::KillTimer(GetHwnd(), kTimerIdDragOpenWatch);
                     drag_watch_timer_active_ = false;
@@ -1455,10 +1461,12 @@ private:
 
         if (ev.mode == events::FlyoutToggleMode::OpenOnly) {
             if (!is_visible_ || active_monitor_ != target_monitor) {
+                const uint32_t open_mask =
+                    ev.fromKeyboard ? 0u : os::uiaccess::QueryAsyncInputMaskWithFallback();
                 const bool active_mouse_drag =
                     !ev.fromKeyboard &&
-                    (((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                     ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0));
+                    ((open_mask & (liteshell::uiaccess::AsyncInputBit::kLButton |
+                                   liteshell::uiaccess::AsyncInputBit::kRButton)) != 0);
                 OpenStartMenu(target_monitor, ev.fromKeyboard, active_mouse_drag);
             }
             return;

@@ -270,6 +270,7 @@ private:
     bool is_mouse_inside_ = false;
     bool stick_open_ = false;
     bool grace_dismiss_armed_ = false;
+    bool outside_watch_mouse_was_down_ = false;
 
     std::string current_group_key_;
     TaskbarAppGroup current_group_{};

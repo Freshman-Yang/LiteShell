@@ -49,6 +49,12 @@ struct LaunchOutcome {
     std::wstring aumid;
 };
 
+enum class DetachedLaunchStatus : uint8_t {
+    Succeeded = 0,
+    TargetFailed = 1,
+    TrampolineUnavailable = 2,
+};
+
 class ProcessLauncher {
 public:
     using LaunchCallback = std::function<void(const Result<LaunchOutcome>&)>;
@@ -57,6 +63,34 @@ public:
     using DiskImageMountResultCallback = std::function<void(
         const DiskImageMountResult& result,
         const std::wstring& image_path)>;
+
+    // Launches a ShellExecuteExW request through a short-lived
+    // `LiteShell.Watchdog.exe --exec-detached` trampoline so Windows Task Manager
+    // never nests launched user apps underneath LiteShell.Host.exe.
+    // Returns TrampolineUnavailable only if the trampoline itself could not be
+    // spawned or IPC failed before a response arrived (caller may fall back).
+    [[nodiscard]] static DetachedLaunchStatus ExecuteDetachedShellExecute(
+        const wchar_t* verb,
+        const wchar_t* file,
+        const wchar_t* params,
+        const wchar_t* working_dir,
+        const wchar_t* prog_id_class,
+        ULONG f_mask,
+        int show_cmd,
+        HMONITOR target_monitor,
+        uint32_t& out_pid,
+        DWORD& out_err,
+        bool allow_foreground = true) noexcept;
+
+    // Launches a raw CreateProcessW command line through the same short-lived
+    // detached trampoline so the launched process has a terminated parent PID.
+    [[nodiscard]] static DetachedLaunchStatus ExecuteDetachedCommandLine(
+        const std::wstring& cmd_line,
+        const std::wstring& working_dir,
+        int show_cmd,
+        uint32_t& out_pid,
+        DWORD& out_err,
+        bool allow_foreground = true) noexcept;
 
     static void SetUnassociatedFileCallback(UnassociatedFileCallback callback);
     static void SetWindowsDefenderUiCallback(WindowsDefenderUiCallback callback);
@@ -75,6 +109,16 @@ public:
     [[nodiscard]] static std::wstring ResolveWorkingDirectory(
         std::wstring_view expanded_target,
         std::wstring_view explicit_working_dir);
+
+    // Creates an IFolderView-backed ShellExecute site for media files (images/video/audio)
+    // when the target handler uses DelegateExecute (e.g. Microsoft Photos / Media Player)
+    // so next/previous folder navigation works without bypassing the detached trampoline
+    // for ordinary Win32 media apps.
+    [[nodiscard]] static Microsoft::WRL::ComPtr<IUnknown> TryCreateMediaFolderViewSite(
+        std::wstring_view file_path,
+        FolderViewSortField sort_field = FolderViewSortField::Name,
+        bool sort_ascending = true,
+        std::wstring_view explicit_prog_id = {}) noexcept;
 
     // Checks whether a file/folder target exists on disk (returns true for URIs and UWP AUMIDs).
     [[nodiscard]] static bool TargetExists(

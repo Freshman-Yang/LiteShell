@@ -4,6 +4,7 @@
 #include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
 #include "TaskbarTooltipPopup.h"
+#include "TaskbarUiaProvider.h"
 #include "WindowTracker.h"
 
 namespace liteshell::modules::taskbar {
@@ -111,6 +112,9 @@ public:
     [[nodiscard]] RectI GetTaskViewButtonScreenRect() const noexcept;
     [[nodiscard]] RectI GetAppButtonScreenRect(size_t index) const noexcept;
     [[nodiscard]] bool IsScreenPointOnPreviewableAppSlot(PointI screen_pt) const noexcept;
+    void CollectUiaControls(
+        std::vector<TaskbarUiaControlInfo>& out,
+        uint32_t id_base) const;
 
     // Callbacks for Part B flyouts & context menus
     void SetThumbnailPeekCallback(ThumbnailPeekCallback cb) { thumbnail_peek_cb_ = std::move(cb); }

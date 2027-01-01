@@ -3,6 +3,7 @@
 #include "common/Constants.h"
 #include "common/I18n.h"
 #include "core/render/RenderEngine.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/ShellHooks.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/IconExtractionPipeline.h"
@@ -117,12 +118,12 @@ void SendCloseToWindowSafe(HWND hwnd) noexcept {
         if (target_pid != 0) {
             (void)::AllowSetForegroundWindow(target_pid);
         }
-        if (!::IsIconic(hwnd)) {
-            (void)::SetForegroundWindow(hwnd);
+        if (!::IsIconic(hwnd) && !::SetForegroundWindow(hwnd)) {
+            (void)os::uiaccess::ActivateWindowViaHelper(hwnd);
         }
     }
-    if (!::PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
-        (void)::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    if (!os::uiaccess::PostMessageWithFallback(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
+        (void)os::uiaccess::PostMessageWithFallback(hwnd, WM_CLOSE, 0, 0);
     }
 }
 

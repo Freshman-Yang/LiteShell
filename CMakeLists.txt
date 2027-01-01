@@ -125,9 +125,11 @@ set(LITESHELL_WORKER_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/worker.manif
 if(LITESHELL_ENABLE_UIACCESS)
     set(LITESHELL_WATCHDOG_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/watchdog.prod.manifest")
     set(LITESHELL_HOST_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/host.prod.manifest")
+    set(LITESHELL_UIACCESS_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/uiaccess.prod.manifest")
 else()
     set(LITESHELL_WATCHDOG_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/watchdog.debug.manifest")
     set(LITESHELL_HOST_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/host.debug.manifest")
+    set(LITESHELL_UIACCESS_MANIFEST "${LITESHELL_RESOURCES_DIR}/manifests/uiaccess.debug.manifest")
 endif()
 
 # -----------------------------------------------------------------------------
@@ -210,5 +212,9 @@ endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/setup/CMakeLists.txt")
     add_subdirectory(src/setup)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/uiaccess/CMakeLists.txt")
+    add_subdirectory(src/uiaccess)
 endif()
 

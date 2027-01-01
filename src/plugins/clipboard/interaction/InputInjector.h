@@ -48,12 +48,15 @@ public:
     // in a single atomic SendInput call with zero Sleep().
     void SendPasteCommand(HWND targetWindow = nullptr);
 
+    // Polls outside-click/foreground fallback safely on the UI thread (never on WH_*_LL thread).
+    static void CheckExternalInteractionFallback();
+    static void HandleCaptureStartFallback(HWND capture_hwnd);
+
 private:
     void StartHookThread();
     void StopHookThread();
     static void HookThreadProc();
     static void SyncHooks();
-    static void CheckExternalInteractionFallback();
 
     static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);

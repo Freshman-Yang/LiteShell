@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "os/window/ShellHooks.h"
+#include "os/system/UiAccessClient.h"
 #include "common/Logger.h"
 
 namespace liteshell::os {
@@ -462,7 +463,7 @@ void MoveWindowCenteredToWorkArea(
         const int clamped_h = (std::min)(cur_h, work_h);
         const int cx = work.left + (std::max)(0, (work_w - clamped_w) / 2);
         const int cy = work.top + (std::max)(0, (work_h - clamped_h) / 2);
-        (void)::SetWindowPos(
+        (void)uiaccess::SetWindowPosWithFallback(
             hwnd,
             nullptr,
             cx,
@@ -474,7 +475,7 @@ void MoveWindowCenteredToWorkArea(
     }
     const int target_x = work.left + (std::max)(0, (work_w - est_w) / 2);
     const int target_y = work.top + (std::max)(0, (work_h - est_h) / 2);
-    (void)::SetWindowPos(
+    (void)uiaccess::SetWindowPosWithFallback(
         hwnd,
         nullptr,
         target_x,
@@ -529,7 +530,7 @@ void PerformWindowMonitorRelocationStep(
             // Un-maximize first and let the settle pass move once normal so cross-process
             // SW_SHOWNORMAL does not race ahead/behind SetWindowPos and restore rcNormalPosition.
             inout_restore_maximized = true;
-            (void)::ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+            (void)uiaccess::ShowWindowWithFallback(hwnd, SW_SHOWNORMAL, true);
             return;
         }
         int est_w = cur_w;
@@ -553,14 +554,14 @@ void PerformWindowMonitorRelocationStep(
             if (cur_mon == target_monitor) {
                 inout_restore_maximized = false;
             } else {
-                (void)::ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+                (void)uiaccess::ShowWindowWithFallback(hwnd, SW_SHOWNORMAL, true);
             }
             return;
         }
         if (cur_mon != target_monitor) {
             MoveWindowCenteredToWorkArea(hwnd, work, cur_w, cur_h, cur_w, cur_h);
         } else {
-            (void)::ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
+            (void)uiaccess::ShowWindowWithFallback(hwnd, SW_SHOWMAXIMIZED, true);
             inout_restore_maximized = false;
         }
         return;
@@ -589,7 +590,7 @@ void PerformWindowMonitorRelocationStep(
 
     if (zoomed && wrong_monitor) {
         inout_restore_maximized = true;
-        (void)::ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+        (void)uiaccess::ShowWindowWithFallback(hwnd, SW_SHOWNORMAL, true);
         return;
     }
 
@@ -702,7 +703,7 @@ void EnsureForegroundAndRaised(HWND target) noexcept {
             if (!same_thread) {
                 flags |= SWP_ASYNCWINDOWPOS;
             }
-            (void)::SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, flags);
+            (void)uiaccess::SetWindowPosWithFallback(target, HWND_TOP, 0, 0, 0, 0, flags);
         }
         return;
     }
@@ -725,9 +726,11 @@ void EnsureForegroundAndRaised(HWND target) noexcept {
     // Cross-thread SetForegroundWindow posts QEVENT_ACTIVATE asynchronously, so
     // GetForegroundWindow() does not update synchronously on return. Never call blocking
     // BringWindowToTop/synchronous SetWindowPos on a foreign thread (risks UI deadlock on
-    // busy/hung apps); only fall back to async SwitchToThisWindow if Win32k denied foreground.
+    // busy/hung apps); only fall back to UIAccess helper or async SwitchToThisWindow if denied.
     if (!fg_ok) {
-        ::SwitchToThisWindow(target, TRUE);
+        if (!uiaccess::ActivateWindowViaHelper(target)) {
+            ::SwitchToThisWindow(target, TRUE);
+        }
     }
 }
 
@@ -967,7 +970,7 @@ void ClampMisplacedOpenWithDialog(HWND hwnd) noexcept {
         const int target_x = std::clamp(static_cast<int>(work_rc.left) + (work_w - init_w) / 2, min_x, max_x);
         const int target_y = std::clamp(static_cast<int>(work_rc.top) + (work_h - init_h) / 2, min_y, max_y);
 
-        ::SetWindowPos(
+        (void)uiaccess::SetWindowPosWithFallback(
             hwnd,
             nullptr,
             target_x,
@@ -985,7 +988,7 @@ void ClampMisplacedOpenWithDialog(HWND hwnd) noexcept {
     const int target_x = std::clamp(static_cast<int>(work_rc.left) + (work_w - w) / 2, min_x, max_x);
     const int target_y = std::clamp(static_cast<int>(work_rc.top) + (work_h - h) / 2, min_y, max_y);
 
-    ::SetWindowPos(
+    (void)uiaccess::SetWindowPosWithFallback(
         hwnd,
         nullptr,
         target_x,
@@ -1169,7 +1172,7 @@ bool ShellHooks::ProcessWindowMessage(
                 (settle.remaining_passes > 0 || settle.restore_maximized) &&
                 settle.total_passes < 4u && ::IsWindow(settle.hwnd) &&
                 ::IsWindowVisible(settle.hwnd) && !::IsIconic(settle.hwnd) &&
-                (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                !uiaccess::IsAsyncKeyDownWithFallback(VK_LBUTTON)) {
                 PerformWindowMonitorRelocationStep(
                     settle.hwnd,
                     settle.target_monitor,
@@ -1830,7 +1833,7 @@ void ShellHooks::ActivateWindowWithModalFallback(
                          50,
                          &probe_res) != 0);
                 if (is_responsive) {
-                    ::ShowWindow(w, SW_RESTORE);
+                    (void)uiaccess::ShowWindowWithFallback(w, SW_RESTORE, false);
                 }
             };
 
@@ -1859,10 +1862,13 @@ void ShellHooks::ActivateWindowWithModalFallback(
             still_target_iconic = (target != hwnd && ::IsIconic(target) != FALSE);
         }
         if (still_hwnd_iconic && target != hwnd) {
-            ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+            (void)uiaccess::PostMessageWithFallback(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
         }
         if (still_target_iconic || still_hwnd_iconic) {
-            ::SwitchToThisWindow(target, TRUE);
+            if (!uiaccess::IsWindowElevatedOrUiAccess(target) ||
+                !uiaccess::ActivateWindowViaHelper(target)) {
+                ::SwitchToThisWindow(target, TRUE);
+            }
         } else {
             EnsureForegroundAndRaised(target);
         }
@@ -1912,9 +1918,12 @@ void ShellHooks::ActivateWindowWithModalFallback(
         // as consent.exe's minimized UAC placeholder rely on WM_SYSCOMMAND(SC_RESTORE) and
         // SwitchToThisWindow to wake up and transition to the Secure Desktop.
         if (hwnd_iconic && target != hwnd) {
-            ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+            (void)uiaccess::PostMessageWithFallback(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
         }
-        ::SwitchToThisWindow(target, TRUE);
+        if (!uiaccess::IsWindowElevatedOrUiAccess(target) ||
+            !uiaccess::ActivateWindowViaHelper(target)) {
+            ::SwitchToThisWindow(target, TRUE);
+        }
         return;
     }
 
@@ -2182,7 +2191,7 @@ void ShellHooks::ActivateOrToggleWindow(
     if (const HWND ghost = TryGetGhostWindowForHungWindow(hwnd);
         ghost != nullptr && ::IsWindowVisible(ghost)) {
         if (!::IsIconic(ghost) && foreground == ghost) {
-            ::PostMessageW(ghost, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            (void)uiaccess::PostMessageWithFallback(ghost, WM_SYSCOMMAND, SC_MINIMIZE, 0);
             return;
         }
         ActivateWindowWithModalFallback(hwnd, skip_restore_animation);
@@ -2200,7 +2209,7 @@ void ShellHooks::ActivateOrToggleWindow(
     if (!::IsIconic(hwnd) && is_already_foreground &&
         !IsWindowOccludedByNormalSibling(active_target)) {
         // Minimize when clicking an already active, unoccluded foreground window
-        ::PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        (void)uiaccess::PostMessageWithFallback(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
         return;
     }
 

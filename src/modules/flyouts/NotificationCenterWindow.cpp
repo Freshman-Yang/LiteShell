@@ -4,6 +4,7 @@
 #include "os/services/NotificationListenerService.h"
 #include "os/services/SystemSettingsService.h"
 #include "os/system/FileSystemUtils.h"
+#include "os/system/UiAccessClient.h"
 #include "common/I18n.h"
 #include "ui/LayoutEngine.h"
 
@@ -1537,9 +1538,11 @@ void NotificationCenterWindow::ActivateItem(size_t index) {
                 : data.trayOwnerHwnd;
             if (::IsWindowVisible(target) != FALSE) {
                 if (::IsIconic(target) != FALSE) {
-                    ::ShowWindow(target, SW_RESTORE);
+                    (void)os::uiaccess::ShowWindowWithFallback(target, SW_RESTORE, false);
                 }
-                ::SetForegroundWindow(target);
+                if (::SetForegroundWindow(target) == FALSE) {
+                    (void)os::uiaccess::ActivateWindowViaHelper(target);
+                }
             }
         }
     }

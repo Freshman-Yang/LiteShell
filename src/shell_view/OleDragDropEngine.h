@@ -104,25 +104,6 @@ public:
     bool RegisterWindowDropTarget(HWND hwnd, WindowDropTargetCallbacks callbacks);
     void RevokeWindowDropTarget(HWND hwnd) noexcept;
 
-    // Cross-IL Medium-IL Drop Bridge dispatchers (called on Host main UI thread).
-    static DWORD DispatchBridgedDragHover(
-        HWND target_hwnd,
-        PointI screen_pt,
-        DWORD key_state,
-        DWORD allowed_effects,
-        const std::vector<std::wstring>& paths,
-        bool has_virtual_or_deferred,
-        bool is_enter);
-    static void DispatchBridgedDragLeave(HWND target_hwnd);
-    static DWORD DispatchBridgedDrop(
-        HWND target_hwnd,
-        PointI screen_pt,
-        DWORD key_state,
-        DWORD allowed_effects,
-        const std::vector<std::wstring>& paths,
-        bool is_staged_temp,
-        const std::wstring& stage_root);
-
     // Executes the standard entity drop delivery (SubFolder move/copy, Executable launch with args,
     // RecycleBin delete, or PinArea pin) when on_custom_drop does not intercept it.
     bool ExecuteEntityDropDelivery(

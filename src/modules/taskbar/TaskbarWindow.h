@@ -10,6 +10,7 @@
 #include "ui/Widget.h"
 #include "AppButtonsStripView.h"
 #include "StatusAreaStripView.h"
+#include "TaskbarUiaProvider.h"
 #include "WindowTracker.h"
 
 namespace liteshell::modules::taskbar {
@@ -214,8 +215,19 @@ protected:
 private:
     class TaskbarRootWidget;
     class TaskbarDropTarget;
+    class HalfHiddenStripWindow;
 
     void ConfigureUipiMessageFilters() noexcept;
+    [[nodiscard]] bool IsUsingHalfHiddenStrip() const noexcept {
+        return visibility_mode_ == os::TaskbarVisibilityMode::HalfHidden && !is_expanded_;
+    }
+    bool EnsureHalfHiddenStripCreated();
+    void DestroyHalfHiddenStrip() noexcept;
+    void OnHalfHiddenStripWake();
+    void OnHalfHiddenStripDpiChanged(uint32_t new_dpi);
+    void PaintHalfHiddenStripFrame();
+    [[nodiscard]] std::vector<TaskbarUiaControlInfo> CollectUiaControls() const;
+
     void SyncBackdropMaterialForCollapseState();
     void SyncAutoHideEdgePollTimer() noexcept;
     void OnAutoHideEdgePollTick();
@@ -232,8 +244,12 @@ private:
 
     void PaintTaskbarFrame();
     void RequestCoalescedPaint();
-    void PaintHalfHiddenCollapsedContent(const ui::PaintContext& paint_ctx);
-    void PaintBuiltInStatusFallback(const ui::PaintContext& paint_ctx);
+    void PaintHalfHiddenCollapsedContent(
+        const ui::PaintContext& paint_ctx,
+        const SizeF& surface_size_dip);
+    void PaintBuiltInStatusFallback(
+        const ui::PaintContext& paint_ctx,
+        const SizeF& surface_size_dip);
 
     [[nodiscard]] bool IsPerSecondClockActive() const noexcept;
 
@@ -301,6 +317,8 @@ private:
     std::shared_ptr<StatusAreaStripView> status_strip_;
     ui::Widget::Ptr status_area_widget_;
     Microsoft::WRL::ComPtr<IDropTarget> ole_drop_target_;
+    std::unique_ptr<HalfHiddenStripWindow> half_strip_;
+    TaskbarUiaProviderHost uia_provider_;
 
     bool frame_timer_running_ = false;
     UINT frame_timer_interval_ms_ = 0u;

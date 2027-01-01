@@ -106,7 +106,8 @@ jobs:
             "out\packages\LiteShell-win-${{ matrix.arch }}\payload\Uninstall.ps1",
             "out\packages\LiteShell-win-${{ matrix.arch }}\payload\LiteShell.Host.exe",
             "out\packages\LiteShell-win-${{ matrix.arch }}\payload\LiteShell.Watchdog.exe",
-            "out\packages\LiteShell-win-${{ matrix.arch }}\payload\LiteShell.Worker.exe"
+            "out\packages\LiteShell-win-${{ matrix.arch }}\payload\LiteShell.Worker.exe",
+            "out\packages\LiteShell-win-${{ matrix.arch }}\payload\LiteShell.UIAccess.exe"
           )
           foreach ($outputPath in $requiredOutputs) {
             if (-not (Test-Path -LiteralPath $outputPath -PathType Leaf)) {

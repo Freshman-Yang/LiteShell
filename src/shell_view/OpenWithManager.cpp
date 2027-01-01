@@ -1,6 +1,5 @@
 #include "shell_view/OpenWithManager.h"
 
-#include "common/MediumLaunchBridgeProtocol.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/window/ShellHooks.h"
@@ -1656,46 +1655,44 @@ void AppendArchiveManagerFallbacks(CandidateAppCollector& collector) {
 
     const std::wstring work_dir =
         os::ProcessLauncher::ResolveWorkingDirectory(clean_file, {});
-    const bool attach_folder_site = launch_bridge::IsMediaNeighboringPath(clean_file);
-    bool bridge_was_available = false;
-    for (const wchar_t* verb : {static_cast<const wchar_t*>(nullptr), L"open"}) {
-        bool bridge_ok = false;
-        DWORD bridge_err = ERROR_SUCCESS;
-        uint32_t bridge_pid = 0;
-        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
-            verb,
-            clean_file.c_str(),
-            nullptr,
-            work_dir.empty() ? nullptr : work_dir.c_str(),
-            prog_id.c_str(),
-            SEE_MASK_CLASSNAME | SEE_MASK_NOCLOSEPROCESS |
-                SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
-            SW_SHOWNORMAL,
-            attach_folder_site,
-            0,
-            true,
-            bridge_ok,
-            bridge_err,
-            bridge_pid);
-        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
-            bridge_was_available = true;
-            if (bridge_ok) {
-                return true;
-            }
-        } else {
-            break;
-        }
-    }
-    if (bridge_was_available) {
-        return false;
-    }
+    const Microsoft::WRL::ComPtr<IUnknown> folder_view_site =
+        os::ProcessLauncher::TryCreateMediaFolderViewSite(
+            clean_file, os::FolderViewSortField::Name, true, prog_id);
 
     for (const wchar_t* verb : {static_cast<const wchar_t*>(nullptr), L"open"}) {
+        constexpr ULONG kMask =
+            SEE_MASK_CLASSNAME | SEE_MASK_NOCLOSEPROCESS |
+            SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI |
+            SEE_MASK_NOASYNC;
+        if (!folder_view_site) {
+            uint32_t pid = 0;
+            DWORD err = ERROR_SUCCESS;
+            const auto status = os::ProcessLauncher::ExecuteDetachedShellExecute(
+                verb,
+                clean_file.c_str(),
+                nullptr,
+                work_dir.empty() ? nullptr : work_dir.c_str(),
+                prog_id.c_str(),
+                kMask,
+                SW_SHOWNORMAL,
+                nullptr,
+                pid,
+                err);
+            if (status == os::DetachedLaunchStatus::Succeeded) {
+                return true;
+            }
+            if (status == os::DetachedLaunchStatus::TargetFailed) {
+                continue;
+            }
+        }
+
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_CLASSNAME | SEE_MASK_NOCLOSEPROCESS |
-                    SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI |
-                    SEE_MASK_NOASYNC;
+        sei.fMask = kMask;
+        if (folder_view_site) {
+            sei.fMask |= SEE_MASK_FLAG_HINST_IS_SITE;
+            sei.hInstApp = reinterpret_cast<HINSTANCE>(folder_view_site.Get());
+        }
         sei.lpVerb = verb;
         sei.lpClass = prog_id.c_str();
         sei.lpFile = clean_file.c_str();
@@ -1725,32 +1722,33 @@ void AppendArchiveManagerFallbacks(CandidateAppCollector& collector) {
     const std::wstring quoted_doc = L"\"" + clean_file + L"\"";
     const std::wstring work_dir = os::ProcessLauncher::ResolveWorkingDirectory(clean_file, {});
 
+    constexpr ULONG kMask =
+        SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
     {
-        bool bridge_ok = false;
-        DWORD bridge_err = ERROR_SUCCESS;
-        uint32_t bridge_pid = 0;
-        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
+        uint32_t pid = 0;
+        DWORD err = ERROR_SUCCESS;
+        const auto status = os::ProcessLauncher::ExecuteDetachedShellExecute(
             nullptr,
             expanded_exe.c_str(),
             quoted_doc.c_str(),
             work_dir.empty() ? nullptr : work_dir.c_str(),
             nullptr,
-            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI,
+            kMask,
             SW_SHOWNORMAL,
-            false,
-            0,
-            true,
-            bridge_ok,
-            bridge_err,
-            bridge_pid);
-        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
-            return bridge_ok;
+            nullptr,
+            pid,
+            err);
+        if (status == os::DetachedLaunchStatus::Succeeded) {
+            return true;
+        }
+        if (status == os::DetachedLaunchStatus::TargetFailed) {
+            return false;
         }
     }
 
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI;
+    sei.fMask = kMask;
     sei.hwnd = nullptr;
     sei.lpVerb = nullptr;
     sei.lpFile = expanded_exe.c_str();

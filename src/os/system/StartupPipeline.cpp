@@ -1,8 +1,8 @@
 #include "os/pch.h"
-#include "common/MediumLaunchBridgeProtocol.h"
 #include "os/system/StartupPipeline.h"
 #include "os/system/StartupInternal.h"
 #include "os/system/FileSystemUtils.h"
+#include "os/system/ProcessLauncher.h"
 
 namespace liteshell::os {
 
@@ -990,49 +990,48 @@ StartupExecutionOutcome StartupPipeline::ExecuteItem(
             return outcome;
         }
 
-        // Win32Command via Medium-IL Watchdog bridge (or ShellExecuteExW fallback)
+        // Win32Command via detached Watchdog trampoline (when not waiting for exit) so
+        // startup apps never nest under LiteShell.Host.exe in Task Manager.
         std::wstring effective_cwd = item.working_dir;
         if (effective_cwd.empty() || IsRemoteUncPath(effective_cwd) ||
             !IsExistingDirectory(effective_cwd)) {
             effective_cwd = ResolveExecutableWorkingDirectory(item.target);
         }
 
-        HANDLE child_proc_handle = nullptr;
-        uint32_t child_pid = 0;
-        bool bridge_ok = false;
-        DWORD bridge_err = ERROR_SUCCESS;
-        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
-            nullptr,
-            item.target.c_str(),
-            item.arguments.empty() ? nullptr : item.arguments.c_str(),
-            effective_cwd.empty() ? nullptr : effective_cwd.c_str(),
-            nullptr,
-            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
-            SW_SHOWNORMAL,
-            false,
-            0,
-            true,
-            bridge_ok,
-            bridge_err,
-            child_pid,
-            /*grant_foreground_rights=*/false);
-
-        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
-            if (!bridge_ok) {
-                outcome.error_code = static_cast<int32_t>(bridge_err != 0 ? bridge_err : ERROR_GEN_FAILURE);
+        constexpr ULONG kMask =
+            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+        if (!wait_for_exit) {
+            uint32_t detached_pid = 0;
+            DWORD detached_err = ERROR_SUCCESS;
+            const DetachedLaunchStatus status = ProcessLauncher::ExecuteDetachedShellExecute(
+                nullptr,
+                item.target.c_str(),
+                item.arguments.empty() ? nullptr : item.arguments.c_str(),
+                effective_cwd.empty() ? nullptr : effective_cwd.c_str(),
+                nullptr,
+                kMask,
+                SW_SHOWNORMAL,
+                nullptr,
+                detached_pid,
+                detached_err,
+                /*allow_foreground=*/false);
+            if (status == DetachedLaunchStatus::Succeeded) {
+                outcome.launched = true;
+                outcome.process_id = detached_pid;
                 return outcome;
             }
-            outcome.launched = true;
-            outcome.process_id = child_pid;
-            if (wait_for_exit && wait_timeout_ms > 0 && child_pid != 0) {
-                child_proc_handle = ::OpenProcess(
-                    SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child_pid);
+            if (status == DetachedLaunchStatus::TargetFailed) {
+                outcome.error_code =
+                    static_cast<int32_t>(detached_err != 0 ? detached_err : ERROR_GEN_FAILURE);
+                return outcome;
             }
-        } else {
+        }
+
+        HANDLE child_proc_handle = nullptr;
+        {
             SHELLEXECUTEINFOW sei{};
             sei.cbSize = sizeof(SHELLEXECUTEINFOW);
-            sei.fMask =
-                SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+            sei.fMask = kMask;
             sei.hwnd = nullptr;
             sei.lpVerb = nullptr;
             sei.lpFile = item.target.c_str();

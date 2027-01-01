@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "host/SnapLayoutOverlay.h"
+#include "os/system/UiAccessClient.h"
 
 namespace liteshell::host {
 
@@ -272,7 +273,7 @@ std::optional<SnapZoneSelection> SnapLayoutOverlay::EndWindowDrag(
         drag_hwnd_ != nullptr &&
         (dragged_hwnd == nullptr || dragged_hwnd == drag_hwnd_) &&
         stage_ != Stage::Hidden &&
-        (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) == 0) {
+        !os::uiaccess::IsAsyncKeyDownWithFallback(VK_ESCAPE)) {
         POINT drop_pt{};
         if (::GetCursorPos(&drop_pt) != FALSE) {
             const PointI pt{drop_pt.x, drop_pt.y};
@@ -387,7 +388,7 @@ void SnapLayoutOverlay::UpdateCustomDrag(
     if (!custom_drag_active_) {
         return;
     }
-    if ((::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+    if (os::uiaccess::IsAsyncKeyDownWithFallback(VK_ESCAPE)) {
         CancelActiveDrag();
         return;
     }
@@ -452,7 +453,7 @@ events::CustomDragSnapOutcome SnapLayoutOverlay::EndCustomDrag(
     bool cancelled) noexcept {
     events::CustomDragSnapOutcome outcome{};
     if (!cancelled && !drag_cancelled_ && custom_drag_active_ &&
-        (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) == 0) {
+        !os::uiaccess::IsAsyncKeyDownWithFallback(VK_ESCAPE)) {
         if (stage_ != Stage::Hidden) {
             UpdateCustomDrag(cursor_screen_px, false);
         }
@@ -515,7 +516,7 @@ void SnapLayoutOverlay::OnDragPollTick() noexcept {
         return;
     }
 
-    if ((::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+    if (os::uiaccess::IsAsyncKeyDownWithFallback(VK_ESCAPE)) {
         CancelActiveDrag();
         return;
     }

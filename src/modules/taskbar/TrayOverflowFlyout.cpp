@@ -2,6 +2,7 @@
 
 #include "core/config/ThemeManager.h"
 #include "os/services/DefenderSecurityService.h"
+#include "os/system/UiAccessClient.h"
 #include "ui/SmoothScrollController.h"
 #include "ui/controls/PopupMenuWindow.h"
 
@@ -816,10 +817,7 @@ void TrayOverflowFlyout::ShowFlyout(const RectI& chevron_screen_rect, HMONITOR m
     ApplyThemeAndMaterial();
 
     is_open_ = true;
-    outside_mouse_was_down_ =
-        ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-        ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-        ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+    outside_mouse_was_down_ = os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
     PaintFlyoutFrame();
     Show(SW_SHOWNOACTIVATE);
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1258,31 +1256,28 @@ bool TrayOverflowFlyout::IsOverflowInvocationActive() const noexcept {
 }
 
 void TrayOverflowFlyout::DemoteBehindActiveTrayPopups() noexcept {
-    if (!IsValid() || !is_open_) {
+    // In Band 1 (Medium IL), native WS_EX_TOPMOST menus naturally render above
+    // TrayOverflowFlyout. Only demote to HWND_NOTOPMOST if the active tray popup
+    // itself is non-topmost (e.g. custom Electron/WPF/Qt/WinUI tray panel) so it
+    // is never occluded behind the topmost overflow flyout.
+    if (!IsValid() || !is_open_ || z_order_demoted_ || session_tracker_ == nullptr) {
         return;
     }
-    z_order_demoted_ = true;
-    if (session_tracker_ != nullptr) {
-        session_tracker_->DemoteWindowBehindActivePopups(GetHwnd());
-    } else {
-        SetZOrder(
-            HWND_NOTOPMOST,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    const HWND popup = session_tracker_->GetActiveForegroundPopupHwnd();
+    if (popup != nullptr && ::IsWindow(popup) &&
+        (::GetWindowLongPtrW(popup, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        SetZOrder(HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        z_order_demoted_ = true;
     }
 }
 
 void TrayOverflowFlyout::RestoreTopmostAfterTraySession() noexcept {
-    if (!IsValid() || !is_open_) {
-        z_order_demoted_ = false;
+    if (!z_order_demoted_) {
         return;
     }
-    const bool lost_topmost =
-        (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0;
-    if (z_order_demoted_ || lost_topmost) {
-        SetZOrder(
-            HWND_TOPMOST,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-        z_order_demoted_ = false;
+    z_order_demoted_ = false;
+    if (IsValid() && is_open_) {
+        SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -1423,7 +1418,8 @@ std::optional<LRESULT> TrayOverflowFlyout::HandleMessage(
 
             const bool overflow_invocation_active = IsOverflowInvocationActive();
             const bool menu_active = IsTrayPopupMenuActive();
-            const bool esc_down = (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+            const uint32_t input_mask = os::uiaccess::QueryAsyncInputMaskWithFallback();
+            const bool esc_down = (input_mask & liteshell::uiaccess::AsyncInputBit::kEscape) != 0;
 
             if (esc_down && menu_active && session_tracker_ != nullptr) {
                 session_tracker_->MarkMenuCancelled();
@@ -1484,9 +1480,7 @@ std::optional<LRESULT> TrayOverflowFlyout::HandleMessage(
             }
 
             const bool mouse_down =
-                ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-                ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+                (input_mask & liteshell::uiaccess::AsyncInputBit::kPrimaryMouseMask) != 0;
             const bool just_pressed = mouse_down && !outside_mouse_was_down_;
             outside_mouse_was_down_ = mouse_down;
 

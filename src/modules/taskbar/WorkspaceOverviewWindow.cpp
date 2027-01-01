@@ -6,6 +6,7 @@
 #include "core/async/ThreadPool.h"
 #include "core/config/ConfigCenter.h"
 #include "core/render/WallpaperThumbCache.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/ShellHooks.h"
 #include "os/window/WorkAreaManager.h"
 #include "shell_view/DesktopNamespaceModel.h"
@@ -2287,7 +2288,7 @@ void WorkspaceOverviewWindow::CloseCardWindow(size_t card_index) {
     const HWND target_hwnd = cards_[card_index].instance.hwnd;
     if (target_hwnd != nullptr && ::IsWindow(target_hwnd) && !::IsHungAppWindow(target_hwnd)) {
         // Post WM_SYSCOMMAND(SC_CLOSE) so apps handle standard close semantics without stealing focus.
-        ::PostMessageW(target_hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+        (void)os::uiaccess::PostMessageWithFallback(target_hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
     }
 }
 
@@ -2363,7 +2364,7 @@ void WorkspaceOverviewWindow::ShowCardContextMenu(size_t card_index, PointI scre
     close_item.icon = core::FluentIconGlyph::Cancel;
     close_item.on_invoke = [target_hwnd]() {
         if (::IsWindow(target_hwnd) && !::IsHungAppWindow(target_hwnd)) {
-            ::PostMessageW(target_hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+            (void)os::uiaccess::PostMessageWithFallback(target_hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
         }
     };
     items.push_back(std::move(close_item));

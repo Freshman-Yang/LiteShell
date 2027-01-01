@@ -2,11 +2,11 @@
 #include "host/ShellHostApp.h"
 #include "common/ImeCompat.h"
 #include "common/Logger.h"
-#include "common/ShellDropBridgeProtocol.h"
 #include "shell_view/OleDragDropEngine.h"
 #include "shell_view/ShellContextExtensionManager.h"
 #include <dbt.h>
 #include "os/system/ProcessLauncher.h"
+#include "os/system/UiAccessClient.h"
 #include "os/services/SystemExtrasService.h"
 #include "os/services/SystemSettingsService.h"
 #include "core/render/WallpaperThumbCache.h"
@@ -32,6 +32,126 @@ constexpr GUID kGuidDevInterfaceVolume = {
     0x53F5630Du, 0xB6BFu, 0x11D0u, {0x94u, 0xF2u, 0x00u, 0xA0u, 0xC9u, 0x1Eu, 0xFBu, 0x8Bu}};
 constexpr GUID kGuidDevInterfaceWpd = {
     0x6AC27878u, 0xA6FAu, 0x4155u, {0xBAu, 0x85u, 0xF9u, 0x8Fu, 0x49u, 0x1Du, 0x4Fu, 0x33u}};
+constexpr wchar_t kHostControlWindowClassName[] = L"LiteShell_HostControlWnd";
+
+// CLSID_TrayNotify / IID_ITrayNotify (Win8/10/11) keeps Task Manager (WdcTrayIconMonitor)
+// from rolling back its CPU tray icon when explorer.exe is not running.
+constexpr GUID kClsidTrayNotify = {
+    0x25DEAD04u, 0x1EACu, 0x4911u, {0x9Eu, 0x3Au, 0xADu, 0x0Au, 0x4Au, 0xB5u, 0x60u, 0xFDu}};
+constexpr GUID kIidITrayNotify = {
+    0xD133CE13u, 0x3537u, 0x48BAu, {0x93u, 0xA7u, 0xAFu, 0xCDu, 0x5Du, 0x20u, 0x53u, 0xB4u}};
+
+struct ITrayNotifyWin8 : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE RegisterCallback(IUnknown* pNotifyCallback, ULONG* pdwCookie) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterCallback(ULONG dwCookie) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPreference(const void* pNotifyItem) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnableAutoTray(BOOL bEnabled) = 0;
+    virtual HRESULT STDMETHODCALLTYPE DoAction(BOOL bEnabled) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetWindowingEnvironmentConfig(IUnknown* pConfig) = 0;
+};
+
+class HostTrayNotifyService final : public ITrayNotifyWin8 {
+public:
+    HostTrayNotifyService() noexcept = default;
+    ~HostTrayNotifyService() noexcept {
+        for (auto& [cookie, cb] : callbacks_) {
+            if (cb != nullptr) {
+                cb->Release();
+            }
+        }
+        callbacks_.clear();
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == kIidITrayNotify) {
+            *ppv = static_cast<ITrayNotifyWin8*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() noexcept override { return ::InterlockedIncrement(&ref_); }
+    STDMETHODIMP_(ULONG) Release() noexcept override {
+        const ULONG c = ::InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return c;
+    }
+
+    STDMETHODIMP RegisterCallback(IUnknown* pNotifyCallback, ULONG* pdwCookie) noexcept override {
+        if (!pdwCookie) return E_POINTER;
+        *pdwCookie = 0;
+        if (callbacks_.size() >= 64) {
+            return E_OUTOFMEMORY;
+        }
+        ULONG cookie = next_cookie_++;
+        if (cookie == 0) cookie = next_cookie_++;
+        if (pNotifyCallback != nullptr) {
+            pNotifyCallback->AddRef();
+        }
+        callbacks_[cookie] = pNotifyCallback;
+        *pdwCookie = cookie;
+        return S_OK;
+    }
+
+    STDMETHODIMP UnregisterCallback(ULONG dwCookie) noexcept override {
+        auto it = callbacks_.find(dwCookie);
+        if (it == callbacks_.end()) {
+            return S_FALSE;
+        }
+        if (it->second != nullptr) {
+            it->second->Release();
+        }
+        callbacks_.erase(it);
+        return S_OK;
+    }
+
+    STDMETHODIMP SetPreference(const void*) noexcept override { return S_OK; }
+    STDMETHODIMP EnableAutoTray(BOOL) noexcept override { return S_OK; }
+    STDMETHODIMP DoAction(BOOL) noexcept override { return S_OK; }
+    STDMETHODIMP SetWindowingEnvironmentConfig(IUnknown*) noexcept override { return S_OK; }
+
+private:
+    volatile LONG ref_{1};
+    ULONG next_cookie_{1};
+    std::unordered_map<ULONG, IUnknown*> callbacks_;
+};
+
+class HostTrayNotifyClassFactory final : public IClassFactory {
+public:
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == IID_IClassFactory) {
+            *ppv = static_cast<IClassFactory*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() noexcept override { return ::InterlockedIncrement(&ref_); }
+    STDMETHODIMP_(ULONG) Release() noexcept override {
+        const ULONG c = ::InterlockedDecrement(&ref_);
+        if (c == 0) delete this;
+        return c;
+    }
+    STDMETHODIMP CreateInstance(IUnknown* outer, REFIID riid, void** ppv) noexcept override {
+        if (outer != nullptr) return CLASS_E_NOAGGREGATION;
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        auto* svc = new (std::nothrow) HostTrayNotifyService();
+        if (!svc) return E_OUTOFMEMORY;
+        const HRESULT hr = svc->QueryInterface(riid, ppv);
+        svc->Release();
+        return hr;
+    }
+    STDMETHODIMP LockServer(BOOL) noexcept override { return S_OK; }
+
+private:
+    volatile LONG ref_{1};
+};
 
 std::atomic<ShellHostApp::ExitDeadManSwitchCallback> g_exit_deadman_cb{nullptr};
 std::atomic<bool> g_preserve_ime_on_clean_exit{false};
@@ -295,9 +415,7 @@ bool ShellHostApp::BuildSameUserSecurityDescriptor(
     std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;";
     sddl += sid_str;
     sddl += L")";
-    if (include_medium_il_label) {
-        sddl += L"S:(ML;;NW;;;ME)";
-    }
+    (void)include_medium_il_label;
     ::LocalFree(sid_str);
 
     return ::ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -314,33 +432,9 @@ ShellHostApp::~ShellHostApp() noexcept {
 }
 
 void DismissStartupFeedbackCursorEarly() noexcept {
-    // 1. Initialize this UI thread's Win32k PQ cursor from kernel default SYSCUR(WAIT) to IDC_ARROW
-    //    so newly shown shell windows (e.g. DesktopHostWnd) never flash IDC_WAIT before the first WM_SETCURSOR.
+    // Initialize this UI thread's Win32k PQ cursor from kernel default SYSCUR(WAIT) to IDC_ARROW
+    // so newly shown shell windows (e.g. DesktopHostWnd) never flash IDC_WAIT before the first WM_SETCURSOR.
     ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
-
-    // 2. Watchdog spawns UIAccess Host via ShellExecuteExW (AppInfo), which sets STARTF_FORCEONFEEDBACK
-    //    (W32PF_APPSTARTING) for ~5s. Because all LiteShell shell windows use WS_EX_NOACTIVATE / SW_SHOWNOACTIVATE,
-    //    W32PF_APPSTARTING otherwise stays armed and flashes IDC_APPSTARTING on every StartMenu / PopupMenu show.
-    //    Showing a 1x1 invisible WS_DISABLED tool window with SW_SHOW clears W32PF_APPSTARTING immediately
-    //    without stealing foreground focus or emitting any visible/taskbar artifact.
-    if (HWND tmp = ::CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
-            L"STATIC",
-            L"",
-            WS_POPUP | WS_DISABLED,
-            -32000,
-            -32000,
-            1,
-            1,
-            nullptr,
-            nullptr,
-            ::GetModuleHandleW(nullptr),
-            nullptr);
-        tmp != nullptr) {
-        (void)::SetLayeredWindowAttributes(tmp, 0, 0, LWA_ALPHA);
-        (void)::ShowWindow(tmp, SW_SHOW);
-        (void)::DestroyWindow(tmp);
-    }
 }
 
 bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
@@ -525,6 +619,7 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
         host_control_window_.GetHwnd(),
         os::InputHookThread::kDefaultHotkeyWindowMessage);
     input_hook_.SetImmediateActionInterceptor(&ShellHostApp::OnImmediateHookAction, this);
+    os::UiAccessClient::Instance().Start(&input_hook_);
     hotkey_router_.Initialize(
         host_control_window_.GetHwnd(),
         &input_hook_,
@@ -760,8 +855,9 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
     EvaluateBatteryAutoPowerSaver(/*is_threshold_change=*/false);
 
     // 10. Start Named Pipe IPC Server for secondary Host.exe CLI forwarding
+    //     and register CLSID_TrayNotify on Host's Medium-IL STA thread
     StartIpcPipeServer();
-    StartDropBridgePipeServer();
+    RegisterTrayNotifyOnSta();
 
     // 11. Process any initial command-line navigation requests (e.g., /select or folder path)
     if (!initial_command_line.empty()) {
@@ -885,11 +981,10 @@ void ShellHostApp::Shutdown() noexcept {
         ::KillTimer(ctrl_hwnd, kDelayedResourceTrimTimerId);
     }
     startup_pipeline_.Stop();
-    StopDropBridgePipeServer();
+    RevokeTrayNotifyOnSta();
     StopIpcPipeServer();
     hotkey_router_.Shutdown();
     input_hook_.SetImmediateActionInterceptor(nullptr, nullptr);
-    input_hook_.Stop();
     window_snap_mgr_.Shutdown();
 
     config_reload_sub_.Reset();
@@ -903,6 +998,8 @@ void ShellHostApp::Shutdown() noexcept {
     os::ProcessLauncher::SetDiskImageMountResultCallback(nullptr);
 
     // 2. Shutdown all 7 L4 modules in strict reverse order
+    //    Keep UiAccessClient alive across module shutdown so WorkspaceManager can
+    //    restore any High-IL windows parked on inactive virtual workspaces.
     const bool is_polite_restart =
         (exit_code_.load(std::memory_order_acquire) ==
          ToExitCodeValue(HostExitCode::RestartRequested));
@@ -920,6 +1017,10 @@ void ShellHostApp::Shutdown() noexcept {
         }
     }
     modules_.clear();
+
+    // 2.5. Now stop the UIAccess helper and local input hook thread cleanly.
+    os::UiAccessClient::Instance().Stop();
+    input_hook_.Stop();
 
     // 3. Destroy Host Control Window & Heartbeat Timer
     ++lockscreen_sync_gen_;
@@ -1049,7 +1150,7 @@ void ShellHostApp::RequestExit(HostExitCode exit_code) noexcept {
 
 bool ShellHostApp::CreateHostControlWindow() {
     os::WindowCreateParams params{};
-    params.class_name = drop_bridge::kHostControlWindowClassName;
+    params.class_name = kHostControlWindowClassName;
     params.window_name = L"LiteShell Host Control";
     params.style = WS_POPUP;
     params.ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -1090,10 +1191,6 @@ bool ShellHostApp::CreateHostControlWindow() {
     wpd_dev_notify_ = ::RegisterDeviceNotificationW(hwnd, &wpd_dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     last_logical_drives_mask_ = ::GetLogicalDrives();
-    drive_topology_bridge_msg_ = ::RegisterWindowMessageW(drop_bridge::kDriveTopologyBridgeMsgName);
-    if (drive_topology_bridge_msg_ != 0) {
-        (void)::ChangeWindowMessageFilterEx(hwnd, drive_topology_bridge_msg_, MSGFLT_ALLOW, nullptr);
-    }
 
     battery_pct_notify_ = ::RegisterPowerSettingNotification(
         hwnd, &GUID_BATTERY_PERCENTAGE_REMAINING, DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -1303,17 +1400,6 @@ std::optional<LRESULT> ShellHostApp::OnHostWindowMessage(
     UINT msg,
     WPARAM wparam,
     LPARAM lparam) {
-    if (drive_topology_bridge_msg_ != 0 && msg == drive_topology_bridge_msg_) {
-        const DWORD unit_mask = static_cast<DWORD>(wparam) & 0x03FFFFFFu;
-        const bool is_removal = ((lparam & 0xFFFF) == drop_bridge::kDriveTopologyFlagRemoval);
-        const bool is_media = ((lparam & drop_bridge::kDriveTopologyFlagMedia) != 0);
-        ReconcileLogicalDriveTopology(
-            is_removal ? 0u : unit_mask,
-            is_removal ? unit_mask : 0u,
-            is_media,
-            /*schedule_followup_rescan=*/true);
-        return 0;
-    }
     switch (msg) {
         case WM_TIMER:
             if (wparam == kHeartbeatTimerId) {
@@ -1856,6 +1942,8 @@ bool ShellHostApp::HasAnyOpenTransientPanelOrWindow() const noexcept {
             }
             if (cls == L"Shell_TrayWnd" ||
                 cls == L"Shell_SecondaryTrayWnd" ||
+                cls == kSecondaryTaskbarWindowClass ||
+                cls == kHalfHiddenStripWindowClass ||
                 cls == L"LiteShell_DesktopHostWnd" ||
                 cls == L"LiteShell_HostControlWnd" ||
                 cls == L"LiteShell_ThemeBroadcastListenerWnd" ||
@@ -2215,9 +2303,6 @@ void ShellHostApp::StopIpcPipeServer() noexcept {
     if (ipc_thread_.joinable()) {
         ipc_thread_.join();
     }
-    if (drop_bridge_thread_.joinable()) {
-        drop_bridge_thread_.join();
-    }
 
     if (ipc_stop_event_ != nullptr) {
         ::CloseHandle(ipc_stop_event_);
@@ -2225,281 +2310,41 @@ void ShellHostApp::StopIpcPipeServer() noexcept {
     }
 }
 
-void ShellHostApp::StartDropBridgePipeServer() {
-    if (drop_bridge_thread_.joinable()) {
-        return;
-    }
-    drop_bridge_thread_ = std::thread(&ShellHostApp::DropBridgePipeServerThreadLoop, this);
+void ShellHostApp::RegisterTrayNotifyOnSta() {
+    tray_notify_register_submitted_ = true;
+    thread_pool_.SubmitSta([this]() {
+        if (tray_notify_cookie_ != 0) {
+            return;
+        }
+        auto* factory = new (std::nothrow) HostTrayNotifyClassFactory();
+        if (factory == nullptr) {
+            return;
+        }
+        DWORD cookie = 0;
+        const HRESULT hr = ::CoRegisterClassObject(
+            kClsidTrayNotify,
+            factory,
+            CLSCTX_LOCAL_SERVER,
+            REGCLS_MULTIPLEUSE,
+            &cookie);
+        factory->Release();
+        if (SUCCEEDED(hr)) {
+            tray_notify_cookie_ = cookie;
+        }
+    });
 }
 
-void ShellHostApp::StopDropBridgePipeServer() noexcept {
-    ipc_stop_requested_.store(true, std::memory_order_release);
-    if (ipc_stop_event_ != nullptr) {
-        ::SetEvent(ipc_stop_event_);
-    }
-    if (drop_bridge_thread_.joinable()) {
-        drop_bridge_thread_.join();
-    }
-}
-
-void ShellHostApp::DropBridgePipeServerThreadLoop() {
-    using namespace liteshell::drop_bridge;
-
-    HANDLE io_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!io_event) {
+void ShellHostApp::RevokeTrayNotifyOnSta() noexcept {
+    if (!tray_notify_register_submitted_) {
         return;
     }
-
-    const uint32_t self_session_id = GetCurrentSessionId();
-    const std::wstring pipe_name = BuildSessionDropBridgePipeName(self_session_id);
-
-    PSECURITY_DESCRIPTOR sd_with_il = nullptr;
-    PSECURITY_DESCRIPTOR sd_dacl_only = nullptr;
-    (void)BuildSameUserSecurityDescriptor(&sd_with_il, true);
-    (void)BuildSameUserSecurityDescriptor(&sd_dacl_only, false);
-
-    struct ScopedSdFree {
-        PSECURITY_DESCRIPTOR a;
-        PSECURITY_DESCRIPTOR b;
-        HANDLE ev;
-        ~ScopedSdFree() noexcept {
-            if (a != nullptr) ::LocalFree(a);
-            if (b != nullptr) ::LocalFree(b);
-            if (ev != nullptr) ::CloseHandle(ev);
+    tray_notify_register_submitted_ = false;
+    thread_pool_.InvokeStaSync([this]() {
+        if (tray_notify_cookie_ != 0) {
+            ::CoRevokeClassObject(tray_notify_cookie_);
+            tray_notify_cookie_ = 0;
         }
-    } guard{sd_with_il, sd_dacl_only, io_event};
-
-    auto create_pipe = [&]() noexcept -> HANDLE {
-        const DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-        const DWORD pipe_mode =
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        if (sd_with_il != nullptr) {
-            SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd_with_il, FALSE};
-            HANDLE h = ::CreateNamedPipeW(
-                pipe_name.c_str(), open_mode, pipe_mode, 4, 4096, kMaxPayloadBytes, 500, &sa);
-            if (h != INVALID_HANDLE_VALUE) {
-                return h;
-            }
-        }
-        if (sd_dacl_only != nullptr) {
-            SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd_dacl_only, FALSE};
-            return ::CreateNamedPipeW(
-                pipe_name.c_str(), open_mode, pipe_mode, 4, 4096, kMaxPayloadBytes, 500, &sa);
-        }
-        return INVALID_HANDLE_VALUE;
-    };
-
-    HANDLE pipe = create_pipe();
-    std::vector<uint8_t> req_buf;
-    req_buf.resize(kMaxPayloadBytes);
-
-    while (!ipc_stop_requested_.load(std::memory_order_acquire)) {
-        if (pipe == INVALID_HANDLE_VALUE) {
-            if (ipc_stop_event_) {
-                ::WaitForSingleObject(ipc_stop_event_, 200);
-            } else {
-                ::Sleep(200);
-            }
-            pipe = create_pipe();
-            continue;
-        }
-
-        ::ResetEvent(io_event);
-        OVERLAPPED ov{};
-        ov.hEvent = io_event;
-        BOOL connected = ::ConnectNamedPipe(pipe, &ov);
-        if (!connected) {
-            const DWORD err = ::GetLastError();
-            if (err == ERROR_IO_PENDING) {
-                HANDLE waits[2] = {ipc_stop_event_, io_event};
-                const DWORD wr = ::WaitForMultipleObjects(
-                    ipc_stop_event_ ? 2u : 1u,
-                    ipc_stop_event_ ? waits : &io_event,
-                    FALSE,
-                    INFINITE);
-                if (ipc_stop_requested_.load(std::memory_order_acquire) ||
-                    (ipc_stop_event_ && wr == WAIT_OBJECT_0)) {
-                    if (::CancelIoEx(pipe, &ov) != FALSE || ::GetLastError() != ERROR_NOT_FOUND) {
-                        DWORD ignored = 0;
-                        (void)::GetOverlappedResult(pipe, &ov, &ignored, TRUE);
-                    }
-                    break;
-                }
-                DWORD dummy = 0;
-                connected = ::GetOverlappedResult(pipe, &ov, &dummy, FALSE);
-            } else if (err == ERROR_PIPE_CONNECTED) {
-                connected = TRUE;
-            }
-        }
-
-        if (!connected) {
-            ::DisconnectNamedPipe(pipe);
-            continue;
-        }
-
-        ULONG client_session = 0;
-        if (!::GetNamedPipeClientSessionId(pipe, &client_session) ||
-            client_session != self_session_id) {
-            ::DisconnectNamedPipe(pipe);
-            continue;
-        }
-
-        while (!ipc_stop_requested_.load(std::memory_order_acquire)) {
-            ::ResetEvent(io_event);
-            OVERLAPPED rov{};
-            rov.hEvent = io_event;
-            DWORD bytes_read = 0;
-            BOOL rok = ::ReadFile(
-                pipe, req_buf.data(), static_cast<DWORD>(req_buf.size()), &bytes_read, &rov);
-            if (!rok) {
-                const DWORD rerr = ::GetLastError();
-                if (rerr == ERROR_IO_PENDING) {
-                    HANDLE waits[2] = {ipc_stop_event_, io_event};
-                    const DWORD wr = ::WaitForMultipleObjects(
-                        ipc_stop_event_ ? 2u : 1u,
-                        ipc_stop_event_ ? waits : &io_event,
-                        FALSE,
-                        INFINITE);
-                    if (ipc_stop_requested_.load(std::memory_order_acquire) ||
-                        (ipc_stop_event_ && wr == WAIT_OBJECT_0)) {
-                        if (::CancelIoEx(pipe, &rov) != FALSE || ::GetLastError() != ERROR_NOT_FOUND) {
-                            DWORD ignored = 0;
-                            (void)::GetOverlappedResult(pipe, &rov, &ignored, TRUE);
-                        }
-                        break;
-                    }
-                    rok = ::GetOverlappedResult(pipe, &rov, &bytes_read, FALSE);
-                }
-            }
-            if (!rok || bytes_read < sizeof(DropBridgeRequestHeader)) {
-                break;
-            }
-
-            DropBridgeRequestHeader hdr{};
-            std::memcpy(&hdr, req_buf.data(), sizeof(hdr));
-            if (hdr.magic != kProtocolMagic) {
-                break;
-            }
-
-            const uint64_t expected_bytes =
-                sizeof(DropBridgeRequestHeader) +
-                static_cast<uint64_t>(hdr.stage_root_chars) * sizeof(wchar_t) +
-                static_cast<uint64_t>(hdr.paths_blob_chars) * sizeof(wchar_t);
-            if (expected_bytes > bytes_read) {
-                break;
-            }
-
-            const wchar_t* wstr_ptr =
-                reinterpret_cast<const wchar_t*>(req_buf.data() + sizeof(DropBridgeRequestHeader));
-            std::wstring stage_root(wstr_ptr, hdr.stage_root_chars);
-            const wchar_t* blob_ptr = wstr_ptr + hdr.stage_root_chars;
-            std::vector<std::wstring> paths;
-            paths.reserve((std::min<uint32_t>)(hdr.path_count, 4096u));
-            size_t pos = 0;
-            while (pos < hdr.paths_blob_chars && paths.size() < hdr.path_count) {
-                size_t end = pos;
-                while (end < hdr.paths_blob_chars && blob_ptr[end] != L'\0') {
-                    ++end;
-                }
-                if (end > pos) {
-                    paths.emplace_back(blob_ptr + pos, end - pos);
-                }
-                pos = end + 1;
-            }
-
-            const auto op = static_cast<DropBridgeOp>(hdr.op);
-            const HWND target_hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hdr.target_hwnd));
-            const PointI screen_pt{hdr.screen_x, hdr.screen_y};
-            const DWORD key_state = hdr.key_state;
-            const DWORD allowed = hdr.allowed_effects;
-            const bool has_virtual = (hdr.flags & kFlagHasVirtualOrDeferred) != 0;
-            const bool is_staged = (hdr.flags & kFlagIsStagedTemp) != 0;
-
-            struct DispatchState {
-                std::mutex mtx;
-                std::condition_variable cv;
-                bool done{false};
-                DWORD result_effect{DROPEFFECT_NONE};
-            };
-            auto state = std::make_shared<DispatchState>();
-            event_bus_.PostCallbackToMainThread(
-                [state, op, target_hwnd, screen_pt, key_state, allowed, has_virtual, is_staged,
-                 paths = std::move(paths), stage_root = std::move(stage_root)]() {
-                    DWORD eff = DROPEFFECT_NONE;
-                    if (op == DropBridgeOp::DragEnter || op == DropBridgeOp::DragOver) {
-                        eff = shell_view::OleDragDropEngine::DispatchBridgedDragHover(
-                            target_hwnd,
-                            screen_pt,
-                            key_state,
-                            allowed,
-                            paths,
-                            has_virtual,
-                            op == DropBridgeOp::DragEnter);
-                    } else if (op == DropBridgeOp::DragLeave) {
-                        shell_view::OleDragDropEngine::DispatchBridgedDragLeave(target_hwnd);
-                    } else if (op == DropBridgeOp::Drop) {
-                        eff = shell_view::OleDragDropEngine::DispatchBridgedDrop(
-                            target_hwnd,
-                            screen_pt,
-                            key_state,
-                            allowed,
-                            paths,
-                            is_staged,
-                            stage_root);
-                    }
-                    {
-                        std::lock_guard lock(state->mtx);
-                        state->result_effect = eff;
-                        state->done = true;
-                    }
-                    state->cv.notify_one();
-                });
-
-            const auto timeout = (op == DropBridgeOp::Drop)
-                ? std::chrono::milliseconds(10000)
-                : std::chrono::milliseconds(1000);
-            DWORD out_effect = DROPEFFECT_NONE;
-            {
-                std::unique_lock lock(state->mtx);
-                (void)state->cv.wait_for(lock, timeout, [&]() {
-                    return state->done || ipc_stop_requested_.load(std::memory_order_acquire);
-                });
-                out_effect = state->result_effect;
-            }
-
-            DropBridgeResponse resp{kProtocolMagic, out_effect};
-            ::ResetEvent(io_event);
-            OVERLAPPED wov{};
-            wov.hEvent = io_event;
-            DWORD bytes_written = 0;
-            BOOL wok = ::WriteFile(pipe, &resp, sizeof(resp), &bytes_written, &wov);
-            if (!wok && ::GetLastError() == ERROR_IO_PENDING) {
-                HANDLE waits[2] = {ipc_stop_event_, io_event};
-                const DWORD wr = ::WaitForMultipleObjects(
-                    ipc_stop_event_ ? 2u : 1u,
-                    ipc_stop_event_ ? waits : &io_event,
-                    FALSE,
-                    1000);
-                if (wr == WAIT_OBJECT_0 + (ipc_stop_event_ ? 1u : 0u)) {
-                    wok = ::GetOverlappedResult(pipe, &wov, &bytes_written, FALSE);
-                } else {
-                    if (::CancelIoEx(pipe, &wov) != FALSE || ::GetLastError() != ERROR_NOT_FOUND) {
-                        DWORD ignored = 0;
-                        (void)::GetOverlappedResult(pipe, &wov, &ignored, TRUE);
-                    }
-                }
-            }
-            if (!wok) {
-                break;
-            }
-        }
-
-        ::DisconnectNamedPipe(pipe);
-    }
-
-    if (pipe != INVALID_HANDLE_VALUE) {
-        ::CloseHandle(pipe);
-    }
+    });
 }
 
 void ShellHostApp::IpcPipeServerThreadLoop() {
@@ -2511,19 +2356,15 @@ void ShellHostApp::IpcPipeServerThreadLoop() {
     const uint32_t self_session_id = GetCurrentSessionId();
     const std::wstring pipe_name = BuildSessionHostIpcPipeName(self_session_id);
 
-    PSECURITY_DESCRIPTOR sd_with_il = nullptr;
-    PSECURITY_DESCRIPTOR sd_dacl_only = nullptr;
-    (void)BuildSameUserSecurityDescriptor(&sd_with_il, true);
-    (void)BuildSameUserSecurityDescriptor(&sd_dacl_only, false);
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    (void)BuildSameUserSecurityDescriptor(&sd, false);
 
     struct ScopedSdFree {
-        PSECURITY_DESCRIPTOR a;
-        PSECURITY_DESCRIPTOR b;
+        PSECURITY_DESCRIPTOR p;
         ~ScopedSdFree() noexcept {
-            if (a != nullptr) ::LocalFree(a);
-            if (b != nullptr) ::LocalFree(b);
+            if (p != nullptr) ::LocalFree(p);
         }
-    } sd_guard{sd_with_il, sd_dacl_only};
+    } sd_guard{sd};
 
     constexpr DWORD kPipeBufferBytes = static_cast<DWORD>(kMaxIpcCommandChars * sizeof(wchar_t));
 
@@ -2534,28 +2375,8 @@ void ShellHostApp::IpcPipeServerThreadLoop() {
         const DWORD pipe_mode =
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
 
-        if (sd_with_il != nullptr) {
-            SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd_with_il, FALSE};
-            HANDLE h = ::CreateNamedPipeW(
-                pipe_name.c_str(),
-                open_mode,
-                pipe_mode,
-                kMaxIpcPipeInstances,
-                kPipeBufferBytes,
-                kPipeBufferBytes,
-                500,
-                &sa);
-            if (h != INVALID_HANDLE_VALUE) {
-                return h;
-            }
-            const DWORD err = ::GetLastError();
-            if (err == ERROR_ACCESS_DENIED) {
-                return INVALID_HANDLE_VALUE;
-            }
-        }
-
-        if (sd_dacl_only != nullptr) {
-            SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd_dacl_only, FALSE};
+        if (sd != nullptr) {
+            SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd, FALSE};
             return ::CreateNamedPipeW(
                 pipe_name.c_str(),
                 open_mode,

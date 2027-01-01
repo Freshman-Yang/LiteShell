@@ -199,6 +199,7 @@ private:
     bool backdrop_active_ = false;
     bool is_mouse_inside_ = false;
     bool is_submenu_hovered_ = false;
+    bool outside_watch_mouse_was_down_ = false;
     ActiveMenuKind active_kind_ = ActiveMenuKind::None;
     HMONITOR active_monitor_ = nullptr;
     RectI active_anchor_rect_{};

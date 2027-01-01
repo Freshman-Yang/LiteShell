@@ -152,6 +152,8 @@ namespace {
         EqualsCaseInsensitive(filename, L"msiexec.exe") ||
         EqualsCaseInsensitive(filename, L"LiteShell.Host.exe") ||
         EqualsCaseInsensitive(filename, L"LiteShell.Watchdog.exe") ||
+        EqualsCaseInsensitive(filename, L"LiteShell.UIAccess.exe") ||
+        EqualsCaseInsensitive(filename, L"LiteShell.Worker.exe") ||
         EqualsCaseInsensitive(filename, L"LiteLauncher.exe") ||
         FindSubstringCaseInsensitive(filename, L"unins") == 0 ||
         FindSubstringCaseInsensitive(filename, L"uninstall") >= 0) {

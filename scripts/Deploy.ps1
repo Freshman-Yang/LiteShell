@@ -1533,57 +1533,68 @@ function Stop-RunningLiteShellGracefully {
         Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
     $hosts = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
         Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
+    $uiAccesses = @(Get-Process -Name "LiteShell.UIAccess" -ErrorAction SilentlyContinue |
+        Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
+    $workers = @(Get-Process -Name "LiteShell.Worker" -ErrorAction SilentlyContinue |
+        Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
 
-    if ($watchdogs.Count -eq 0 -and $hosts.Count -eq 0) {
+    if ($watchdogs.Count -eq 0 -and $hosts.Count -eq 0 -and $uiAccesses.Count -eq 0 -and $workers.Count -eq 0) {
         return $false
     }
 
-    Write-Host "[Deploy] Detected running LiteShell instance (Watchdog=$($watchdogs.Count), Host=$($hosts.Count)). Stopping cleanly..." -ForegroundColor Yellow
+    Write-Host "[Deploy] Detected running LiteShell instance (Watchdog=$($watchdogs.Count), Host=$($hosts.Count), UIAccess=$($uiAccesses.Count), Worker=$($workers.Count)). Stopping cleanly..." -ForegroundColor Yellow
 
     # 1. Request clean IPC exit first so Host flushes state/*.toml and Watchdog exits cleanly without launching Explorer
-    $pipeNames = New-Object System.Collections.Generic.HashSet[string]
-    $selfSessionId = (Get-Process -Id $PID).SessionId
-    [void]$pipeNames.Add("LiteShell_Host_CommandPipe_S$selfSessionId")
-    if ($SessionId -ge 0) {
-        [void]$pipeNames.Add("LiteShell_Host_CommandPipe_S$SessionId")
-    }
-    foreach ($hp in $hosts) {
-        [void]$pipeNames.Add("LiteShell_Host_CommandPipe_S$($hp.SessionId)")
-    }
-    [void]$pipeNames.Add("LiteShell_Host_CommandPipe")
+    if ($watchdogs.Count -gt 0 -or $hosts.Count -gt 0) {
+        $pipeNames = New-Object System.Collections.Generic.HashSet[string]
+        $selfSessionId = (Get-Process -Id $PID).SessionId
+        [void]$pipeNames.Add("LiteShell_Host_CommandPipe_S$selfSessionId")
+        if ($SessionId -ge 0) {
+            [void]$pipeNames.Add("LiteShell_Host_CommandPipe_S$SessionId")
+        }
+        foreach ($hp in $hosts) {
+            [void]$pipeNames.Add("LiteShell_Host_CommandPipe_S$($hp.SessionId)")
+        }
+        [void]$pipeNames.Add("LiteShell_Host_CommandPipe")
 
-    $exitCmd = if ($PreserveIme) { "LiteShell.Host.exe --exit --preserve-ime`0" } else { "LiteShell.Host.exe --exit`0" }
-    $payload = [System.Text.Encoding]::Unicode.GetBytes($exitCmd)
-    foreach ($pn in $pipeNames) {
-        try {
-            $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pn, [System.IO.Pipes.PipeDirection]::Out)
-            $pipe.Connect(180)
-            $pipe.Write($payload, 0, $payload.Length)
-            $pipe.Flush()
-            $pipe.Dispose()
-        } catch {
-            # Pipe unavailable; continue to next candidate
+        $exitCmd = if ($PreserveIme) { "LiteShell.Host.exe --exit --preserve-ime`0" } else { "LiteShell.Host.exe --exit`0" }
+        $payload = [System.Text.Encoding]::Unicode.GetBytes($exitCmd)
+        foreach ($pn in $pipeNames) {
+            try {
+                $pipe = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pn, [System.IO.Pipes.PipeDirection]::Out)
+                $pipe.Connect(180)
+                $pipe.Write($payload, 0, $payload.Length)
+                $pipe.Flush()
+                $pipe.Dispose()
+            } catch {
+                # Pipe unavailable; continue to next candidate
+            }
+        }
+
+        $deadline = (Get-Date).AddMilliseconds(2200)
+        while ((Get-Date) -lt $deadline) {
+            $remW = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
+                Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
+            $remH = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
+                Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
+            $remUi = @(Get-Process -Name "LiteShell.UIAccess" -ErrorAction SilentlyContinue |
+                Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
+            if ($remW.Count -eq 0 -and $remH.Count -eq 0 -and $remUi.Count -eq 0) {
+                break
+            }
+            Start-Sleep -Milliseconds 120
         }
     }
 
-    $deadline = (Get-Date).AddMilliseconds(2200)
-    while ((Get-Date) -lt $deadline) {
-        $remW = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
-            Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
-        $remH = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
-            Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
-        if ($remW.Count -eq 0 -and $remH.Count -eq 0) {
-            break
-        }
-        Start-Sleep -Milliseconds 120
-    }
-
-    # 2. Force-terminate Watchdog FIRST (prevents Watchdog respawning Host or tripping Explorer fallback), then Host & any Worker
+    # 2. Force-terminate Watchdog FIRST (prevents Watchdog respawning Host or tripping Explorer fallback), then Host, UIAccess & any Worker
     Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
         Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId } |
         Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 100
     Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
+        Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "LiteShell.UIAccess" -ErrorAction SilentlyContinue |
         Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId } |
         Stop-Process -Force -ErrorAction SilentlyContinue
     Get-Process -Name "LiteShell.Worker" -ErrorAction SilentlyContinue |
@@ -1597,9 +1608,11 @@ function Stop-RunningLiteShellGracefully {
             Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
         $remH = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
             Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
+        $remUi = @(Get-Process -Name "LiteShell.UIAccess" -ErrorAction SilentlyContinue |
+            Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
         $remWk = @(Get-Process -Name "LiteShell.Worker" -ErrorAction SilentlyContinue |
             Where-Object { $SessionId -lt 0 -or $_.SessionId -eq $SessionId })
-        if ($remW.Count -eq 0 -and $remH.Count -eq 0 -and $remWk.Count -eq 0) {
+        if ($remW.Count -eq 0 -and $remH.Count -eq 0 -and $remUi.Count -eq 0 -and $remWk.Count -eq 0) {
             break
         }
         Start-Sleep -Milliseconds 100
@@ -1876,13 +1889,13 @@ function Start-LiteShellInInteractiveSession {
     } else {
         "$env:SystemRoot\System32"
     }
-    $requiresShellExecWrapper = ($procBaseName -ieq "LiteShell.Host")
+    $requiresShellExecWrapper = ($procBaseName -ieq "LiteShell.UIAccess")
 
     # Standard (non-elevated) interactive user path:
-    # - For UIAccess-enabled LiteShell.Host.exe, Start-Process invokes ShellExecuteExW
+    # - For UIAccess-enabled LiteShell.UIAccess.exe, Start-Process invokes ShellExecuteExW
     #   so Windows AppInfo mints the Medium+UIAccess token cleanly.
-    # - For LiteShell.Watchdog.exe / explorer.exe (uiAccess="false"), prefer WMI Win32_Process.Create
-    #   to break out of any caller Job Object, falling back to Start-Process.
+    # - For LiteShell.Watchdog.exe / LiteShell.Host.exe / explorer.exe (uiAccess="false"),
+    #   prefer WMI Win32_Process.Create to break out of any caller Job Object, falling back to Start-Process.
     if (-not (Test-IsAdministrator)) {
         if (-not $requiresShellExecWrapper) {
             $cmdLine = if ([string]::IsNullOrWhiteSpace($Arguments)) { "`"$ExePath`"" } else { "`"$ExePath`" $Arguments" }
@@ -2102,10 +2115,12 @@ function Deploy-And-SignBinaries {
     $hostSrc = Join-Path $SourcePayloadDir "LiteShell.Host.exe"
     $watchdogSrc = Join-Path $SourcePayloadDir "LiteShell.Watchdog.exe"
     $workerSrc = Join-Path $SourcePayloadDir "LiteShell.Worker.exe"
+    $uiAccessSrc = Join-Path $SourcePayloadDir "LiteShell.UIAccess.exe"
 
     $hostDst = Join-Path $TargetDeployDir "LiteShell.Host.exe"
     $watchdogDst = Join-Path $TargetDeployDir "LiteShell.Watchdog.exe"
     $workerDst = Join-Path $TargetDeployDir "LiteShell.Worker.exe"
+    $uiAccessDst = Join-Path $TargetDeployDir "LiteShell.UIAccess.exe"
     $uninstallDst = Join-Path $TargetDeployDir "Uninstall.ps1"
     $setupDst = Join-Path $TargetDeployDir "LiteShell.Setup.exe"
     $deployDst = Join-Path $TargetDeployDir "Deploy.ps1"
@@ -2129,6 +2144,7 @@ function Deploy-And-SignBinaries {
     $hostStaged = Join-Path $stagingDir "LiteShell.Host.exe"
     $watchdogStaged = Join-Path $stagingDir "LiteShell.Watchdog.exe"
     $workerStaged = Join-Path $stagingDir "LiteShell.Worker.exe"
+    $uiAccessStaged = Join-Path $stagingDir "LiteShell.UIAccess.exe"
     $uninstallStaged = Join-Path $stagingDir "Uninstall.ps1"
     $setupStaged = Join-Path $stagingDir "LiteShell.Setup.exe"
     $deployStaged = Join-Path $stagingDir "Deploy.ps1"
@@ -2139,6 +2155,7 @@ function Deploy-And-SignBinaries {
         Copy-FileWithRetry -Source $hostSrc -Destination $hostStaged
         Copy-FileWithRetry -Source $watchdogSrc -Destination $watchdogStaged
         Copy-FileWithRetry -Source $workerSrc -Destination $workerStaged
+        Copy-FileWithRetry -Source $uiAccessSrc -Destination $uiAccessStaged
         Copy-FileWithRetry -Source $UninstallSourcePath -Destination $uninstallStaged
         if ($hasSetupSrc) {
             Copy-FileWithRetry -Source $SetupSourcePath -Destination $setupStaged
@@ -2149,7 +2166,7 @@ function Deploy-And-SignBinaries {
 
         # Clear Mark-of-the-Web (Zone.Identifier) inherited from browser-downloaded ZIP archives
         # before Authenticode signing and Winlogon\Shell registration.
-        $filesToUnblock = @($hostStaged, $watchdogStaged, $workerStaged, $uninstallStaged)
+        $filesToUnblock = @($hostStaged, $watchdogStaged, $workerStaged, $uiAccessStaged, $uninstallStaged)
         if ($hasSetupSrc) { $filesToUnblock += $setupStaged }
         if ($hasDeploySrc) { $filesToUnblock += $deployStaged }
         foreach ($stagedFile in $filesToUnblock) {
@@ -2159,7 +2176,7 @@ function Deploy-And-SignBinaries {
             }
         }
 
-        # Only Authenticode-sign core runtime executables (Host/Watchdog/Worker).
+        # Only Authenticode-sign core runtime executables (Host/Watchdog/Worker/UIAccess).
         # Intentionally do NOT sign LiteShell.Setup.exe (uiAccess="false") or Deploy.ps1 with the
         # local UIAccess root cert so Setup.exe can never be abused as a signed proxy binary.
         # Use an ephemeral non-exportable 10-year key: destroy the private key right after signing
@@ -2170,7 +2187,7 @@ function Deploy-And-SignBinaries {
             try {
                 $cert = New-EphemeralUIAccessCodeSigningCert
                 $newSigningCertThumbprint = $cert.Thumbprint
-                foreach ($bin in @($hostStaged, $watchdogStaged, $workerStaged)) {
+                foreach ($bin in @($hostStaged, $watchdogStaged, $workerStaged, $uiAccessStaged)) {
                     $sig = Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256
                     if ($sig.Status -ne "Valid") {
                         throw "Authenticode signing failed for '$bin': $($sig.StatusMessage)"
@@ -2213,7 +2230,7 @@ function Deploy-And-SignBinaries {
 
         $backedUpFiles = @()
         New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null
-        foreach ($liveFile in @($hostDst, $watchdogDst, $workerDst, $uninstallDst, $deployDst)) {
+        foreach ($liveFile in @($hostDst, $watchdogDst, $workerDst, $uiAccessDst, $uninstallDst, $deployDst)) {
             if (Test-Path -LiteralPath $liveFile -PathType Leaf) {
                 $backupTarget = Join-Path $rollbackDir (Split-Path -Leaf $liveFile)
                 Copy-FileWithRetry -Source $liveFile -Destination $backupTarget
@@ -2226,6 +2243,7 @@ function Deploy-And-SignBinaries {
             Copy-FileWithRetry -Source $hostStaged -Destination $hostDst
             Copy-FileWithRetry -Source $watchdogStaged -Destination $watchdogDst
             Copy-FileWithRetry -Source $workerStaged -Destination $workerDst
+            Copy-FileWithRetry -Source $uiAccessStaged -Destination $uiAccessDst
             Copy-FileWithRetry -Source $uninstallStaged -Destination $uninstallDst
             if ($hasDeploySrc) {
                 Copy-FileWithRetry -Source $deployStaged -Destination $deployDst
@@ -2382,123 +2400,106 @@ function Test-LiteShellSustainedLiveness {
     $trackedWatchdogPid = -1
     $hHost = [IntPtr]::Zero
     $hWatchdog = [IntPtr]::Zero
-    $elevationRequiredCode = 0xC000042CL # STATUS_ELEVATION_REQUIRED (transient uiAccess elevation probe stub)
 
     try {
-        while ($true) {
-            # Phase 1: Wait for Watchdog + Host to appear (and own desktop/tray windows when on Default desktop)
-            while ((Get-Date) -lt $appearDeadline) {
-                $wProcs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.SessionId -eq $SessionId })
-                $hProcs = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.SessionId -eq $SessionId })
+        # Phase 1: Wait for Watchdog + Host to appear (and own desktop/tray windows when on Default desktop)
+        while ((Get-Date) -lt $appearDeadline) {
+            $wProcs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
+                Where-Object { $_.SessionId -eq $SessionId })
+            $hProcs = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
+                Where-Object { $_.SessionId -eq $SessionId })
 
-                if ($hWatchdog -eq [IntPtr]::Zero -and $wProcs.Count -gt 0) {
-                    $trackedWatchdogPid = [int]$wProcs[0].Id
-                    $hWatchdog = [LiteShellDeployWin32]::OpenProcessForQuery($trackedWatchdogPid)
-                }
+            if ($hWatchdog -eq [IntPtr]::Zero -and $wProcs.Count -gt 0) {
+                $trackedWatchdogPid = [int]$wProcs[0].Id
+                $hWatchdog = [LiteShellDeployWin32]::OpenProcessForQuery($trackedWatchdogPid)
+            }
 
-                $wOk = (-not $RequireWatchdog) -or ($wProcs.Count -gt 0)
-                $hOk = $hProcs.Count -gt 0
+            $wOk = (-not $RequireWatchdog) -or ($wProcs.Count -gt 0)
+            $hOk = $hProcs.Count -gt 0
 
-                if ($wOk -and $hOk) {
-                    if ($canQueryDesktopWindows) {
-                        $ctrlWnd = [LiteShellDeployWin32]::FindWindowByClass("LiteShell_HostControlWnd")
-                        $desktopWnd = [LiteShellDeployWin32]::FindWindowByClass("LiteShell_DesktopHostWnd")
-                        $trayWnd = [LiteShellDeployWin32]::FindWindowByClass("Shell_TrayWnd")
+            if ($wOk -and $hOk) {
+                if ($canQueryDesktopWindows) {
+                    $ctrlWnd = [LiteShellDeployWin32]::FindWindowByClass("LiteShell_HostControlWnd")
+                    $desktopWnd = [LiteShellDeployWin32]::FindWindowByClass("LiteShell_DesktopHostWnd")
+                    $trayWnd = [LiteShellDeployWin32]::FindWindowByClass("Shell_TrayWnd")
 
-                        $windowsReady = ($ctrlWnd -ne [IntPtr]::Zero) -and ($desktopWnd -ne [IntPtr]::Zero) -and ($trayWnd -ne [IntPtr]::Zero)
-                        $readyPid = -1
-                        if ($windowsReady) {
-                            [uint32]$trayOwnerPid = 0
-                            [void][LiteShellDeployWin32]::GetWindowThreadProcessId($trayWnd, [ref]$trayOwnerPid)
-                            $ownerMatch = @($hProcs | Where-Object { [uint32]$_.Id -eq $trayOwnerPid })
-                            if ($ownerMatch.Count -eq 0 -or [LiteShellDeployWin32]::FindAllWindowsByClass("Progman").Length -gt 0) {
-                                $windowsReady = $false
-                            } else {
-                                $readyPid = [int]$trayOwnerPid
-                            }
+                    $windowsReady = ($ctrlWnd -ne [IntPtr]::Zero) -and ($desktopWnd -ne [IntPtr]::Zero) -and ($trayWnd -ne [IntPtr]::Zero)
+                    $readyPid = -1
+                    if ($windowsReady) {
+                        [uint32]$trayOwnerPid = 0
+                        [void][LiteShellDeployWin32]::GetWindowThreadProcessId($trayWnd, [ref]$trayOwnerPid)
+                        $ownerMatch = @($hProcs | Where-Object { [uint32]$_.Id -eq $trayOwnerPid })
+                        if ($ownerMatch.Count -eq 0 -or [LiteShellDeployWin32]::FindAllWindowsByClass("Progman").Length -gt 0) {
+                            $windowsReady = $false
+                        } else {
+                            $readyPid = [int]$trayOwnerPid
                         }
+                    }
 
-                        if ($windowsReady -and $readyPid -gt 0) {
-                            if ($hHost -ne [IntPtr]::Zero) {
-                                [LiteShellDeployWin32]::CloseNativeHandle($hHost)
-                                $hHost = [IntPtr]::Zero
-                            }
-                            $trackedHostPid = $readyPid
-                            $hHost = [LiteShellDeployWin32]::OpenProcessForQuery($trackedHostPid)
-                            break
-                        }
-                    } else {
-                        # Prefer the newest Host PID in case a transient elevation-probe stub is exiting
-                        $candidate = $hProcs | Sort-Object StartTime -Descending -ErrorAction SilentlyContinue | Select-Object -First 1
-                        if ($null -eq $candidate) { $candidate = $hProcs[0] }
+                    if ($windowsReady -and $readyPid -gt 0) {
                         if ($hHost -ne [IntPtr]::Zero) {
                             [LiteShellDeployWin32]::CloseNativeHandle($hHost)
                             $hHost = [IntPtr]::Zero
                         }
-                        $trackedHostPid = [int]$candidate.Id
+                        $trackedHostPid = $readyPid
                         $hHost = [LiteShellDeployWin32]::OpenProcessForQuery($trackedHostPid)
                         break
                     }
-                }
-                Start-Sleep -Milliseconds 200
-            }
-
-            if ($trackedHostPid -lt 0) {
-                $elapsed = [int]((Get-Date) - $tStart).TotalMilliseconds
-                $wCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hWatchdog)
-                $hCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hHost)
-                Write-Host "[Liveness] Phase1 timeout after ${elapsed}ms (canQueryDesktop=$canQueryDesktopWindows) Watchdog=$trackedWatchdogPid($wCode) Host=$trackedHostPid($hCode)" -ForegroundColor Yellow
-                return $false
-            }
-
-            $tSustainStart = Get-Date
-            $appearMs = [int]($tSustainStart - $tStart).TotalMilliseconds
-
-            # Phase 2: Verify the exact same Host PID stays alive continuously for $SustainMs and retains Single-Shell Sovereignty
-            $sustainDeadline = $tSustainStart.AddMilliseconds($SustainMs)
-            $retrackStubHost = $false
-            while ((Get-Date) -lt $sustainDeadline) {
-                $wProcs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.SessionId -eq $SessionId })
-                $hAllProcs = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.SessionId -eq $SessionId })
-                $hProcs = @($hAllProcs | Where-Object { $_.Id -eq $trackedHostPid })
-
-                $wOk = (-not $RequireWatchdog) -or ($wProcs.Count -gt 0)
-                if (-not $wOk -or $hProcs.Count -eq 0) {
-                    $hRawCode = [LiteShellDeployWin32]::GetProcessExitCodeRaw($hHost)
-                    $isTransientElevationStub = ($hRawCode -eq $elevationRequiredCode) -or ($hHost -eq [IntPtr]::Zero -and $hAllProcs.Count -gt 0)
-                    if ($wOk -and $hProcs.Count -eq 0 -and $isTransientElevationStub -and (Get-Date) -lt $appearDeadline) {
-                        # Ignore transient uiAccess elevation-probe stub (STATUS_ELEVATION_REQUIRED) and re-track the real Host PID
+                } else {
+                    $candidate = $hProcs | Sort-Object StartTime -Descending -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($null -eq $candidate) { $candidate = $hProcs[0] }
+                    if ($hHost -ne [IntPtr]::Zero) {
                         [LiteShellDeployWin32]::CloseNativeHandle($hHost)
                         $hHost = [IntPtr]::Zero
-                        $trackedHostPid = -1
-                        $retrackStubHost = $true
-                        break
                     }
+                    $trackedHostPid = [int]$candidate.Id
+                    $hHost = [LiteShellDeployWin32]::OpenProcessForQuery($trackedHostPid)
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 200
+        }
+
+        if ($trackedHostPid -lt 0) {
+            $elapsed = [int]((Get-Date) - $tStart).TotalMilliseconds
+            $wCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hWatchdog)
+            $hCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hHost)
+            Write-Host "[Liveness] Phase1 timeout after ${elapsed}ms (canQueryDesktop=$canQueryDesktopWindows) Watchdog=$trackedWatchdogPid($wCode) Host=$trackedHostPid($hCode)" -ForegroundColor Yellow
+            return $false
+        }
+
+        $tSustainStart = Get-Date
+        $appearMs = [int]($tSustainStart - $tStart).TotalMilliseconds
+
+        # Phase 2: Verify the exact same Host PID stays alive continuously for $SustainMs and retains Single-Shell Sovereignty
+        $sustainDeadline = $tSustainStart.AddMilliseconds($SustainMs)
+        while ((Get-Date) -lt $sustainDeadline) {
+            $wProcs = @(Get-Process -Name "LiteShell.Watchdog" -ErrorAction SilentlyContinue |
+                Where-Object { $_.SessionId -eq $SessionId })
+            $hAllProcs = @(Get-Process -Name "LiteShell.Host" -ErrorAction SilentlyContinue |
+                Where-Object { $_.SessionId -eq $SessionId })
+            $hProcs = @($hAllProcs | Where-Object { $_.Id -eq $trackedHostPid })
+
+            $wOk = (-not $RequireWatchdog) -or ($wProcs.Count -gt 0)
+            if (-not $wOk -or $hProcs.Count -eq 0) {
+                $sustainMs = [int]((Get-Date) - $tSustainStart).TotalMilliseconds
+                $wCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hWatchdog)
+                $hCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hHost)
+                Write-Host "[Liveness] Phase2 failed at +${sustainMs}ms (Phase1=${appearMs}ms, canQueryDesktop=$canQueryDesktopWindows): WatchdogAlive=$($wProcs.Count)[PID=$trackedWatchdogPid,Exit=$wCode] HostTrackedAlive=$($hProcs.Count)[PID=$trackedHostPid,Exit=$hCode] AllHostPIDs=($($hAllProcs.Id -join ','))" -ForegroundColor Yellow
+                return $false
+            }
+            if ($canQueryDesktopWindows) {
+                $progmCount = [LiteShellDeployWin32]::FindAllWindowsByClass("Progman").Length
+                if ($progmCount -gt 0) {
                     $sustainMs = [int]((Get-Date) - $tSustainStart).TotalMilliseconds
-                    $wCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hWatchdog)
-                    $hCode = [LiteShellDeployWin32]::DescribeProcessExitCode($hHost)
-                    Write-Host "[Liveness] Phase2 failed at +${sustainMs}ms (Phase1=${appearMs}ms, canQueryDesktop=$canQueryDesktopWindows): WatchdogAlive=$($wProcs.Count)[PID=$trackedWatchdogPid,Exit=$wCode] HostTrackedAlive=$($hProcs.Count)[PID=$trackedHostPid,Exit=$hCode] AllHostPIDs=($($hAllProcs.Id -join ','))" -ForegroundColor Yellow
+                    Write-Host "[Liveness] Phase2 failed at +${sustainMs}ms: Progman reappeared (count=$progmCount)" -ForegroundColor Yellow
                     return $false
                 }
-                if ($canQueryDesktopWindows) {
-                    $progmCount = [LiteShellDeployWin32]::FindAllWindowsByClass("Progman").Length
-                    if ($progmCount -gt 0) {
-                        $sustainMs = [int]((Get-Date) - $tSustainStart).TotalMilliseconds
-                        Write-Host "[Liveness] Phase2 failed at +${sustainMs}ms: Progman reappeared (count=$progmCount)" -ForegroundColor Yellow
-                        return $false
-                    }
-                }
-                Start-Sleep -Milliseconds 200
             }
-
-            if (-not $retrackStubHost) {
-                return $true
-            }
+            Start-Sleep -Milliseconds 200
         }
+
+        return $true
     } finally {
         [LiteShellDeployWin32]::CloseNativeHandle($hHost)
         [LiteShellDeployWin32]::CloseNativeHandle($hWatchdog)
@@ -2690,6 +2691,7 @@ try {
     $hostPayloadExe = Join-Path $PayloadDir "LiteShell.Host.exe"
     $watchdogPayloadExe = Join-Path $PayloadDir "LiteShell.Watchdog.exe"
     $workerPayloadExe = Join-Path $PayloadDir "LiteShell.Worker.exe"
+    $uiAccessPayloadExe = Join-Path $PayloadDir "LiteShell.UIAccess.exe"
     $uninstallPayloadPs1 = Join-Path $PayloadDir "Uninstall.ps1"
     $cfgDefaultsDir = Join-Path $PayloadDir "resources\config_defaults"
     $cfgDefaultMain = Join-Path $cfgDefaultsDir "config.toml"
@@ -2707,7 +2709,7 @@ try {
         }
     }
 
-    foreach ($requiredBin in @($hostPayloadExe, $watchdogPayloadExe, $workerPayloadExe)) {
+    foreach ($requiredBin in @($hostPayloadExe, $watchdogPayloadExe, $workerPayloadExe, $uiAccessPayloadExe)) {
         if (-not (Test-Path -LiteralPath $requiredBin -PathType Leaf)) {
             switch ($uiLang) {
                 "zh-CN" { throw "缺少必需的安装文件：'$requiredBin'。请确认已完整解压整个 ZIP 压缩包后再运行安装。" }
@@ -2740,7 +2742,7 @@ try {
     # -------------------------------------------------------------------------
     # Defense 3: Binary PE Architecture & UIAccess Manifest Consistency
     # -------------------------------------------------------------------------
-    foreach ($binPath in @($hostPayloadExe, $watchdogPayloadExe, $workerPayloadExe)) {
+    foreach ($binPath in @($hostPayloadExe, $watchdogPayloadExe, $workerPayloadExe, $uiAccessPayloadExe)) {
         $binArch = Get-PeBinaryArchitecture -FilePath $binPath
         if ($binArch -ne $nativeOsArch) {
             $binName = [System.IO.Path]::GetFileName($binPath)
@@ -2756,15 +2758,15 @@ try {
         }
     }
 
-    $binaryRequiresUIAccess = Test-PeManifestRequiresUIAccess -FilePath $hostPayloadExe
+    $binaryRequiresUIAccess = Test-PeManifestRequiresUIAccess -FilePath $uiAccessPayloadExe
     if ($binaryRequiresUIAccess) {
         if ($NoUIAccess) {
-            throw ("Cannot specify -NoUIAccess: '$hostPayloadExe' was built with uiAccess=`"true`" embedded in its Win32 manifest. " +
+            throw ("Cannot specify -NoUIAccess: '$uiAccessPayloadExe' was built with uiAccess=`"true`" embedded in its Win32 manifest. " +
                    "Windows AppInfo blocks unsigned uiAccess=`"true`" binaries from starting. " +
                    "Omit -NoUIAccess to sign and deploy into '%ProgramFiles%\LiteShell', or rebuild from source with -NoUIAccess for unsigned testing.")
         }
         if (-not (Test-IsUnderTrustedSystemDirectory -TargetDir $DeployDir)) {
-            throw ("Invalid DeployDir '$DeployDir' for UIAccess binary: '$hostPayloadExe' has uiAccess=`"true`" embedded in its Win32 manifest. " +
+            throw ("Invalid DeployDir '$DeployDir' for UIAccess binary: '$uiAccessPayloadExe' has uiAccess=`"true`" embedded in its Win32 manifest. " +
                    "Windows AppInfo requires uiAccess=`"true`" executables to be Authenticode-signed and installed under a trusted system location " +
                    "(such as '%ProgramFiles%\LiteShell'). Use the default DeployDir or rebuild from source with -NoUIAccess.")
         }
@@ -3057,7 +3059,7 @@ try {
         Restore-UserWinlogonShellRegistry -UserSid $InteractiveUserSid
         [void](Stop-RunningLiteShellGracefully -SessionId $targetSessionId)
 
-        $stuckProcs = @(Get-Process -Name "LiteShell.Watchdog", "LiteShell.Host" -ErrorAction SilentlyContinue |
+        $stuckProcs = @(Get-Process -Name "LiteShell.Watchdog", "LiteShell.Host", "LiteShell.UIAccess", "LiteShell.Worker" -ErrorAction SilentlyContinue |
             Where-Object { $_.SessionId -eq $targetSessionId })
         if ($stuckProcs.Count -gt 0 -and (-not (Test-IsAdministrator))) {
             $killArgs = @("/F")

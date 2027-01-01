@@ -2820,7 +2820,11 @@ bool InstallWindowsProductKey(
 }
 
 void LaunchChangeProductKey() {
-    (void)::ShellExecuteW(nullptr, L"open", L"changepk.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    LaunchRequest req{};
+    req.target = L"changepk.exe";
+    req.kind = LaunchTargetKind::Win32App;
+    req.show_cmd = SW_SHOWNORMAL;
+    ProcessLauncher::LaunchAsync(std::move(req));
 }
 
 } // namespace liteshell::os

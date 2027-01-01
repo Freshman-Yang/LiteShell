@@ -7,6 +7,7 @@
 #include "os/services/InputSettingsService.h"
 #include "os/system/PowerAndSession.h"
 #include "os/system/ProcessLauncher.h"
+#include "os/system/UiAccessClient.h"
 #include "shell_view/PinnedItemsManager.h"
 #include "ui/SmoothScrollController.h"
 #include "ui/controls/PopupMenuWindow.h"
@@ -2271,6 +2272,8 @@ void TaskbarContextMenus::OpenMenuInternal(
     }
 
     InstallThreadInputHooks();
+    outside_watch_mouse_was_down_ =
+        os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
     ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, 50, nullptr);
 
     if (visibility_changed_cb_) {
@@ -2308,6 +2311,7 @@ void TaskbarContextMenus::DismissMenu() noexcept {
     is_open_ = false;
     is_mouse_inside_ = false;
     is_submenu_hovered_ = false;
+    outside_watch_mouse_was_down_ = false;
     active_kind_ = ActiveMenuKind::None;
     hovered_index_.reset();
     pressed_index_.reset();
@@ -2710,7 +2714,9 @@ void TaskbarContextMenus::CloseAllGroupWindowsGracefully(const TaskbarAppGroup& 
                     SMTO_ABORTIFHUNG | SMTO_NORMAL,
                     120,
                     &res) == 0) {
-                ::PostMessageW(inst.hwnd, WM_CLOSE, 0, 0);
+                if (!os::uiaccess::PostMessageWithFallback(inst.hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
+                    (void)os::uiaccess::PostMessageWithFallback(inst.hwnd, WM_CLOSE, 0, 0);
+                }
             }
         }
     }
@@ -2732,7 +2738,7 @@ void TaskbarContextMenus::ForceTerminateGroupProcesses(const TaskbarAppGroup& gr
         if (img_path.ends_with(L"ApplicationFrameHost.exe") ||
             img_path.ends_with(L"applicationframehost.exe")) {
             if (inst.hwnd && ::IsWindow(inst.hwnd)) {
-                ::PostMessageW(inst.hwnd, WM_CLOSE, 0, 0);
+                (void)os::uiaccess::PostMessageWithFallback(inst.hwnd, WM_CLOSE, 0, 0);
             }
             continue;
         }
@@ -2957,14 +2963,16 @@ std::optional<LRESULT> TaskbarContextMenus::HandleMessage(
     } else if (msg == WM_CHAR || msg == WM_SYSCHAR) {
         return 0;
     } else if (msg == WM_TIMER && wparam == kTimerIdOutsideWatch && is_open_) {
-        const bool lbtn_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        const bool rbtn_down = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-        const bool mbtn_down = (::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+        const uint32_t input_mask = os::uiaccess::QueryAsyncInputMaskWithFallback();
+        const bool any_mouse_down =
+            (input_mask & liteshell::uiaccess::AsyncInputBit::kPrimaryMouseMask) != 0;
+        const bool mouse_newly_pressed = any_mouse_down && !outside_watch_mouse_was_down_;
+        outside_watch_mouse_was_down_ = any_mouse_down;
         POINT pt{};
         const bool has_cursor = (::GetCursorPos(&pt) != FALSE);
         const PointI screen_pt{pt.x, pt.y};
 
-        if ((lbtn_down || rbtn_down || mbtn_down) && has_cursor) {
+        if (mouse_newly_pressed && has_cursor) {
             const bool in_parent = GetWindowBounds().Contains(screen_pt);
             const bool in_sub =
                 (submenu_window_ && submenu_window_->IsOpen() &&

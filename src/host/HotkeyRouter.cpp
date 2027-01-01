@@ -3,6 +3,7 @@
 #include "common/Logger.h"
 #include "host/HotkeyRouter.h"
 #include "os/services/AccessibilityAndInputService.h"
+#include "os/system/UiAccessClient.h"
 #include "shell_view/DesktopNamespaceModel.h"
 
 namespace liteshell::host {
@@ -815,7 +816,7 @@ void HotkeyRouter::DispatchHotkeyAction(uint32_t raw_action_id) {
         case HotkeyActionId::OpenOnScreenKeyboard: {
             HWND osk_hwnd = ::FindWindowW(L"OSKMainClass", nullptr);
             if (osk_hwnd != nullptr && ::IsWindow(osk_hwnd) != FALSE) {
-                ::PostMessageW(osk_hwnd, WM_CLOSE, 0, 0);
+                (void)os::uiaccess::PostMessageWithFallback(osk_hwnd, WM_CLOSE, 0, 0);
             } else {
                 os::LaunchRequest req{};
                 req.target = L"osk.exe";

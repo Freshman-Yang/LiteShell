@@ -121,7 +121,7 @@ inline void EndSeqlockWrite(WorkspaceRecoverySharedHeader* view) noexcept {
 
     std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;";
     sddl += sid_str;
-    sddl += L")S:(ML;;NW;;;ME)";
+    sddl += L")";
     ::LocalFree(sid_str);
 
     return ::ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -259,7 +259,7 @@ inline RestoreShmResult RestoreHostHiddenWindowsNoAlloc() noexcept {
 
 // Watchdog-side RAII pin that creates and holds an open section handle for the entire
 // supervision lifetime so the named pagefile-backed SHM section survives Host crash/exit
-// and remains readable by both Watchdog and any --restore-workspaces-only helper.
+// and remains readable by Watchdog and LiteShell.UIAccess.exe.
 class WatchdogWorkspaceRecoveryPin {
 public:
     WatchdogWorkspaceRecoveryPin() = default;
@@ -457,7 +457,7 @@ private:
 
 // Restores hidden windows recorded in the session recovery shared memory.
 // Any HWND that fails SetWindowPos due to UIPI (e.g. High-IL window from Medium-IL Watchdog)
-// is kept in SHM so a UIAccess=1 Host startup or --restore-workspaces-only helper can unhide it.
+// is kept in SHM so LiteShell.UIAccess.exe can unhide it on Host disconnect or next startup.
 inline RestoreShmResult RestoreHiddenWindowsFromShmEx(
     uint32_t session_id = GetCurrentSessionId()) noexcept {
     RestoreShmResult result{};

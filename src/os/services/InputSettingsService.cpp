@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "os/services/InputSettingsService.h"
+#include "os/system/UiAccessClient.h"
 
 #include "common/ImeCompat.h"
 #include "os/system/ProcessLauncher.h"
@@ -1420,15 +1421,13 @@ ForegroundImeStatus QueryForegroundImeStatus(HWND target_hwnd) noexcept {
         return status;
     }
 
-    DWORD_PTR open_status = 0;
-    DWORD_PTR conv_mode = 0;
-    const LRESULT ok_open = ::SendMessageTimeoutW(
-        ime_hwnd, WM_IME_CONTROL, kImcGetOpenStatus, 0,
-        SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &open_status);
-    const LRESULT ok_conv = ::SendMessageTimeoutW(
-        ime_hwnd, WM_IME_CONTROL, kImcGetConversionMode, 0,
-        SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &conv_mode);
-    if (ok_open != 0 && ok_conv != 0) {
+    LRESULT open_status = 0;
+    LRESULT conv_mode = 0;
+    const bool ok_open = uiaccess::SendImeControlWithFallback(
+        ime_hwnd, kImcGetOpenStatus, 0, 80, &open_status);
+    const bool ok_conv = uiaccess::SendImeControlWithFallback(
+        ime_hwnd, kImcGetConversionMode, 0, 80, &conv_mode);
+    if (ok_open && ok_conv) {
         status.is_chinese_mode = (open_status != 0) && ((conv_mode & IME_CMODE_NATIVE) != 0);
         status.is_full_width = ((conv_mode & IME_CMODE_FULLSHAPE) != 0);
         status.is_chinese_punctuation = ((conv_mode & IME_CMODE_SYMBOL) != 0);
@@ -1445,29 +1444,23 @@ bool SetForegroundImeConversionBit(HWND target_hwnd, DWORD_PTR bit_mask, bool en
         return false;
     }
 
-    DWORD_PTR conv_mode = 0;
-    if (::SendMessageTimeoutW(
-            status.ime_hwnd, WM_IME_CONTROL, kImcGetConversionMode, 0,
-            SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &conv_mode) == 0) {
+    LRESULT conv_mode = 0;
+    if (!uiaccess::SendImeControlWithFallback(
+            status.ime_hwnd, kImcGetConversionMode, 0, 80, &conv_mode)) {
         return false;
     }
 
     // Ensure IME is open when enabling full-width or Chinese punctuation
     if (enable) {
-        DWORD_PTR dummy = 0;
-        (void)::SendMessageTimeoutW(
-            status.ime_hwnd, WM_IME_CONTROL, kImcSetOpenStatus, 1,
-            SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &dummy);
-        conv_mode |= bit_mask;
+        (void)uiaccess::SendImeControlWithFallback(
+            status.ime_hwnd, kImcSetOpenStatus, 1, 80, nullptr);
+        conv_mode |= static_cast<LRESULT>(bit_mask);
     } else {
-        conv_mode &= ~bit_mask;
+        conv_mode &= ~static_cast<LRESULT>(bit_mask);
     }
 
-    DWORD_PTR dummy = 0;
-    return ::SendMessageTimeoutW(
-               status.ime_hwnd, WM_IME_CONTROL, kImcSetConversionMode,
-               static_cast<LPARAM>(conv_mode),
-               SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &dummy) != 0;
+    return uiaccess::SendImeControlWithFallback(
+        status.ime_hwnd, kImcSetConversionMode, static_cast<LPARAM>(conv_mode), 80, nullptr);
 }
 
 } // namespace
@@ -1479,38 +1472,29 @@ bool SetForegroundImeChineseMode(HWND target_hwnd, bool chinese_mode) noexcept {
         return false;
     }
 
-    DWORD_PTR dummy = 0;
     if (chinese_mode) {
-        (void)::SendMessageTimeoutW(
-            status.ime_hwnd, WM_IME_CONTROL, kImcSetOpenStatus, 1,
-            SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &dummy);
-        DWORD_PTR conv_mode = 0;
-        if (::SendMessageTimeoutW(
-                status.ime_hwnd, WM_IME_CONTROL, kImcGetConversionMode, 0,
-                SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &conv_mode) != 0) {
+        (void)uiaccess::SendImeControlWithFallback(
+            status.ime_hwnd, kImcSetOpenStatus, 1, 80, nullptr);
+        LRESULT conv_mode = 0;
+        if (uiaccess::SendImeControlWithFallback(
+                status.ime_hwnd, kImcGetConversionMode, 0, 80, &conv_mode)) {
             conv_mode |= IME_CMODE_NATIVE;
-            (void)::SendMessageTimeoutW(
-                status.ime_hwnd, WM_IME_CONTROL, kImcSetConversionMode,
-                static_cast<LPARAM>(conv_mode),
-                SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &dummy);
+            (void)uiaccess::SendImeControlWithFallback(
+                status.ime_hwnd, kImcSetConversionMode, static_cast<LPARAM>(conv_mode), 80, nullptr);
         }
         return true;
     }
 
-    DWORD_PTR conv_mode = 0;
-    if (::SendMessageTimeoutW(
-            status.ime_hwnd, WM_IME_CONTROL, kImcGetConversionMode, 0,
-            SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &conv_mode) != 0 &&
+    LRESULT conv_mode = 0;
+    if (uiaccess::SendImeControlWithFallback(
+            status.ime_hwnd, kImcGetConversionMode, 0, 80, &conv_mode) &&
         (conv_mode & IME_CMODE_NATIVE) != 0) {
-        conv_mode &= ~static_cast<DWORD_PTR>(IME_CMODE_NATIVE);
-        (void)::SendMessageTimeoutW(
-            status.ime_hwnd, WM_IME_CONTROL, kImcSetConversionMode,
-            static_cast<LPARAM>(conv_mode),
-            SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &dummy);
+        conv_mode &= ~static_cast<LRESULT>(IME_CMODE_NATIVE);
+        (void)uiaccess::SendImeControlWithFallback(
+            status.ime_hwnd, kImcSetConversionMode, static_cast<LPARAM>(conv_mode), 80, nullptr);
     }
-    return ::SendMessageTimeoutW(
-               status.ime_hwnd, WM_IME_CONTROL, kImcSetOpenStatus, 0,
-               SMTO_ABORTIFHUNG | SMTO_NORMAL, 80, &dummy) != 0;
+    return uiaccess::SendImeControlWithFallback(
+        status.ime_hwnd, kImcSetOpenStatus, 0, 80, nullptr);
 }
 
 bool SetForegroundImeFullWidth(HWND target_hwnd, bool full_width) noexcept {
@@ -1581,7 +1565,7 @@ bool SwitchForegroundToInputProfile(HWND target_hwnd, const InputProfileEntry& e
                 }
                 const HKL best_hkl = (preferred_hkl != nullptr) ? preferred_hkl : fallback_hkl;
                 if (best_hkl != nullptr) {
-                    ::PostMessageW(
+                    (void)uiaccess::PostMessageWithFallback(
                         focus_hwnd,
                         WM_INPUTLANGCHANGEREQUEST,
                         0,
@@ -1652,7 +1636,7 @@ bool SwitchForegroundToInputProfile(HWND target_hwnd, const InputProfileEntry& e
     }
 
     if (focus_hwnd != nullptr && ::IsWindow(focus_hwnd) && current_fg_hkl != target_hkl) {
-        ::PostMessageW(
+        (void)uiaccess::PostMessageWithFallback(
             focus_hwnd,
             WM_INPUTLANGCHANGEREQUEST,
             0,

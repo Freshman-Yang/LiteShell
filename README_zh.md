@@ -101,7 +101,7 @@ powershell -ExecutionPolicy Bypass -File "C:\Program Files\LiteShell\Uninstall.p
 - 外部应用尝试打开原版系统设置（`ms-settings:` 协议）时会触发系统报错弹窗。出于安全及防误报考虑，LiteShell 不会劫持 `ms-settings:` 协议；如需调整未接管的系统设置（如更改**默认浏览器**），请先按 `Ctrl + Alt + Shift + E` 切回 Windows 资源管理器。
 - 由于 Windows 11 的 **WGC 整屏采集**依赖 `explorer.exe`，第三方应用无法通过 WGC 录制或共享整个屏幕。录屏软件（如 OBS）请将采集方式改为 **DXGI**；浏览器（如 Chrome、Edge）共享屏幕时请改选**窗口**或**标签页**。
 - 若使用 **Windows 11 自带微软输入法**（拼音 / 五笔），在 LiteShell 运行期间会自动回退至 **Windows 10 兼容模式**，正常退出或卸载后自动恢复。
-- 生产模式部署会在本机现场生成并安装每机独立的自签名代码签名证书（无共享私钥）用于 `uiAccess`，并关闭 `AutoRestartShell`；运行 `Uninstall.ps1` 会自动还原。
+- 部署脚本（`Deploy.ps1`）会在本机现场生成并安装每机独立的自签名代码签名证书（无共享私钥），仅用于最小权限的 `LiteShell.UIAccess.exe` 辅助进程（主进程 `LiteShell.Host.exe` 运行在标准中等完整性级别），并关闭 `AutoRestartShell`；运行 `Uninstall.ps1` 会自动还原。
 
 ## 从源码构建
 

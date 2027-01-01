@@ -142,9 +142,8 @@ private:
     void StartIpcPipeServer();
     void StopIpcPipeServer() noexcept;
     void IpcPipeServerThreadLoop();
-    void StartDropBridgePipeServer();
-    void StopDropBridgePipeServer() noexcept;
-    void DropBridgePipeServerThreadLoop();
+    void RegisterTrayNotifyOnSta();
+    void RevokeTrayNotifyOnSta() noexcept;
     static bool OnImmediateHookAction(uint32_t action_id, void* context) noexcept;
 
     std::atomic<uint32_t> exit_code_{ToExitCodeValue(HostExitCode::CleanExit)};
@@ -216,7 +215,6 @@ private:
     HDEVNOTIFY kbd_dev_notify_{nullptr};
     HDEVNOTIFY vol_dev_notify_{nullptr};
     HDEVNOTIFY wpd_dev_notify_{nullptr};
-    UINT drive_topology_bridge_msg_{0};
     DWORD last_logical_drives_mask_{0};
     HKEY slate_mode_reg_key_{nullptr};
     HANDLE slate_mode_reg_event_{nullptr};
@@ -236,8 +234,9 @@ private:
     HANDLE ipc_stop_event_{nullptr};
     std::thread ipc_thread_;
 
-    // Duplex Named Pipe server for Medium-IL Watchdog OLE Drop Bridge
-    std::thread drop_bridge_thread_;
+    // In-process CLSID_TrayNotify (ITrayNotifyWin8) COM registration state on Host STA thread
+    bool tray_notify_register_submitted_{false};
+    DWORD tray_notify_cookie_{0};
 };
 
 } // namespace liteshell::host

@@ -4,6 +4,7 @@
 #include "common/I18n.h"
 #include "common/Logger.h"
 #include "modules/taskbar/WindowTracker.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/ShellHooks.h"
 
 #include <algorithm>
@@ -112,14 +113,29 @@ namespace {
         return false;
     }
     DWORD_PTR probe_res = 0;
-    return ::SendMessageTimeoutW(
-               hwnd,
-               WM_NULL,
-               0,
-               0,
-               SMTO_ABORTIFHUNG | SMTO_NORMAL,
-               25,
-               &probe_res) != 0;
+    ::SetLastError(0);
+    if (::SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            25,
+            &probe_res) != 0) {
+        return true;
+    }
+    // From Medium IL, UIPI rejects WM_NULL to High-IL windows with ERROR_ACCESS_DENIED;
+    // IsHungAppWindow(hwnd) above has already verified the window is responsive.
+    return ::GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+void FocusDesktopWithFallback(HWND desktop_hwnd) noexcept {
+    if (desktop_hwnd == nullptr || !::IsWindow(desktop_hwnd)) {
+        return;
+    }
+    if (!::SetForegroundWindow(desktop_hwnd)) {
+        (void)os::uiaccess::ActivateWindowViaHelper(desktop_hwnd);
+    }
 }
 
 [[nodiscard]] std::wstring StripExtendedPrefix(std::wstring_view path) {
@@ -220,6 +236,7 @@ bool WorkspaceManager::Initialize(const ShellHostContext& ctx, WindowTracker* wi
     window_tracker_ = window_tracker;
     self_il_rid_ = QueryProcessIntegrityRid(::GetCurrentProcess());
     self_has_uiaccess_ = QueryCurrentProcessHasUIAccess();
+    last_uiaccess_helper_connected_ = os::uiaccess::IsHelperConnected();
     workspaces_.clear();
     window_workspace_map_.clear();
     pinned_all_hwnds_.clear();
@@ -279,6 +296,7 @@ void WorkspaceManager::Shutdown(bool keep_hidden_for_polite_restart) noexcept {
     window_workspace_map_.clear();
     pinned_all_hwnds_.clear();
     elevated_sticky_hwnds_.clear();
+    last_uiaccess_helper_connected_ = false;
     parked_hidden_hwnds_.clear();
     recently_shown_hwnds_.clear();
     parked_owned_hwnds_.clear();
@@ -350,25 +368,38 @@ bool WorkspaceManager::IsProcessElevatedCached(DWORD pid) {
     return is_elevated;
 }
 
+void WorkspaceManager::SyncUiAccessHelperState() noexcept {
+    const bool connected = os::uiaccess::IsHelperConnected();
+    if (connected && !last_uiaccess_helper_connected_) {
+        // UIAccess helper just connected (e.g. shortly after Host startup or after a helper
+        // reconnect). Clear any earlier fallback sticky entries so existing elevated windows
+        // immediately participate in virtual desktop switching.
+        elevated_sticky_hwnds_.clear();
+    }
+    last_uiaccess_helper_connected_ = connected;
+}
+
 bool WorkspaceManager::IsWindowElevatedSticky(HWND hwnd) {
+    SyncUiAccessHelperState();
     if (hwnd == nullptr || !::IsWindow(hwnd)) {
         return false;
     }
     if (elevated_sticky_hwnds_.find(hwnd) != elevated_sticky_hwnds_.end()) {
         return true;
     }
-    // When Host runs with UIAccess=1, win32k UIPI permits controlling High-IL windows;
-    // only windows that actually fail SetWindowPos with ERROR_ACCESS_DENIED become sticky.
-    if (self_has_uiaccess_) {
+    // When Host runs with UIAccess=1 or the UIAccess helper is connected, cross-UIPI
+    // window visibility control is available; only windows that actually fail SetWindowPos
+    // with ERROR_ACCESS_DENIED become sticky.
+    if (self_has_uiaccess_ || last_uiaccess_helper_connected_) {
         return false;
     }
     DWORD pid = 0;
     ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid != 0 && IsProcessElevatedCached(pid)) {
-        elevated_sticky_hwnds_.insert(hwnd);
-        return true;
-    }
-    return false;
+    // Do NOT permanently insert into elevated_sticky_hwnds_ while the helper is simply not
+    // connected yet (e.g. during the ~100ms Host startup window before LiteShell.UIAccess.exe
+    // completes its handshake); report sticky dynamically so pre-existing admin windows become
+    // switchable the instant the helper connects.
+    return (pid != 0 && IsProcessElevatedCached(pid));
 }
 
 uint32_t WorkspaceManager::AssignWindowIfUnassigned(HWND hwnd) {
@@ -484,7 +515,7 @@ bool WorkspaceManager::SetWindowVisibilityAsync(HWND hwnd, bool visible) noexcep
     const UINT flags = (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW) |
                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
                        SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    return ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, flags) != FALSE;
+    return os::uiaccess::SetWindowPosWithFallback(hwnd, nullptr, 0, 0, 0, 0, flags);
 }
 
 bool WorkspaceManager::SetWindowVisibilitySyncIfResponsive(HWND hwnd, bool visible) noexcept {
@@ -496,7 +527,7 @@ bool WorkspaceManager::SetWindowVisibilitySyncIfResponsive(HWND hwnd, bool visib
     if (!IsWindowResponsiveQuick(hwnd)) {
         flags |= SWP_ASYNCWINDOWPOS;
     }
-    return ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, flags) != FALSE;
+    return os::uiaccess::SetWindowPosWithFallback(hwnd, nullptr, 0, 0, 0, 0, flags);
 }
 
 void WorkspaceManager::EnsureWindowShownForActivation(HWND hwnd) noexcept {
@@ -792,7 +823,7 @@ bool WorkspaceManager::CloseWorkspacesInto(
                         desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
                     }
                     if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
-                        ::SetForegroundWindow(desktop_hwnd);
+                        FocusDesktopWithFallback(desktop_hwnd);
                     }
                 }
             }
@@ -1006,6 +1037,7 @@ bool WorkspaceManager::SwitchToWorkspace(uint32_t target_workspace_id, bool show
     }
 
     CancelSingleInstanceLaunchWatch();
+    SyncUiAccessHelperState();
 
     // Prune dead handles without flushing SHM twice (we flush once at end of switch).
     PruneDeadWindows(/*sync_shm=*/false);
@@ -1130,7 +1162,7 @@ bool WorkspaceManager::SwitchToWorkspace(uint32_t target_workspace_id, bool show
                 desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
             }
             if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
-                ::SetForegroundWindow(desktop_hwnd);
+                FocusDesktopWithFallback(desktop_hwnd);
             }
         }
 
@@ -1165,7 +1197,7 @@ bool WorkspaceManager::SwitchToWorkspace(uint32_t target_workspace_id, bool show
             }
             for (HWND h : above_focus) {
                 if (::IsWindow(h)) {
-                    (void)::SetWindowPos(
+                    (void)os::uiaccess::SetWindowPosWithFallback(
                         h,
                         focus_target,
                         0,
@@ -1251,7 +1283,7 @@ bool WorkspaceManager::MoveWindowToWorkspace(
                         desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
                     }
                     if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
-                        ::SetForegroundWindow(desktop_hwnd);
+                        FocusDesktopWithFallback(desktop_hwnd);
                     }
                 }
             }

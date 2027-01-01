@@ -235,7 +235,7 @@ private:
     void StartEntranceAnimation() noexcept;
     void StopEntranceAnimation() noexcept;
     void SwitchActiveTab(Tab tab);
-    void OnMouseMove(int px_x, int px_y);
+    void OnMouseMove(int px_x, int px_y, WPARAM wparam);
     void OnMouseLeave();
     void OnLButtonDown(int px_x, int px_y);
     void OnLButtonUp(int px_x, int px_y);

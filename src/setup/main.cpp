@@ -405,11 +405,13 @@ bool FindExtractedDeployAndPayload(
         const auto host_exe = payload_dir / L"LiteShell.Host.exe";
         const auto watchdog_exe = payload_dir / L"LiteShell.Watchdog.exe";
         const auto worker_exe = payload_dir / L"LiteShell.Worker.exe";
+        const auto uiaccess_exe = payload_dir / L"LiteShell.UIAccess.exe";
         if (FileExistsNoReparse(deploy_ps1.wstring()) &&
             DirExistsNoReparse(payload_dir.wstring()) &&
             FileExistsNoReparse(host_exe.wstring()) &&
             FileExistsNoReparse(watchdog_exe.wstring()) &&
-            FileExistsNoReparse(worker_exe.wstring())) {
+            FileExistsNoReparse(worker_exe.wstring()) &&
+            FileExistsNoReparse(uiaccess_exe.wstring())) {
             out_deploy_ps1 = deploy_ps1;
             out_payload_dir = payload_dir;
             return true;

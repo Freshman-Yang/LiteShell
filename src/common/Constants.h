@@ -30,50 +30,6 @@ inline constexpr wchar_t kHostIpcPipeName[] = L"\\\\.\\pipe\\LiteShell_Host_Comm
     return name;
 }
 
-// Session-scoped named pipe hosted by Medium-IL LiteShell.Watchdog.exe to broker
-// out-of-proc (CLSCTX_LOCAL_SERVER) MSIX PackagedCom IExplorerCommand calls for UIAccess Host.
-inline constexpr wchar_t kWatchdogExtBridgePipeName[] =
-    L"\\\\.\\pipe\\LiteShell_Watchdog_ExtBridge";
-
-[[nodiscard]] inline std::wstring BuildSessionWatchdogExtBridgePipeName(uint32_t session_id) {
-    std::wstring name(kWatchdogExtBridgePipeName);
-    name += L"_S";
-    name += std::to_wstring(session_id);
-    return name;
-}
-
-// Session-scoped named pipe hosted by Medium-IL LiteShell.Watchdog.exe so UIAccess Host
-// (which stays at MediumPlus Mandatory Label) can hand off a strictly restricted process
-// handle (PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION) for
-// emergency force-termination of a hung Host without exposing Host to Medium-IL injection.
-inline constexpr wchar_t kWatchdogHostControlPipeName[] =
-    L"\\\\.\\pipe\\LiteShell_Watchdog_HostControl";
-
-[[nodiscard]] inline std::wstring BuildSessionWatchdogHostControlPipeName(uint32_t session_id) {
-    std::wstring name(kWatchdogHostControlPipeName);
-    name += L"_S";
-    name += std::to_wstring(session_id);
-    return name;
-}
-
-inline constexpr uint32_t kWatchdogHostControlMagic = 0x4C534843u; // "LSHC"
-inline constexpr uint32_t kWatchdogHostControlVersion = 1u;
-
-struct WatchdogHostControlHandoffMessage {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t host_pid;
-    uint32_t reserved;
-    uint64_t handle_value;
-};
-
-struct WatchdogHostControlHandoffAck {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t accepted;
-    uint32_t reserved;
-};
-
 // IPC safety limits (max UTF-16 characters per message & max concurrent pipe server instances).
 inline constexpr size_t kMaxIpcCommandChars = 4096;
 inline constexpr uint32_t kMaxIpcPipeInstances = 8;
@@ -107,6 +63,9 @@ inline constexpr wchar_t kSystemTrayWindowClass[] = L"Shell_TrayWnd";
 
 // 3.2 Secondary monitor taskbar window class name.
 inline constexpr wchar_t kSecondaryTaskbarWindowClass[] = L"LiteShell_SecondaryTrayWnd";
+
+// 3.2 Display-only HalfHidden collapsed status strip window class name.
+inline constexpr wchar_t kHalfHiddenStripWindowClass[] = L"LiteShell_HalfHiddenStrip";
 
 // 3.2 Internal child anchor window class name mapping the right-side notification area geometry.
 inline constexpr wchar_t kTrayNotifyWindowClass[] = L"TrayNotifyWnd";

@@ -3,6 +3,7 @@
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
 #include "core/config/ThemeManager.h"
+#include "os/system/UiAccessClient.h"
 #include "plugins/clipboard/interaction/CaretLocator.h"
 #include "plugins/clipboard/interaction/OleDragDrop.h"
 #include <algorithm>
@@ -1243,12 +1244,12 @@ void ClipboardFlyoutWindow::SwitchActiveTab(Tab tab) {
     RenderFrame();
 }
 
-void ClipboardFlyoutWindow::OnMouseMove(int px_x, int px_y) {
+void ClipboardFlyoutWindow::OnMouseMove(int px_x, int px_y, WPARAM wparam) {
     const HWND hwnd = GetHwnd();
     if (!hwnd) return;
 
     if ((is_mouse_down_ || is_dragging_window_ || view_state_.isDraggingScrollbar) &&
-        (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+        (wparam & MK_LBUTTON) == 0) {
         is_mouse_down_ = false;
         is_dragging_window_ = false;
         view_state_.isDraggingScrollbar = false;
@@ -1538,7 +1539,7 @@ void ClipboardFlyoutWindow::OnLButtonUp(int px_x, int px_y) {
 
         case HitRegionType::CardBody:
             if (up_hit.itemId != 0) {
-                const bool shift_down = (::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                const bool shift_down = os::uiaccess::IsAsyncKeyDownWithFallback(VK_SHIFT);
                 PasteItem(up_hit.itemId, shift_down, true);
             }
             break;
@@ -1708,7 +1709,7 @@ std::optional<LRESULT> ClipboardFlyoutWindow::HandleMessage(UINT msg, WPARAM wpa
             }
             break;
 
-        case WM_MOUSEMOVE:       OnMouseMove(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)); return 0;
+        case WM_MOUSEMOVE:       OnMouseMove(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), wparam); return 0;
         case WM_MOUSELEAVE:      OnMouseLeave(); return 0;
         case WM_LBUTTONDOWN:     OnLButtonDown(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)); return 0;
         case WM_LBUTTONDBLCLK:   OnLButtonDown(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)); return 0;
@@ -1719,6 +1720,16 @@ std::optional<LRESULT> ClipboardFlyoutWindow::HandleMessage(UINT msg, WPARAM wpa
 
         case WM_APP_EXTERNAL_CLICK:
             if (visible_) HideFlyout(true);
+            return 0;
+
+        case WM_APP_EXTERNAL_FALLBACK:
+            if (visible_) {
+                if (wparam == 1) {
+                    InputInjector::HandleCaptureStartFallback(reinterpret_cast<HWND>(lparam));
+                } else {
+                    InputInjector::CheckExternalInteractionFallback();
+                }
+            }
             return 0;
 
         case WM_APP_ITEMS_CHANGED:

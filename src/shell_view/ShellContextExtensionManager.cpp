@@ -2,8 +2,6 @@
 
 #include "common/Constants.h"
 #include "common/I18n.h"
-#include "common/MediumLaunchBridgeProtocol.h"
-#include "common/ShellExtBridgeProtocol.h"
 #include "core/render/TextureResourcePool.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
@@ -1411,9 +1409,32 @@ void SehSafeRelease(IUnknown* unk) noexcept {
     }
 }
 
-HRESULT SehCoCreateExplorerCommand(REFCLSID clsid, IExplorerCommand** out_cmd) noexcept {
+HRESULT SehCoCreateExplorerCommand(
+    REFCLSID clsid,
+    bool local_server_only,
+    IExplorerCommand** out_cmd) noexcept {
     *out_cmd = nullptr;
     __try {
+        // For MSIX PackagedCom verbs, prefer CLSCTX_LOCAL_SERVER so third-party
+        // extensions activate out-of-proc in Windows dllhost.exe instead of in-process;
+        // fall back to CLSCTX_INPROC_SERVER only if no surrogate/local server is registered.
+        if (local_server_only) {
+            const HRESULT hr = ::CoCreateInstance(
+                clsid,
+                nullptr,
+                CLSCTX_LOCAL_SERVER,
+                IID_IExplorerCommand,
+                reinterpret_cast<void**>(out_cmd));
+            if (hr != REGDB_E_CLASSNOTREG) {
+                return hr;
+            }
+            return ::CoCreateInstance(
+                clsid,
+                nullptr,
+                CLSCTX_INPROC_SERVER,
+                IID_IExplorerCommand,
+                reinterpret_cast<void**>(out_cmd));
+        }
         return ::CoCreateInstance(
             clsid,
             nullptr,
@@ -1424,197 +1445,6 @@ HRESULT SehCoCreateExplorerCommand(REFCLSID clsid, IExplorerCommand** out_cmd) n
         *out_cmd = nullptr;
         return E_FAIL;
     }
-}
-
-[[nodiscard]] bool DoesCurrentProcessNeedMediumIlBridge() noexcept {
-    static const bool s_needs_bridge = []() noexcept -> bool {
-        HANDLE tok = nullptr;
-        if (::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &tok) == FALSE || tok == nullptr) {
-            return false;
-        }
-        bool needs = false;
-        DWORD cb = 0;
-        DWORD ui_access = 0;
-        if (::GetTokenInformation(tok, TokenUIAccess, &ui_access, sizeof(ui_access), &cb) != FALSE &&
-            ui_access != 0) {
-            needs = true;
-        }
-        TOKEN_ELEVATION elev{};
-        if (!needs &&
-            ::GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &cb) != FALSE &&
-            elev.TokenIsElevated != 0) {
-            needs = true;
-        }
-        if (!needs) {
-            DWORD needed = 0;
-            (void)::GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &needed);
-            if (needed > 0) {
-                std::vector<BYTE> buf(needed);
-                auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
-                if (::GetTokenInformation(tok, TokenIntegrityLevel, tml, needed, &needed) != FALSE &&
-                    tml->Label.Sid != nullptr) {
-                    const PUCHAR count = ::GetSidSubAuthorityCount(tml->Label.Sid);
-                    if (count != nullptr && *count > 0) {
-                        const DWORD rid = *::GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*count - 1));
-                        if (rid > SECURITY_MANDATORY_MEDIUM_RID) {
-                            needs = true;
-                        }
-                    }
-                }
-            }
-        }
-        ::CloseHandle(tok);
-        return needs;
-    }();
-    return s_needs_bridge;
-}
-
-[[nodiscard]] bool PipeOverlappedWriteExact(
-    HANDLE pipe,
-    const void* src,
-    size_t bytes,
-    HANDLE ev,
-    ULONGLONG deadline) noexcept {
-    const auto* ptr = static_cast<const uint8_t*>(src);
-    size_t done = 0;
-    while (done < bytes) {
-        const ULONGLONG now = ::GetTickCount64();
-        if (now >= deadline) {
-            return false;
-        }
-        (void)::ResetEvent(ev);
-        OVERLAPPED ov{};
-        ov.hEvent = ev;
-        DWORD wrote = 0;
-        const DWORD chunk = static_cast<DWORD>((std::min<size_t>)(bytes - done, 65536u));
-        const BOOL ok = ::WriteFile(pipe, ptr + done, chunk, &wrote, &ov);
-        if (ok == FALSE) {
-            if (::GetLastError() != ERROR_IO_PENDING) {
-                return false;
-            }
-            const DWORD wait_res = ::WaitForSingleObject(ev, static_cast<DWORD>(deadline - now));
-            if (wait_res != WAIT_OBJECT_0 ||
-                ::GetOverlappedResult(pipe, &ov, &wrote, FALSE) == FALSE) {
-                if (::CancelIoEx(pipe, &ov) != FALSE || ::GetLastError() != ERROR_NOT_FOUND) {
-                    DWORD ignored = 0;
-                    (void)::GetOverlappedResult(pipe, &ov, &ignored, TRUE);
-                }
-                return false;
-            }
-        }
-        if (wrote == 0) {
-            return false;
-        }
-        done += wrote;
-    }
-    return true;
-}
-
-[[nodiscard]] bool PipeOverlappedReadExact(
-    HANDLE pipe,
-    void* dst,
-    size_t bytes,
-    HANDLE ev,
-    ULONGLONG deadline) noexcept {
-    auto* ptr = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < bytes) {
-        const ULONGLONG now = ::GetTickCount64();
-        if (now >= deadline) {
-            return false;
-        }
-        (void)::ResetEvent(ev);
-        OVERLAPPED ov{};
-        ov.hEvent = ev;
-        DWORD got = 0;
-        const DWORD chunk = static_cast<DWORD>((std::min<size_t>)(bytes - done, 65536u));
-        const BOOL ok = ::ReadFile(pipe, ptr + done, chunk, &got, &ov);
-        if (ok == FALSE) {
-            if (::GetLastError() != ERROR_IO_PENDING) {
-                return false;
-            }
-            const DWORD wait_res = ::WaitForSingleObject(ev, static_cast<DWORD>(deadline - now));
-            if (wait_res != WAIT_OBJECT_0 ||
-                ::GetOverlappedResult(pipe, &ov, &got, FALSE) == FALSE) {
-                if (::CancelIoEx(pipe, &ov) != FALSE || ::GetLastError() != ERROR_NOT_FOUND) {
-                    DWORD ignored = 0;
-                    (void)::GetOverlappedResult(pipe, &ov, &ignored, TRUE);
-                }
-                return false;
-            }
-        }
-        if (got == 0) {
-            return false;
-        }
-        done += got;
-    }
-    return true;
-}
-
-[[nodiscard]] bool SendWatchdogBridgeFrame(
-    const std::vector<uint8_t>& req,
-    std::vector<uint8_t>& out_resp,
-    DWORD timeout_ms) noexcept {
-    out_resp.clear();
-    if (req.empty() || req.size() > ext_bridge::kMaxFrameBytes) {
-        return false;
-    }
-
-    DWORD session_id = 0;
-    (void)::ProcessIdToSessionId(::GetCurrentProcessId(), &session_id);
-    const std::wstring pipe_name =
-        liteshell::BuildSessionWatchdogExtBridgePipeName(static_cast<uint32_t>(session_id));
-
-    const ULONGLONG deadline = ::GetTickCount64() + timeout_ms;
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    while (true) {
-        pipe = ::CreateFileW(
-            pipe_name.c_str(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            nullptr);
-        if (pipe != INVALID_HANDLE_VALUE) {
-            break;
-        }
-        const DWORD err = ::GetLastError();
-        const ULONGLONG now = ::GetTickCount64();
-        if (err != ERROR_PIPE_BUSY || now >= deadline) {
-            return false;
-        }
-        const DWORD wait_slice = static_cast<DWORD>((std::min<ULONGLONG>)(deadline - now, 250ULL));
-        if (::WaitNamedPipeW(pipe_name.c_str(), wait_slice) == FALSE) {
-            return false;
-        }
-    }
-
-    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (ev == nullptr) {
-        ::CloseHandle(pipe);
-        return false;
-    }
-
-    bool ok = false;
-    const uint32_t req_len = static_cast<uint32_t>(req.size());
-    if (PipeOverlappedWriteExact(pipe, &req_len, sizeof(req_len), ev, deadline) &&
-        PipeOverlappedWriteExact(pipe, req.data(), req.size(), ev, deadline)) {
-        uint32_t resp_len = 0;
-        if (PipeOverlappedReadExact(pipe, &resp_len, sizeof(resp_len), ev, deadline) &&
-            resp_len >= 8u && resp_len <= ext_bridge::kMaxFrameBytes) {
-            out_resp.resize(resp_len);
-            if (PipeOverlappedReadExact(pipe, out_resp.data(), resp_len, ev, deadline)) {
-                ok = true;
-            } else {
-                out_resp.clear();
-            }
-        }
-    }
-
-    ::CloseHandle(pipe);
-    ::CloseHandle(ev);
-    return ok;
 }
 
 struct RawExplorerCmdMeta {
@@ -1853,43 +1683,37 @@ void LaunchExpandedCommandLine(const std::wstring& cmd_line, const std::wstring&
         return;
     }
 
-    bool skip_local_create_process = false;
+    const wchar_t* cwd = (!working_dir.empty()) ? working_dir.c_str() : nullptr;
     {
-        bool bridge_ok = false;
-        DWORD bridge_err = ERROR_SUCCESS;
-        uint32_t bridge_pid = 0;
-        const auto bridge_status = launch_bridge::TryCreateProcessViaMediumBridge(
-            cmd_line, working_dir, SW_SHOWNORMAL, bridge_ok, bridge_err, bridge_pid);
-        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
-            if (bridge_ok) {
+        uint32_t pid = 0;
+        DWORD err = ERROR_SUCCESS;
+        const auto status = os::ProcessLauncher::ExecuteDetachedCommandLine(
+            cmd_line, working_dir, SW_SHOWNORMAL, pid, err);
+        if (status == os::DetachedLaunchStatus::Succeeded) {
+            return;
+        }
+        if (status == os::DetachedLaunchStatus::TrampolineUnavailable) {
+            std::wstring mutable_cmd = cmd_line;
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_SHOWNORMAL;
+            PROCESS_INFORMATION pi{};
+            if (::CreateProcessW(
+                    nullptr,
+                    mutable_cmd.data(),
+                    nullptr,
+                    nullptr,
+                    FALSE,
+                    CREATE_DEFAULT_ERROR_MODE,
+                    nullptr,
+                    cwd,
+                    &si,
+                    &pi)) {
+                ::CloseHandle(pi.hThread);
+                ::CloseHandle(pi.hProcess);
                 return;
             }
-            skip_local_create_process = true;
-        }
-    }
-
-    const wchar_t* cwd = (!working_dir.empty()) ? working_dir.c_str() : nullptr;
-    if (!skip_local_create_process) {
-        std::wstring mutable_cmd = cmd_line;
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_SHOWNORMAL;
-        PROCESS_INFORMATION pi{};
-        if (::CreateProcessW(
-                nullptr,
-                mutable_cmd.data(),
-                nullptr,
-                nullptr,
-                FALSE,
-                CREATE_DEFAULT_ERROR_MODE,
-                nullptr,
-                cwd,
-                &si,
-                &pi)) {
-            ::CloseHandle(pi.hThread);
-            ::CloseHandle(pi.hProcess);
-            return;
         }
     }
 
@@ -1913,10 +1737,9 @@ void LaunchExpandedCommandLine(const std::wstring& cmd_line, const std::wstring&
         }
     }
     if (!exe.empty()) {
-        bool bridge_ok = false;
-        DWORD bridge_err = ERROR_SUCCESS;
-        uint32_t bridge_pid = 0;
-        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
+        uint32_t pid = 0;
+        DWORD err = ERROR_SUCCESS;
+        const auto status = os::ProcessLauncher::ExecuteDetachedShellExecute(
             L"open",
             exe.c_str(),
             args.empty() ? nullptr : args.c_str(),
@@ -1924,25 +1747,27 @@ void LaunchExpandedCommandLine(const std::wstring& cmd_line, const std::wstring&
             nullptr,
             SEE_MASK_NOASYNC,
             SW_SHOWNORMAL,
-            false,
-            0,
-            true,
-            bridge_ok,
-            bridge_err,
-            bridge_pid);
-        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
-            return;
+            nullptr,
+            pid,
+            err);
+        if (status == os::DetachedLaunchStatus::TrampolineUnavailable) {
+            // ShellExecuteExW requires STA COM initialization on detached worker threads for
+            // DelegateExecute / ShellExecute-hook verbs and UAC elevation paths.
+            const HRESULT com_hr =
+                ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOASYNC;
+            sei.lpVerb = L"open";
+            sei.lpFile = exe.c_str();
+            sei.lpParameters = args.empty() ? nullptr : args.c_str();
+            sei.lpDirectory = cwd;
+            sei.nShow = SW_SHOWNORMAL;
+            (void)::ShellExecuteExW(&sei);
+            if (SUCCEEDED(com_hr)) {
+                ::CoUninitialize();
+            }
         }
-
-        SHELLEXECUTEINFOW sei{};
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_NOASYNC;
-        sei.lpVerb = L"open";
-        sei.lpFile = exe.c_str();
-        sei.lpParameters = args.empty() ? nullptr : args.c_str();
-        sei.lpDirectory = cwd;
-        sei.nShow = SW_SHOWNORMAL;
-        (void)::ShellExecuteExW(&sei);
     }
 }
 
@@ -1955,7 +1780,6 @@ enum class ExtractedActionKind : uint8_t {
     StaticCommand,
     ExplorerCommand,
     ClassicComCommand,
-    BridgeExplorerCommand,
 };
 
 struct ExtractedMenuNode {
@@ -1964,23 +1788,15 @@ struct ExtractedMenuNode {
     bool is_enabled{true};
     bool is_checked{false};
     bool is_radio_check{false};
-    bool has_lazy_bridge_submenu{false};
     std::optional<core::CpuBitmapData> cpu_icon;
     std::vector<ExtractedMenuNode> children;
 
     ExtractedActionKind action_kind{ExtractedActionKind::None};
     uint64_t sta_session_id{0};
     uint32_t sta_action_id{0};
-    std::wstring lazy_icon_base_dir;
     std::wstring static_cmd_line;
     std::wstring static_working_dir;
 };
-
-[[nodiscard]] ExtractedMenuNode ConvertBridgeNodeToExtracted(
-    const ext_bridge::BridgeMenuNode& bn,
-    uint64_t session_id,
-    const std::vector<std::wstring>& icon_base_dirs,
-    std::wstring_view override_base_dir = {});
 
 void SanitizeExtractedNodes(std::vector<ExtractedMenuNode>& nodes) {
     // Strip leading, trailing, and consecutive separators; drop empty non-separator items.
@@ -1999,8 +1815,7 @@ void SanitizeExtractedNodes(std::vector<ExtractedMenuNode>& nodes) {
         if (node.label.empty()) {
             continue;
         }
-        if (node.action_kind == ExtractedActionKind::None && node.children.empty() &&
-            !node.has_lazy_bridge_submenu) {
+        if (node.action_kind == ExtractedActionKind::None && node.children.empty()) {
             continue;
         }
         clean.push_back(std::move(node));
@@ -2489,13 +2304,15 @@ struct ShellContextExtensionManager::Impl {
 
     // ---- STA-Side ExplorerCommand Extraction (MSIX + Static ExplorerCommandHandler) ----
 
-    IExplorerCommand* CreateExplorerCommandOnSta(const std::wstring& clsid_upper) {
+    IExplorerCommand* CreateExplorerCommandOnSta(
+        const std::wstring& clsid_upper,
+        bool local_server_only) {
         CLSID clsid{};
         if (!ParseGuid(clsid_upper, clsid)) {
             return nullptr;
         }
         IExplorerCommand* cmd = nullptr;
-        if (SUCCEEDED(SehCoCreateExplorerCommand(clsid, &cmd)) && cmd != nullptr) {
+        if (SUCCEEDED(SehCoCreateExplorerCommand(clsid, local_server_only, &cmd)) && cmd != nullptr) {
             return cmd;
         }
         return nullptr;
@@ -2748,72 +2565,12 @@ struct ShellContextExtensionManager::Impl {
             if (!node.children.empty()) {
                 item.submenu_items = MaterializePopupItems(
                     std::move(node.children), render_engine, event_bus, desktop_model, on_refresh_cb);
-            } else if (node.has_lazy_bridge_submenu) {
-                const uint64_t sid = node.sta_session_id;
-                const uint32_t sub_id = node.sta_action_id;
-                std::wstring base_dir = std::move(node.lazy_icon_base_dir);
-                item.submenu_builder = [this,
-                                        sid,
-                                        sub_id,
-                                        base_dir = std::move(base_dir),
-                                        render_engine,
-                                        event_bus,
-                                        desktop_model,
-                                        on_refresh_cb]() -> std::vector<ui::PopupMenuItem> {
-                    ext_bridge::QuerySubmenuRequest req{};
-                    req.session_id = sid;
-                    req.submenu_id = sub_id;
-                    req.timeout_ms = 1500u;
-                    std::vector<uint8_t> resp_buf;
-                    if (!SendWatchdogBridgeFrame(
-                            ext_bridge::EncodeQuerySubmenuRequest(req), resp_buf, 1800u)) {
-                        return {};
-                    }
-                    ext_bridge::QuerySubmenuResponse resp{};
-                    if (!ext_bridge::DecodeQuerySubmenuResponse(resp_buf.data(), resp_buf.size(), resp)) {
-                        return {};
-                    }
-                    std::vector<ExtractedMenuNode> child_nodes;
-                    child_nodes.reserve(resp.nodes.size());
-                    for (const auto& bn : resp.nodes) {
-                        child_nodes.push_back(
-                            ConvertBridgeNodeToExtracted(bn, sid, {}, base_dir));
-                    }
-                    SanitizeExtractedNodes(child_nodes);
-                    return MaterializePopupItems(
-                        std::move(child_nodes), render_engine, event_bus, desktop_model, on_refresh_cb);
-                };
             } else if (node.action_kind == ExtractedActionKind::StaticCommand) {
                 item.on_invoke = [cmd = std::move(node.static_cmd_line),
                                   cwd = std::move(node.static_working_dir)]() {
                     (void)::AllowSetForegroundWindow(ASFW_ANY);
                     (void)os::ShellHooks::NotifyUserLaunchStarted();
                     std::thread([cmd, cwd]() { LaunchExpandedCommandLine(cmd, cwd); }).detach();
-                };
-            } else if (node.action_kind == ExtractedActionKind::BridgeExplorerCommand) {
-                const uint64_t sid = node.sta_session_id;
-                const uint32_t aid = node.sta_action_id;
-                auto alive = host_callbacks_alive;
-                item.on_invoke = [sid, aid, alive, event_bus, desktop_model, on_refresh_cb]() {
-                    (void)::AllowSetForegroundWindow(ASFW_ANY);
-                    (void)os::ShellHooks::NotifyUserLaunchStarted();
-                    std::thread([sid, aid, alive, event_bus, desktop_model, on_refresh_cb]() {
-                        ext_bridge::InvokeActionRequest req{};
-                        req.session_id = sid;
-                        req.action_id = aid;
-                        std::vector<uint8_t> resp_buf;
-                        (void)SendWatchdogBridgeFrame(
-                            ext_bridge::EncodeInvokeActionRequest(req), resp_buf, 3000);
-                        if (!alive || !alive->load(std::memory_order_acquire)) {
-                            return;
-                        }
-                        if (desktop_model != nullptr) {
-                            desktop_model->RequestRefreshAsync();
-                        }
-                        if (on_refresh_cb && event_bus != nullptr) {
-                            event_bus->PostCallbackToMainThread(on_refresh_cb);
-                        }
-                    }).detach();
                 };
             } else if (node.action_kind == ExtractedActionKind::ExplorerCommand ||
                        node.action_kind == ExtractedActionKind::ClassicComCommand) {
@@ -2984,44 +2741,6 @@ namespace {
     return !paths.empty();
 }
 
-[[nodiscard]] ExtractedMenuNode ConvertBridgeNodeToExtracted(
-    const ext_bridge::BridgeMenuNode& bn,
-    uint64_t session_id,
-    const std::vector<std::wstring>& icon_base_dirs,
-    std::wstring_view override_base_dir) {
-    ExtractedMenuNode node{};
-    node.is_separator = (bn.flags & ext_bridge::kNodeFlagSeparator) != 0;
-    node.is_enabled = (bn.flags & ext_bridge::kNodeFlagEnabled) != 0;
-    if (!node.is_separator) {
-        node.label = CleanMenuMnemonic(bn.label);
-        std::wstring_view base_dir = override_base_dir;
-        if (base_dir.empty() && bn.caller_tag < icon_base_dirs.size()) {
-            base_dir = icon_base_dirs[bn.caller_tag];
-        }
-        if (!bn.icon_spec.empty()) {
-            node.cpu_icon = ExtractIconSpecToCpuPixels(bn.icon_spec, base_dir);
-        }
-        if ((bn.flags & ext_bridge::kNodeFlagLazySubmenu) != 0) {
-            node.has_lazy_bridge_submenu = true;
-            node.sta_session_id = session_id;
-            node.sta_action_id = bn.action_id;
-            node.lazy_icon_base_dir = std::wstring(base_dir);
-        } else if ((bn.flags & ext_bridge::kNodeFlagHasAction) != 0) {
-            node.action_kind = ExtractedActionKind::BridgeExplorerCommand;
-            node.sta_session_id = session_id;
-            node.sta_action_id = bn.action_id;
-        }
-        if (!bn.children.empty()) {
-            node.children.reserve(bn.children.size());
-            for (const auto& ch : bn.children) {
-                node.children.push_back(
-                    ConvertBridgeNodeToExtracted(ch, session_id, icon_base_dirs, override_base_dir));
-            }
-        }
-    }
-    return node;
-}
-
 } // namespace
 
 std::vector<ui::PopupMenuItem> ShellContextExtensionManager::QueryMenuItems(const ShellExtensionQueryContext& ctx) {
@@ -3122,9 +2841,8 @@ std::vector<ui::PopupMenuItem> ShellContextExtensionManager::QueryMenuItems(cons
         impl_->QueryStaticEntry(entry, required_scope, single_ext_lower, ctx, extracted_nodes);
     }
 
-    // 2. Collect MSIX IExplorerCommand & Classic COM handlers.
-    //    When Host runs with UIAccess / High IL, route MSIX PackagedCom verbs in a single batch
-    //    to Medium-IL LiteShell.Watchdog.exe (CLSCTX_LOCAL_SERVER -> Windows dllhost.exe).
+    // 2. Collect MSIX IExplorerCommand & Classic COM handlers directly on Host's STA thread
+    //    (Host runs at Medium IL, activating MSIX PackagedCom verbs out-of-proc via CLSCTX_LOCAL_SERVER).
     if (!matched_sta.empty()) {
         // Prioritize lightweight single-verb MSIX extensions ahead of heavy multi-verb suites (e.g. cloud sync).
         std::stable_sort(matched_sta.begin(), matched_sta.end(), [](const CatalogEntry& a, const CatalogEntry& b) {
@@ -3138,52 +2856,17 @@ std::vector<ui::PopupMenuItem> ShellContextExtensionManager::QueryMenuItems(cons
         const uint32_t per_ext_timeout_ms = std::clamp(ctx.config.slow_extension_timeout_ms, 80u, 1500u);
         const uint32_t total_wait_ms = std::clamp(per_ext_timeout_ms * 8u, 1200u, 2200u);
 
-        ext_bridge::QueryBatchRequest bridge_req{};
-        std::vector<std::wstring> icon_base_dirs;
-        std::vector<CatalogEntry> local_sta;
-        if (DoesCurrentProcessNeedMediumIlBridge()) {
-            bridge_req.timeout_ms = total_wait_ms;
-            bridge_req.paths = ctx.paths;
-            local_sta.reserve(matched_sta.size());
-
-            for (auto& entry : matched_sta) {
-                if (entry.kind == ShellExtensionKind::MsixExplorerCommand) {
-                    const uint32_t tag = static_cast<uint32_t>(icon_base_dirs.size());
-                    icon_base_dirs.push_back(
-                        !entry.msix_package_root_folder.empty() ? entry.msix_package_root_folder
-                                                                : entry.msix_install_folder);
-                    for (const auto& vb : entry.msix_verbs) {
-                        if ((vb.scope_mask & required_scope) == 0) {
-                            continue;
-                        }
-                        if (!VerbMatchesSelectionExtensions(
-                                vb.file_extensions, vb.scope_mask, required_scope, ctx.paths, single_ext_lower)) {
-                            continue;
-                        }
-                        bridge_req.verbs.push_back(ext_bridge::QueryVerbRequest{vb.clsid_upper, tag});
-                    }
-                } else {
-                    local_sta.push_back(std::move(entry));
-                }
-            }
-        } else {
-            local_sta = std::move(matched_sta);
-        }
-
-        // Dispatch in-process STA COM query FIRST so it runs in parallel with the Medium-IL MSIX bridge!
         struct StaQueryResult {
             std::mutex mtx;
             std::condition_variable cv;
             bool done{false};
             std::vector<ExtractedMenuNode> nodes;
         };
-        std::shared_ptr<StaQueryResult> result_box;
+        auto result_box = std::make_shared<StaQueryResult>();
         const ULONGLONG sta_deadline = ::GetTickCount64() + total_wait_ms;
-        if (!local_sta.empty()) {
-            result_box = std::make_shared<StaQueryResult>();
-            impl_->PostToSta([this,
-                              result_box,
-                              matched_sta = std::move(local_sta),
+        impl_->PostToSta([this,
+                          result_box,
+                          matched_sta = std::move(matched_sta),
                               paths = ctx.paths,
                               is_background = ctx.is_background,
                               is_desktop_bg = ctx.is_desktop_background,
@@ -3305,7 +2988,7 @@ std::vector<ui::PopupMenuItem> ShellContextExtensionManager::QueryMenuItems(cons
                             continue;
                         }
 
-                        IExplorerCommand* cmd = impl_->CreateExplorerCommandOnSta(vb.clsid_upper);
+                        IExplorerCommand* cmd = impl_->CreateExplorerCommandOnSta(vb.clsid_upper, true);
                         if (cmd != nullptr) {
                             session->owned_objects.push_back(cmd);
                             impl_->ExtractExplorerCommandNodeOnSta(
@@ -3315,7 +2998,7 @@ std::vector<ui::PopupMenuItem> ShellContextExtensionManager::QueryMenuItems(cons
                 } else if (entry.kind == ShellExtensionKind::StaticVerb) {
                     for (const auto& b : entry.static_bindings) {
                         if ((b.scope_mask & required_scope) != 0 && !b.explorer_command_clsid.empty()) {
-                            IExplorerCommand* cmd = impl_->CreateExplorerCommandOnSta(b.explorer_command_clsid);
+                            IExplorerCommand* cmd = impl_->CreateExplorerCommandOnSta(b.explorer_command_clsid, false);
                             if (cmd != nullptr) {
                                 session->owned_objects.push_back(cmd);
                                 impl_->ExtractExplorerCommandNodeOnSta(
@@ -3392,24 +3075,8 @@ std::vector<ui::PopupMenuItem> ShellContextExtensionManager::QueryMenuItems(cons
             }
             result_box->cv.notify_one();
         });
-        }
 
-        // Execute Medium-IL Watchdog MSIX batch concurrently while the STA thread runs local COM handlers.
-        if (!bridge_req.verbs.empty()) {
-            std::vector<uint8_t> resp_buf;
-            if (SendWatchdogBridgeFrame(
-                    ext_bridge::EncodeQueryBatchRequest(bridge_req), resp_buf, total_wait_ms + 300u)) {
-                ext_bridge::QueryBatchResponse bridge_resp{};
-                if (ext_bridge::DecodeQueryBatchResponse(resp_buf.data(), resp_buf.size(), bridge_resp)) {
-                    for (const auto& bn : bridge_resp.nodes) {
-                        extracted_nodes.push_back(
-                            ConvertBridgeNodeToExtracted(bn, bridge_resp.session_id, icon_base_dirs));
-                    }
-                }
-            }
-        }
-
-        if (result_box) {
+        {
             std::unique_lock lock(result_box->mtx);
             const ULONGLONG now_ms = ::GetTickCount64();
             const ULONGLONG rem_ms = (sta_deadline > now_ms) ? (sta_deadline - now_ms) : 0ULL;

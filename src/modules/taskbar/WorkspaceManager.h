@@ -143,6 +143,7 @@ private:
 
     void HideWindowAndOwned(HWND root_hwnd, const std::vector<HWND>& owned_popups, uint64_t now_tick) noexcept;
     void ShowWindowAndOwned(HWND root_hwnd, bool sync_if_responsive = false) noexcept;
+    void SyncUiAccessHelperState() noexcept;
     void ScheduleDeferredNonForegroundAdopt(HWND root) noexcept;
     void SyncRecoverySharedMemory() noexcept;
     void PublishWorkspaceStateChanged(bool show_osd) const;
@@ -159,6 +160,7 @@ private:
     WindowTracker* window_tracker_ = nullptr;
     DWORD self_il_rid_ = SECURITY_MANDATORY_MEDIUM_RID;
     bool self_has_uiaccess_ = false;
+    bool last_uiaccess_helper_connected_ = false;
     bool initialized_ = false;
     int switch_depth_ = 0;
     uint64_t last_pid_cache_prune_tick_ = 0;

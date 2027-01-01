@@ -172,6 +172,7 @@ private:
     bool is_shown_ = false;
     bool is_applying_geometry_ = false;
     bool backdrop_active_ = false;
+    bool outside_watch_mouse_was_down_ = false;
     HWND initial_foreground_hwnd_ = nullptr;
 
     HMONITOR target_monitor_ = nullptr;

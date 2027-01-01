@@ -1,4 +1,5 @@
 #include "os/pch.h"
+#include "os/system/UiAccessClient.h"
 #include "ui/Widget.h"
 #include "ui/controls/PopupMenuWindow.h"
 #include "ui/controls/TooltipOverlay.h"
@@ -2799,8 +2800,9 @@ std::optional<LRESULT> WidgetHost::HandleWin32Message(
                 (hwnd != nullptr) &&
                 ((::GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0);
             const bool any_mouse_down =
-                ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                (os::uiaccess::QueryAsyncInputMaskWithFallback() &
+                 (liteshell::uiaccess::AsyncInputBit::kLButton |
+                  liteshell::uiaccess::AsyncInputBit::kRButton)) != 0;
             if (!is_no_activate || !any_mouse_down) {
                 CancelMouseCaptureAndPress(true);
             }

@@ -9,8 +9,9 @@
 
   <!-- Watchdog MUST keep uiAccess set to false so Windows userinit.exe can launch it via
        CreateProcessW at logon from HKCU\...\Winlogon\Shell under the standard Medium-IL user token
-       without ERROR_ELEVATION_REQUIRED (740). Watchdog then spawns UIAccess-enabled LiteShell.Host.exe
-       via ShellExecuteExW so AppInfo mints the Medium+UIAccess token for Host. -->
+       without ERROR_ELEVATION_REQUIRED (740). Watchdog supervises Medium-IL LiteShell.Host.exe
+       directly via CreateProcessW, while Host spawns headless LiteShell.UIAccess.exe via
+       ShellExecuteExW so AppInfo mints a Medium+UIAccess token strictly for the helper. -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

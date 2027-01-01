@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "host/WindowSnapManager.h"
+#include "os/system/UiAccessClient.h"
 
 namespace liteshell::host {
 
@@ -40,7 +41,7 @@ void UnmaximizeOrRestoreBeforePlacement(HWND hwnd) noexcept {
     }
 
     if (::IsZoomed(hwnd) != FALSE || ::IsIconic(hwnd) != FALSE) {
-        ::ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+        (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_SHOWNORMAL, true);
     }
 }
 
@@ -208,7 +209,7 @@ bool WindowSnapManager::Initialize(
                         const int32_t h = std::clamp(normal_rc.Height(), 240, (std::max)(240, ev.outcome.workAreaRect.Height()));
                         const int32_t x = ev.outcome.workAreaRect.left + (ev.outcome.workAreaRect.Width() - w) / 2;
                         const int32_t y = ev.outcome.workAreaRect.top + (ev.outcome.workAreaRect.Height() - h) / 2;
-                        ::SetWindowPos(
+                        (void)os::uiaccess::SetWindowPosWithFallback(
                             ev.hwnd,
                             nullptr,
                             x,
@@ -218,7 +219,7 @@ bool WindowSnapManager::Initialize(
                             SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
                     }
                     rec.last_programmatic_move_tick_ms = ::GetTickCount64();
-                    ::ShowWindow(ev.hwnd, SW_SHOWMAXIMIZED);
+                    (void)os::uiaccess::ShowWindowWithFallback(ev.hwnd, SW_SHOWMAXIMIZED, false);
                 }
             });
     }
@@ -626,14 +627,14 @@ bool WindowSnapManager::ApplySnapStateToWindow(
     record.last_applied_snapped_rect = compensated;
     record.last_programmatic_move_tick_ms = ::GetTickCount64();
 
-    return ::SetWindowPos(
-               hwnd,
-               nullptr,
-               compensated.left,
-               compensated.top,
-               compensated.Width(),
-               compensated.Height(),
-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+    return os::uiaccess::SetWindowPosWithFallback(
+        hwnd,
+        nullptr,
+        compensated.left,
+        compensated.top,
+        compensated.Width(),
+        compensated.Height(),
+        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 bool WindowSnapManager::ApplyCustomZoneToWindow(
@@ -656,14 +657,14 @@ bool WindowSnapManager::ApplyCustomZoneToWindow(
 
     tracked_windows_.erase(hwnd);
 
-    return ::SetWindowPos(
-               hwnd,
-               nullptr,
-               compensated.left,
-               compensated.top,
-               compensated.Width(),
-               compensated.Height(),
-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+    return os::uiaccess::SetWindowPosWithFallback(
+        hwnd,
+        nullptr,
+        compensated.left,
+        compensated.top,
+        compensated.Width(),
+        compensated.Height(),
+        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 bool WindowSnapManager::ApplyEdgeHalfSnapToWindow(
@@ -698,14 +699,14 @@ bool WindowSnapManager::ApplyEdgeHalfSnapToWindow(
     record.last_applied_snapped_rect = compensated;
     record.last_programmatic_move_tick_ms = ::GetTickCount64();
 
-    return ::SetWindowPos(
-               hwnd,
-               nullptr,
-               compensated.left,
-               compensated.top,
-               compensated.Width(),
-               compensated.Height(),
-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+    return os::uiaccess::SetWindowPosWithFallback(
+        hwnd,
+        nullptr,
+        compensated.left,
+        compensated.top,
+        compensated.Width(),
+        compensated.Height(),
+        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 bool WindowSnapManager::RestoreWindowToNormal(
@@ -718,12 +719,12 @@ bool WindowSnapManager::RestoreWindowToNormal(
     record.last_programmatic_move_tick_ms = ::GetTickCount64();
 
     if (::IsZoomed(hwnd) != FALSE || ::IsIconic(hwnd) != FALSE) {
-        ::ShowWindowAsync(hwnd, SW_RESTORE);
+        (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_RESTORE, true);
     }
 
     if (!record.pre_snap_restore_rect.IsEmpty()) {
         const RectI restore = record.pre_snap_restore_rect;
-        ::SetWindowPos(
+        (void)os::uiaccess::SetWindowPosWithFallback(
             hwnd,
             nullptr,
             restore.left,
@@ -829,7 +830,7 @@ bool WindowSnapManager::SnapForegroundUpOrMaximize() {
 
     if (::IsIconic(hwnd) != FALSE) {
         record.last_programmatic_move_tick_ms = ::GetTickCount64();
-        ::ShowWindowAsync(hwnd, SW_RESTORE);
+        (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_RESTORE, true);
         return true;
     }
 
@@ -858,7 +859,7 @@ bool WindowSnapManager::SnapForegroundUpOrMaximize() {
             record.state = WindowSnapState::Maximized;
             record.monitor = cur_mon.monitor;
             record.last_programmatic_move_tick_ms = ::GetTickCount64();
-            ::ShowWindowAsync(hwnd, SW_MAXIMIZE);
+            (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_MAXIMIZE, true);
             return true;
     }
 }
@@ -882,7 +883,7 @@ bool WindowSnapManager::SnapForegroundDownOrMinimize() {
     if (::IsZoomed(hwnd) != FALSE || record.state == WindowSnapState::Maximized) {
         record.state = WindowSnapState::Normal;
         record.last_programmatic_move_tick_ms = ::GetTickCount64();
-        ::ShowWindowAsync(hwnd, SW_RESTORE);
+        (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_RESTORE, true);
         return true;
     }
 
@@ -911,7 +912,7 @@ bool WindowSnapManager::SnapForegroundDownOrMinimize() {
     // Minimize to taskbar and transfer focus to the next MRU window.
     record.state = WindowSnapState::Normal;
     record.last_programmatic_move_tick_ms = ::GetTickCount64();
-    ::ShowWindowAsync(hwnd, SW_MINIMIZE);
+    (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_MINIMIZE, true);
     ActivateNextMruWindow(hwnd, cur_mon.monitor);
     return true;
 }
@@ -1019,14 +1020,14 @@ bool WindowSnapManager::StretchForegroundVertically() {
     record.last_applied_snapped_rect = compensated;
     record.last_programmatic_move_tick_ms = ::GetTickCount64();
 
-    return ::SetWindowPos(
-               hwnd,
-               nullptr,
-               compensated.left,
-               compensated.top,
-               compensated.Width(),
-               compensated.Height(),
-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+    return os::uiaccess::SetWindowPosWithFallback(
+        hwnd,
+        nullptr,
+        compensated.left,
+        compensated.top,
+        compensated.Width(),
+        compensated.Height(),
+        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 bool WindowSnapManager::RestoreOrMinimizeForegroundVertically() {
@@ -1047,7 +1048,7 @@ bool WindowSnapManager::RestoreOrMinimizeForegroundVertically() {
     if (::IsZoomed(hwnd) != FALSE || record.state == WindowSnapState::Maximized) {
         record.state = WindowSnapState::Normal;
         record.last_programmatic_move_tick_ms = ::GetTickCount64();
-        ::ShowWindowAsync(hwnd, SW_RESTORE);
+        (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_RESTORE, true);
         return true;
     }
 
@@ -1058,7 +1059,7 @@ bool WindowSnapManager::RestoreOrMinimizeForegroundVertically() {
 
     record.state = WindowSnapState::Normal;
     record.last_programmatic_move_tick_ms = ::GetTickCount64();
-    ::ShowWindowAsync(hwnd, SW_MINIMIZE);
+    (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_MINIMIZE, true);
     ActivateNextMruWindow(hwnd, cur_mon.monitor);
     return true;
 }
@@ -1133,8 +1134,8 @@ bool WindowSnapManager::MoveForegroundToAdjacentMonitor(int32_t direction) {
         record.state = WindowSnapState::Maximized;
         record.last_programmatic_move_tick_ms = ::GetTickCount64();
 
-        ::ShowWindowAsync(hwnd, SW_RESTORE);
-        ::SetWindowPos(
+        (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_RESTORE, true);
+        (void)os::uiaccess::SetWindowPosWithFallback(
             hwnd,
             nullptr,
             mapped_restore.left,
@@ -1142,7 +1143,7 @@ bool WindowSnapManager::MoveForegroundToAdjacentMonitor(int32_t direction) {
             mapped_restore.Width(),
             mapped_restore.Height(),
             SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        ::ShowWindowAsync(hwnd, SW_MAXIMIZE);
+        (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_MAXIMIZE, true);
         return true;
     }
 
@@ -1199,14 +1200,14 @@ bool WindowSnapManager::MoveForegroundToAdjacentMonitor(int32_t direction) {
     record.state = WindowSnapState::Normal;
     record.last_programmatic_move_tick_ms = ::GetTickCount64();
 
-    return ::SetWindowPos(
-               hwnd,
-               nullptr,
-               mapped.left,
-               mapped.top,
-               mapped.Width(),
-               mapped.Height(),
-               SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) != FALSE;
+    return os::uiaccess::SetWindowPosWithFallback(
+        hwnd,
+        nullptr,
+        mapped.left,
+        mapped.top,
+        mapped.Width(),
+        mapped.Height(),
+        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 void WindowSnapManager::ActivateNextMruWindow(
@@ -1438,7 +1439,7 @@ void WindowSnapManager::OnMoveSizeWinEvent(DWORD event, HWND hwnd) noexcept {
             }
 
             record.last_programmatic_move_tick_ms = ::GetTickCount64();
-            ::SetWindowPos(
+            (void)os::uiaccess::SetWindowPosWithFallback(
                 hwnd,
                 nullptr,
                 target_left,
@@ -1537,7 +1538,7 @@ void WindowSnapManager::RearrangeSnappedWindowsForMonitor(
         record.last_applied_snapped_rect = compensated;
         record.last_programmatic_move_tick_ms = ::GetTickCount64();
 
-        ::SetWindowPos(
+        (void)os::uiaccess::SetWindowPosWithFallback(
             hwnd,
             nullptr,
             compensated.left,
@@ -1605,7 +1606,7 @@ void WindowSnapManager::RescueOffscreenWindowsToPrimary(
                     if (!intersects_any_monitor(cur)) {
                         const RectI rescued = clamp_to_primary(cur);
                         record.last_programmatic_move_tick_ms = ::GetTickCount64();
-                        ::SetWindowPos(
+                        (void)os::uiaccess::SetWindowPosWithFallback(
                             hwnd,
                             nullptr,
                             rescued.left,
@@ -1636,7 +1637,7 @@ void WindowSnapManager::RescueOffscreenWindowsToPrimary(
         const RectI cur = os::Win32Window::FromWin32Rect(win_rc);
         if (!cur.IsEmpty() && !intersects_any_monitor(cur)) {
             const RectI rescued = clamp_to_primary(cur);
-            ::SetWindowPos(
+            (void)os::uiaccess::SetWindowPosWithFallback(
                 hwnd,
                 nullptr,
                 rescued.left,

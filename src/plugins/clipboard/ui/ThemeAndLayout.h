@@ -24,6 +24,7 @@ inline constexpr UINT WM_APP_MOUSE_WHEEL         = WM_APP + 2;
 inline constexpr UINT WM_APP_WORK_COMPLETE       = WM_APP + 3;
 inline constexpr UINT WM_APP_ITEMS_CHANGED       = WM_APP + 4;
 inline constexpr UINT WM_APP_NAV_KEY             = WM_APP + 5;
+inline constexpr UINT WM_APP_EXTERNAL_FALLBACK   = WM_APP + 6;
 
 inline constexpr int HOTKEY_ID_ESC               = 0x5101;
 inline constexpr int HOTKEY_ID_UP                = 0x5102;

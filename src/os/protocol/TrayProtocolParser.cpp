@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "os/protocol/TrayProtocolParser.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/ShellHooks.h"
 
 namespace liteshell::os {
@@ -1057,15 +1058,7 @@ BOOL CALLBACK EnumTrayTargetPopupProc(HWND hwnd, LPARAM lparam) noexcept {
 }
 
 void PulseForegroundMaskKey() noexcept {
-    INPUT inputs[2]{};
-    inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = 0xE8;
-    inputs[0].ki.dwExtraInfo = kInputInjectionSignature;
-    inputs[1].type = INPUT_KEYBOARD;
-    inputs[1].ki.wVk = 0xE8;
-    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    inputs[1].ki.dwExtraInfo = kInputInjectionSignature;
-    (void)::SendInput(2, inputs, sizeof(INPUT));
+    (void)uiaccess::PulseMaskKeyWithFallback();
 }
 
 void PostSetCursorRecovery(HWND hwnd) noexcept {
@@ -1114,6 +1107,9 @@ bool AcquireForegroundForShellTray(HWND fg_hwnd, DWORD fg_tid) noexcept {
         (void)::AttachThreadInput(cur_tid, fg_tid, FALSE);
         PostSetCursorRecovery(fg_hwnd);
     }
+    if (!IsSelfForeground()) {
+        (void)uiaccess::ActivateWindowViaHelper(tray_hwnd);
+    }
     return IsSelfForeground();
 }
 
@@ -1149,11 +1145,14 @@ void ForceSetForegroundPopupWindow(HWND popup_hwnd) noexcept {
         attached_fg = (::AttachThreadInput(cur_tid, fg_tid, TRUE) != FALSE);
     }
 
-    (void)::SetForegroundWindow(popup_hwnd);
+    const BOOL fg_ok = ::SetForegroundWindow(popup_hwnd);
 
     if (attached_fg) {
         (void)::AttachThreadInput(cur_tid, fg_tid, FALSE);
         PostSetCursorRecovery(fg_hwnd);
+    }
+    if (!fg_ok) {
+        (void)uiaccess::ActivateWindowViaHelper(popup_hwnd);
     }
 }
 
@@ -1312,7 +1311,7 @@ void ActivateTrayTargetWindow(HWND target_hwnd, DWORD target_pid, DWORD /*target
             PostSetCursorRecovery(fg_hwnd);
         }
 
-        if (fallback_ok != FALSE) {
+        if (fallback_ok != FALSE || uiaccess::ActivateWindowViaHelper(target_hwnd)) {
             DisarmPendingPopupForegroundHook();
             return;
         }
@@ -1361,14 +1360,14 @@ void TrayProtocolParser::DismissActiveTrayMenuIfAny(HWND active_popup_hwnd) noex
             GUITHREADINFO gti{};
             gti.cbSize = sizeof(gti);
             if (::GetGUIThreadInfo(fg_tid, &gti) && gti.hwndMenuOwner != nullptr) {
-                ::PostMessageW(gti.hwndMenuOwner, WM_CANCELMODE, 0, 0);
+                (void)uiaccess::PostMessageWithFallback(gti.hwndMenuOwner, WM_CANCELMODE, 0, 0);
             }
         }
         if (native_menu_visible) {
-            ::PostMessageW(menu_hwnd, WM_CANCELMODE, 0, 0);
+            (void)uiaccess::PostMessageWithFallback(menu_hwnd, WM_CANCELMODE, 0, 0);
         }
         if (fg_hwnd != nullptr && fg_pid != self_pid) {
-            ::PostMessageW(fg_hwnd, WM_CANCELMODE, 0, 0);
+            (void)uiaccess::PostMessageWithFallback(fg_hwnd, WM_CANCELMODE, 0, 0);
         }
         return;
     }
@@ -1385,7 +1384,7 @@ void TrayProtocolParser::DismissActiveTrayMenuIfAny(HWND active_popup_hwnd) noex
     // as an active tray popup; never heuristically hijack unrelated third-party tool/popup
     // windows (IDE floating panels, PiP, PowerToys, IME/dictionary popups) to Shell_TrayWnd.
     if (fg_is_tracked_popup) {
-        ::PostMessageW(fg_hwnd, WM_CANCELMODE, 0, 0);
+        (void)uiaccess::PostMessageWithFallback(fg_hwnd, WM_CANCELMODE, 0, 0);
         (void)AcquireForegroundForShellTray(fg_hwnd, fg_tid);
     }
 }
@@ -1421,7 +1420,7 @@ bool TrayProtocolParser::DispatchMouseCallback(
             static_cast<WORD>(mouse_msg),
             static_cast<WORD>(entry.uid));
 
-        ::SendNotifyMessageW(entry.hwnd, entry.callback_message, wp, lp);
+        (void)uiaccess::SendNotifyMessageWithFallback(entry.hwnd, entry.callback_message, wp, lp);
 
         if (mouse_msg == WM_LBUTTONUP) {
             const bool opened_by_lbutton_up =
@@ -1429,17 +1428,17 @@ bool TrayProtocolParser::DispatchMouseCallback(
             if (!opened_by_lbutton_up) {
                 const LPARAM select_lp =
                     MAKELPARAM(static_cast<WORD>(NIN_SELECT), static_cast<WORD>(entry.uid));
-                ::SendNotifyMessageW(entry.hwnd, entry.callback_message, wp, select_lp);
+                (void)uiaccess::SendNotifyMessageWithFallback(entry.hwnd, entry.callback_message, wp, select_lp);
             }
         } else if (mouse_msg == WM_RBUTTONUP) {
             if (!IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid)) {
                 const LPARAM ctx_lp =
                     MAKELPARAM(static_cast<WORD>(WM_CONTEXTMENU), static_cast<WORD>(entry.uid));
-                ::SendNotifyMessageW(entry.hwnd, entry.callback_message, wp, ctx_lp);
+                (void)uiaccess::SendNotifyMessageWithFallback(entry.hwnd, entry.callback_message, wp, ctx_lp);
             }
         }
     } else {
-        ::SendNotifyMessageW(
+        (void)uiaccess::SendNotifyMessageWithFallback(
             entry.hwnd,
             entry.callback_message,
             static_cast<WPARAM>(entry.uid),
@@ -1450,7 +1449,7 @@ bool TrayProtocolParser::DispatchMouseCallback(
                 const bool opened_by_lbutton_up =
                     !had_menu_before_msg && IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid);
                 if (!opened_by_lbutton_up) {
-                    ::SendNotifyMessageW(
+                    (void)uiaccess::SendNotifyMessageWithFallback(
                         entry.hwnd,
                         entry.callback_message,
                         static_cast<WPARAM>(entry.uid),
@@ -1458,7 +1457,7 @@ bool TrayProtocolParser::DispatchMouseCallback(
                 }
             } else if (mouse_msg == WM_RBUTTONUP) {
                 if (!IsTargetProcessPopupOrMenuActive(entry.hwnd, pid, tid)) {
-                    ::SendNotifyMessageW(
+                    (void)uiaccess::SendNotifyMessageWithFallback(
                         entry.hwnd,
                         entry.callback_message,
                         static_cast<WPARAM>(entry.uid),
@@ -1490,9 +1489,9 @@ void TrayProtocolParser::DispatchBalloonEvent(
     if (version >= NOTIFYICON_VERSION_4) {
         const LPARAM lp =
             MAKELPARAM(static_cast<WORD>(nin_msg), static_cast<WORD>(uid));
-        ::PostMessageW(owner_hwnd, callback_message, 0, lp);
+        (void)uiaccess::PostMessageWithFallback(owner_hwnd, callback_message, 0, lp);
     } else {
-        ::PostMessageW(
+        (void)uiaccess::PostMessageWithFallback(
             owner_hwnd,
             callback_message,
             static_cast<WPARAM>(uid),

@@ -1,6 +1,7 @@
 #include "os/pch.h"
 #include "CalendarFlyoutWindow.h"
 #include "os/input/InputHookThread.h"
+#include "os/system/UiAccessClient.h"
 
 namespace liteshell::modules {
 
@@ -62,9 +63,7 @@ constexpr float kCellPillCornerRadiusDip = 8.0f;
 }
 
 [[nodiscard]] bool IsAnyMouseButtonDown() noexcept {
-    return ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-           ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-           ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+    return os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
 }
 
 [[nodiscard]] bool IsCursorOnTaskbarWindow(POINT pt) noexcept {

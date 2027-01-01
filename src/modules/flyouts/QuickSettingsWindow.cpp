@@ -3,6 +3,7 @@
 #include "QuickSettingsStyle.h"
 #include "os/input/InputHookThread.h"
 #include "os/services/SystemSettingsService.h"
+#include "os/system/UiAccessClient.h"
 #include "ui/SmoothScrollController.h"
 #include "ui/controls/PopupMenuWindow.h"
 
@@ -181,9 +182,7 @@ void QueryAutoRotationStatus(
 }
 
 [[nodiscard]] bool IsAnyMouseButtonDown() noexcept {
-    return ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-           ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-           ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+    return os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
 }
 
 [[nodiscard]] bool IsCursorOnTaskbarWindow(POINT pt) noexcept {
@@ -4603,12 +4602,18 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
                 }
                 POINT pt{};
                 ::GetCursorPos(&pt);
-                const bool lbutton_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                const uint32_t input_mask = os::uiaccess::QueryAsyncInputMaskWithFallback();
+                const uint32_t primary_bit = (::GetSystemMetrics(SM_SWAPBUTTON) != 0)
+                    ? liteshell::uiaccess::AsyncInputBit::kRButton
+                    : liteshell::uiaccess::AsyncInputBit::kLButton;
+                const bool primary_btn_down = (input_mask & primary_bit) != 0;
+                const bool any_mouse_down =
+                    (input_mask & liteshell::uiaccess::AsyncInputBit::kPrimaryMouseMask) != 0;
                 const bool on_taskbar = IsCursorOnTaskbarWindow(pt);
                 const bool in_anchor_btn =
                     !::IsRectEmpty(&last_anchor_button_rect_) &&
                     ::PtInRect(&last_anchor_button_rect_, pt) != FALSE;
-                if (in_anchor_btn || (lbutton_down && on_taskbar)) {
+                if (in_anchor_btn || (primary_btn_down && on_taskbar)) {
                     return 0;
                 }
                 const uint64_t now_ms = ::GetTickCount64();
@@ -4620,7 +4625,7 @@ std::optional<LRESULT> QuickSettingsWindow::HandleMessage(
                 const PointI pt_i{pt.x, pt.y};
                 const bool in_flyout = GetWindowBounds().Contains(pt_i);
                 if ((in_open_grace || in_saver_switch_grace) &&
-                    (!IsAnyMouseButtonDown() || in_flyout || on_taskbar)) {
+                    (!any_mouse_down || in_flyout || on_taskbar)) {
                     return 0;
                 }
                 last_deactivate_tick_ms_ = now_ms;

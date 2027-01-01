@@ -1,5 +1,6 @@
 #include "os/pch.h"
 #include "os/window/Win32Window.h"
+#include "os/system/UiAccessClient.h"
 #include "common/Constants.h"
 
 namespace liteshell::os {
@@ -307,15 +308,7 @@ bool Win32Window::ForceActivateWindow(HWND hwnd) noexcept {
     }
 
     // 2. Unassigned mask-key pulse to unlock foreground lock without detaching foreign thread queues.
-    INPUT inputs[2]{};
-    inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = 0xE8;
-    inputs[0].ki.dwExtraInfo = kInputInjectionSignature;
-    inputs[1].type = INPUT_KEYBOARD;
-    inputs[1].ki.wVk = 0xE8;
-    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    inputs[1].ki.dwExtraInfo = kInputInjectionSignature;
-    (void)::SendInput(2, inputs, sizeof(INPUT));
+    (void)uiaccess::PulseMaskKeyWithFallback();
     ::BringWindowToTop(hwnd);
     ::SetForegroundWindow(hwnd);
     if (::GetForegroundWindow() == hwnd) {
@@ -323,6 +316,16 @@ bool Win32Window::ForceActivateWindow(HWND hwnd) noexcept {
             ::SetFocus(hwnd);
         }
         return true;
+    }
+
+    // 2b. If foreground is elevated/UIAccess, delegate activation to UIAccess helper.
+    if (uiaccess::IsHelperConnected() && uiaccess::IsWindowElevatedOrUiAccess(fg)) {
+        if (uiaccess::ActivateWindowViaHelper(hwnd)) {
+            if (::GetFocus() != hwnd) {
+                ::SetFocus(hwnd);
+            }
+            return true;
+        }
     }
 
     // 3. Last-resort AttachThreadInput fallback. Detaching a foreign thread allocates a fresh Win32k
@@ -356,6 +359,7 @@ bool Win32Window::ForceActivateWindow(HWND hwnd) noexcept {
 bool Win32Window::IsTaskbarWindowClassName(std::wstring_view cls_name) noexcept {
     return cls_name == kSystemTrayWindowClass ||
            cls_name == kSecondaryTaskbarWindowClass ||
+           cls_name == kHalfHiddenStripWindowClass ||
            cls_name == kTrayNotifyWindowClass ||
            cls_name == L"LiteShell_TaskbarWindow";
 }

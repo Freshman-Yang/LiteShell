@@ -4,6 +4,7 @@
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/ProcessLauncher.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/Win32Window.h"
 
 namespace liteshell::modules::taskbar {
@@ -414,7 +415,7 @@ bool AppButtonsStripView::IsHoverSuppressedByContextMenu() const noexcept {
     if (context_menu_open_) {
         return true;
     }
-    if ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
+    if (os::uiaccess::IsAsyncKeyDownWithFallback(VK_RBUTTON)) {
         return true;
     }
     const uint64_t now_ms = ::GetTickCount64();
@@ -638,6 +639,76 @@ RectI AppButtonsStripView::GetAppButtonScreenRect(size_t index) const noexcept {
     ::ClientToScreen(hwnd, &pt_tl);
     ::ClientToScreen(hwnd, &pt_br);
     return RectI{pt_tl.x, pt_tl.y, pt_br.x, pt_br.y};
+}
+
+void AppButtonsStripView::CollectUiaControls(
+    std::vector<TaskbarUiaControlInfo>& out,
+    uint32_t id_base) const {
+    if (!IsVisible() || !GetHost() || !GetHost()->GetHwnd()) {
+        return;
+    }
+    const HWND hwnd = GetHost()->GetHwnd();
+    if (!::IsWindowVisible(hwnd)) {
+        return;
+    }
+
+    auto append_item = [&](uint32_t offset,
+                           std::wstring name,
+                           std::wstring automation_id,
+                           const RectI& rc) {
+        if (rc.IsEmpty()) {
+            return;
+        }
+        TaskbarUiaControlInfo info{};
+        info.runtime_id = id_base + offset;
+        info.name = std::move(name);
+        info.automation_id = std::move(automation_id);
+        info.screen_rect_px = rc;
+        out.push_back(std::move(info));
+    };
+
+    if (!start_button_rect_dip_.IsEmpty()) {
+        append_item(0u, L"Start", L"StartButton", GetStartButtonScreenRect());
+    }
+    if (show_task_view_button_ && !task_view_button_rect_dip_.IsEmpty()) {
+        append_item(1u, L"Task View", L"TaskViewButton", GetTaskViewButtonScreenRect());
+    }
+
+    if (groups_.empty() || app_strip_clip_rect_dip_.IsEmpty()) {
+        return;
+    }
+
+    const uint32_t dpi = GetHost()->GetDpi();
+    const PointF clip_tl = LocalToWindow(app_strip_clip_rect_dip_.TopLeft());
+    const PointF clip_br = LocalToWindow(
+        PointF{app_strip_clip_rect_dip_.right, app_strip_clip_rect_dip_.bottom});
+    POINT pt_clip_tl{DipToPhysical(clip_tl.x, dpi), DipToPhysical(clip_tl.y, dpi)};
+    POINT pt_clip_br{DipToPhysical(clip_br.x, dpi), DipToPhysical(clip_br.y, dpi)};
+    ::ClientToScreen(hwnd, &pt_clip_tl);
+    ::ClientToScreen(hwnd, &pt_clip_br);
+    const RectI clip_screen{pt_clip_tl.x, pt_clip_tl.y, pt_clip_br.x, pt_clip_br.y};
+
+    for (size_t i = 0; i < groups_.size(); ++i) {
+        const RectI slot_rc = GetAppButtonScreenRect(i);
+        const RectI visible_rc{
+            (std::max)(slot_rc.left, clip_screen.left),
+            (std::max)(slot_rc.top, clip_screen.top),
+            (std::min)(slot_rc.right, clip_screen.right),
+            (std::min)(slot_rc.bottom, clip_screen.bottom),
+        };
+        if (visible_rc.IsEmpty()) {
+            continue;
+        }
+        std::wstring label = groups_[i].display_name;
+        if (label.empty()) {
+            label = L"Application";
+        }
+        append_item(
+            2u + static_cast<uint32_t>(i),
+            std::move(label),
+            L"AppButton_" + std::to_wstring(i),
+            visible_rc);
+    }
 }
 
 bool AppButtonsStripView::IsScreenPointOnPreviewableAppSlot(PointI screen_pt) const noexcept {

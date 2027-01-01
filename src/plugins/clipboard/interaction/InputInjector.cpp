@@ -1,6 +1,7 @@
 #include "plugins/clipboard/interaction/InputInjector.h"
 
 #include "os/input/InputHookThread.h"
+#include "os/system/UiAccessClient.h"
 #include <atomic>
 #include <cwctype>
 #include <string_view>
@@ -77,7 +78,7 @@ INPUT MakeKeyInput(WORD vk, bool keyUp, bool extended = false) noexcept {
     return in;
 }
 
-bool IsKeyDownAsync(int vk) noexcept {
+bool IsKeyDownLocal(int vk) noexcept {
     return (::GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
@@ -394,7 +395,10 @@ void InputInjector::CheckExternalInteractionFallback() {
         return;
     }
 
-    if (!IsKeyDownAsync(VK_LBUTTON) && !IsKeyDownAsync(VK_RBUTTON) && !IsKeyDownAsync(VK_MBUTTON)) {
+    const uint32_t input_mask = os::uiaccess::QueryAsyncInputMaskWithFallback();
+    const bool any_mouse_down =
+        (input_mask & liteshell::uiaccess::AsyncInputBit::kAllMouseMask) != 0;
+    if (!any_mouse_down) {
         g_isInternalMouseDown.store(false, std::memory_order_release);
     }
 
@@ -405,10 +409,40 @@ void InputInjector::CheckExternalInteractionFallback() {
         return;
     }
 
-    if (IsKeyDownAsync(VK_LBUTTON) || IsKeyDownAsync(VK_RBUTTON) || IsKeyDownAsync(VK_MBUTTON)) {
+    if (any_mouse_down) {
         if (g_isInternalMouseDown.load(std::memory_order_acquire) || IsPopupThreadCaptured(popupHwnd)) {
             return;
         }
+        POINT pt{};
+        if (::GetCursorPos(&pt) && !IsPointInsidePopup(popupHwnd, pt)) {
+            ::PostMessageW(popupHwnd, WM_APP_EXTERNAL_CLICK, 0, 0);
+        }
+    }
+}
+
+void InputInjector::HandleCaptureStartFallback(HWND capture_hwnd) {
+    if (!g_isPopupVisible.load(std::memory_order_acquire) ||
+        g_isDragInProgress.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const HWND popupHwnd = g_popupHwnd.load(std::memory_order_acquire);
+    if (!popupHwnd || capture_hwnd == popupHwnd) {
+        return;
+    }
+
+    if ((::GetTickCount64() - g_popupShownTick.load(std::memory_order_acquire)) < 150) {
+        return;
+    }
+
+    // Ignore programmatic / non-click SetCapture() from apps like Excel (XLMAIN)
+    // when no mouse button is actually pressed.
+    const bool anyMouseBtnDown =
+        (os::uiaccess::QueryAsyncInputMaskWithFallback() &
+         liteshell::uiaccess::AsyncInputBit::kAllMouseMask) != 0;
+    if (anyMouseBtnDown &&
+        !g_isInternalMouseDown.load(std::memory_order_acquire) &&
+        !IsPopupThreadCaptured(popupHwnd)) {
         POINT pt{};
         if (::GetCursorPos(&pt) && !IsPointInsidePopup(popupHwnd, pt)) {
             ::PostMessageW(popupHwnd, WM_APP_EXTERNAL_CLICK, 0, 0);
@@ -442,7 +476,13 @@ void InputInjector::HookThreadProc() {
                 }
                 g_mouseHook = ::SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, hMod, 0);
             }
-            CheckExternalInteractionFallback();
+            if (g_isPopupVisible.load(std::memory_order_acquire) &&
+                !g_isDragInProgress.load(std::memory_order_acquire)) {
+                const HWND popupHwnd = g_popupHwnd.load(std::memory_order_acquire);
+                if (popupHwnd != nullptr) {
+                    ::PostMessageW(popupHwnd, WM_APP_EXTERNAL_FALLBACK, 0, 0);
+                }
+            }
             continue;
         }
         ::TranslateMessage(&msg);
@@ -485,22 +525,14 @@ void CALLBACK InputInjector::WinEventProc(
     } else if (event == EVENT_SYSTEM_MENUPOPUPSTART) {
         ::PostMessageW(popupHwnd, WM_APP_EXTERNAL_CLICK, 0, 0);
     } else if (event == EVENT_SYSTEM_CAPTURESTART) {
-        // Ignore programmatic / non-click SetCapture() from apps like Excel (XLMAIN)
-        // when no mouse button is actually pressed.
-        const bool anyMouseBtnDown =
-            IsKeyDownAsync(VK_LBUTTON) ||
-            IsKeyDownAsync(VK_RBUTTON) ||
-            IsKeyDownAsync(VK_MBUTTON) ||
-            IsKeyDownAsync(VK_XBUTTON1) ||
-            IsKeyDownAsync(VK_XBUTTON2);
-        if (anyMouseBtnDown &&
-            hwnd != popupHwnd &&
+        if (hwnd != popupHwnd &&
             !g_isInternalMouseDown.load(std::memory_order_acquire) &&
             !IsPopupThreadCaptured(popupHwnd)) {
-            POINT pt{};
-            if (::GetCursorPos(&pt) && !IsPointInsidePopup(popupHwnd, pt)) {
-                ::PostMessageW(popupHwnd, WM_APP_EXTERNAL_CLICK, 0, 0);
-            }
+            ::PostMessageW(
+                popupHwnd,
+                WM_APP_EXTERNAL_FALLBACK,
+                1,
+                reinterpret_cast<LPARAM>(hwnd));
         }
     }
 }
@@ -557,10 +589,10 @@ LRESULT CALLBACK InputInjector::LowLevelKeyboardProc(int nCode, WPARAM wParam, L
             (kb->flags & LLKHF_INJECTED) == 0 &&
             kb->dwExtraInfo != ::liteshell::kInputInjectionSignature) {
             const bool isKeyDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-            const bool winDown = IsKeyDownAsync(VK_LWIN) || IsKeyDownAsync(VK_RWIN);
-            const bool altDown = IsKeyDownAsync(VK_MENU) || ((kb->flags & LLKHF_ALTDOWN) != 0);
-            const bool ctrlDown = IsKeyDownAsync(VK_CONTROL);
-            const bool shiftDown = IsKeyDownAsync(VK_SHIFT);
+            const bool winDown = IsKeyDownLocal(VK_LWIN) || IsKeyDownLocal(VK_RWIN);
+            const bool altDown = IsKeyDownLocal(VK_MENU) || ((kb->flags & LLKHF_ALTDOWN) != 0);
+            const bool ctrlDown = IsKeyDownLocal(VK_CONTROL);
+            const bool shiftDown = IsKeyDownLocal(VK_SHIFT);
 
             if (!winDown && !altDown && !ctrlDown) {
                 switch (kb->vkCode) {
@@ -642,32 +674,37 @@ bool InputInjector::RestoreForegroundTarget(HWND targetHwnd, DWORD maxWaitMs) no
     // Prefer direct activation without AttachThreadInput so foreign thread input queues (PQ)
     // are not detached/reallocated (which can corrupt Z-order and leave SYSCUR(WAIT) cursors).
     if (::IsIconic(targetHwnd)) {
-        ::SwitchToThisWindow(targetHwnd, TRUE);
-    } else if (::SetForegroundWindow(targetHwnd) == FALSE) {
-        // Fallback: single-pair AttachThreadInput (curTid <-> curFgTid only; never 3-thread chain)
-        // with responsiveness guard and WM_SETCURSOR recovery after detach.
-        const DWORD curTid = ::GetCurrentThreadId();
-        const HWND curFg = ::GetForegroundWindow();
-        const DWORD curFgTid = curFg ? ::GetWindowThreadProcessId(curFg, nullptr) : 0;
-        bool attachedFg = false;
-        if (curFgTid != 0 && curFgTid != curTid && curFg != nullptr && !::IsHungAppWindow(curFg)) {
-            DWORD_PTR probe = 0;
-            if (::SendMessageTimeoutW(
-                    curFg, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &probe) != 0) {
-                attachedFg = (::AttachThreadInput(curTid, curFgTid, TRUE) != FALSE);
-            }
-        }
-        if (::SetForegroundWindow(targetHwnd) == FALSE) {
+        if (!os::uiaccess::IsWindowElevatedOrUiAccess(targetHwnd) ||
+            !os::uiaccess::ActivateWindowViaHelper(targetHwnd)) {
             ::SwitchToThisWindow(targetHwnd, TRUE);
         }
-        if (attachedFg) {
-            ::AttachThreadInput(curTid, curFgTid, FALSE);
-            if (curFg != nullptr && ::IsWindow(curFg)) {
-                (void)::PostMessageW(
-                    curFg,
-                    WM_SETCURSOR,
-                    reinterpret_cast<WPARAM>(curFg),
-                    MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    } else if (::SetForegroundWindow(targetHwnd) == FALSE) {
+        if (!os::uiaccess::ActivateWindowViaHelper(targetHwnd)) {
+            // Fallback: single-pair AttachThreadInput (curTid <-> curFgTid only; never 3-thread chain)
+            // with responsiveness guard and WM_SETCURSOR recovery after detach.
+            const DWORD curTid = ::GetCurrentThreadId();
+            const HWND curFg = ::GetForegroundWindow();
+            const DWORD curFgTid = curFg ? ::GetWindowThreadProcessId(curFg, nullptr) : 0;
+            bool attachedFg = false;
+            if (curFgTid != 0 && curFgTid != curTid && curFg != nullptr && !::IsHungAppWindow(curFg)) {
+                DWORD_PTR probe = 0;
+                if (::SendMessageTimeoutW(
+                        curFg, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &probe) != 0) {
+                    attachedFg = (::AttachThreadInput(curTid, curFgTid, TRUE) != FALSE);
+                }
+            }
+            if (::SetForegroundWindow(targetHwnd) == FALSE) {
+                ::SwitchToThisWindow(targetHwnd, TRUE);
+            }
+            if (attachedFg) {
+                ::AttachThreadInput(curTid, curFgTid, FALSE);
+                if (curFg != nullptr && ::IsWindow(curFg)) {
+                    (void)::PostMessageW(
+                        curFg,
+                        WM_SETCURSOR,
+                        reinterpret_cast<WPARAM>(curFg),
+                        MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+                }
             }
         }
     }
@@ -688,37 +725,8 @@ void InputInjector::SendPasteCommand(HWND targetWindow) {
         ? targetWindow
         : ::GetForegroundWindow();
 
-    std::vector<INPUT> inputs;
-    inputs.reserve(16);
-
-    const WORD modifiersToRelease[] = {
-        VK_LWIN, VK_RWIN,
-        VK_MENU, VK_LMENU, VK_RMENU,
-        VK_SHIFT, VK_LSHIFT, VK_RSHIFT,
-        VK_CONTROL, VK_LCONTROL, VK_RCONTROL
-    };
-
-    for (WORD vk : modifiersToRelease) {
-        if (IsKeyDownAsync(vk)) {
-            const bool ext = (vk == VK_LWIN || vk == VK_RWIN || vk == VK_RMENU || vk == VK_RCONTROL);
-            inputs.push_back(MakeKeyInput(vk, true, ext));
-        }
-    }
-
     const bool useShiftInsert = IsTerminalTargetWindow(activeTarget);
-    if (useShiftInsert) {
-        inputs.push_back(MakeKeyInput(VK_SHIFT, false));
-        inputs.push_back(MakeKeyInput(VK_INSERT, false, true));
-        inputs.push_back(MakeKeyInput(VK_INSERT, true, true));
-        inputs.push_back(MakeKeyInput(VK_SHIFT, true));
-    } else {
-        inputs.push_back(MakeKeyInput(VK_CONTROL, false));
-        inputs.push_back(MakeKeyInput('V', false));
-        inputs.push_back(MakeKeyInput('V', true));
-        inputs.push_back(MakeKeyInput(VK_CONTROL, true));
-    }
-
-    ::SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+    (void)os::uiaccess::SendPasteWithFallback(useShiftInsert);
 }
 
 } // namespace liteshell::plugins::clipboard

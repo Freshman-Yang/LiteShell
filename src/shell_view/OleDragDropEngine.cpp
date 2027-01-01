@@ -2345,115 +2345,6 @@ public:
         return S_OK;
     }
 
-    DWORD HandleBridgedHover(
-        PointI screen_pt,
-        DWORD key_state,
-        DWORD allowed_effects,
-        const std::vector<std::wstring>& paths,
-        bool has_virtual_or_deferred,
-        bool is_enter) {
-        if (is_enter) {
-            cached_files_ = paths;
-            has_deferred_or_virtual_payload_ = cached_files_.empty() && has_virtual_or_deferred;
-            volume_cache_.clear();
-            dir_attr_cache_.clear();
-            lnk_cache_.clear();
-            ResetHoverDwell();
-        } else if (cached_files_.empty() && !paths.empty()) {
-            cached_files_ = paths;
-            has_deferred_or_virtual_payload_ = false;
-        } else if (has_virtual_or_deferred && cached_files_.empty()) {
-            has_deferred_or_virtual_payload_ = true;
-        }
-
-        DropTargetHitResult hit{};
-        if (callbacks_.on_hit_test) {
-            hit = callbacks_.on_hit_test(screen_pt, cached_files_);
-        }
-        NormalizeShortcutDropHitIfNeeded(hit);
-        UpdateHoverDwell(hit.hover_dwell_id, screen_pt);
-
-        if (is_enter) {
-            if (callbacks_.on_drag_enter) {
-                callbacks_.on_drag_enter(screen_pt, cached_files_, hit);
-            }
-        } else {
-            if (callbacks_.on_drag_over) {
-                callbacks_.on_drag_over(screen_pt, cached_files_, hit);
-            }
-        }
-        return EvaluateEffectForHit(hit, key_state, allowed_effects);
-    }
-
-    void HandleBridgedLeave() {
-        cached_files_.clear();
-        has_deferred_or_virtual_payload_ = false;
-        volume_cache_.clear();
-        dir_attr_cache_.clear();
-        lnk_cache_.clear();
-        ResetHoverDwell();
-        if (callbacks_.on_drag_leave) {
-            callbacks_.on_drag_leave();
-        }
-    }
-
-    DWORD HandleBridgedDrop(
-        PointI screen_pt,
-        DWORD key_state,
-        DWORD allowed_effects,
-        const std::vector<std::wstring>& paths,
-        bool is_staged_temp,
-        const std::wstring& stage_root) {
-        cached_files_ = paths;
-        has_deferred_or_virtual_payload_ = false;
-        ResetHoverDwell();
-
-        DropTargetHitResult hit{};
-        if (callbacks_.on_hit_test) {
-            hit = callbacks_.on_hit_test(screen_pt, cached_files_);
-        }
-        NormalizeShortcutDropHitIfNeeded(hit);
-
-        DWORD effect = EvaluateEffectForHit(hit, key_state, allowed_effects);
-        bool handled = false;
-        if (callbacks_.on_custom_drop) {
-            handled = callbacks_.on_custom_drop(screen_pt, cached_files_, hit, key_state, &effect);
-        }
-        if (!handled && engine_ != nullptr && !cached_files_.empty()) {
-            const DWORD delivery_key = is_staged_temp ? MK_SHIFT : key_state;
-            const DWORD delivery_allowed = is_staged_temp ? DROPEFFECT_MOVE : allowed_effects;
-            DWORD delivery_effect = effect;
-            handled = engine_->ExecuteEntityDropDelivery(
-                hwnd_, cached_files_, hit, delivery_key, &delivery_effect, delivery_allowed);
-            if (handled) {
-                effect = is_staged_temp
-                    ? ((allowed_effects & DROPEFFECT_COPY) ? DROPEFFECT_COPY : delivery_effect)
-                    : delivery_effect;
-            }
-        }
-        if (is_staged_temp && !stage_root.empty()) {
-            std::thread([root = stage_root]() {
-                for (int i = 0; i < 20; ++i) {
-                    ::Sleep(500);
-                    if (::RemoveDirectoryW(root.c_str()) != FALSE ||
-                        ::GetLastError() == ERROR_FILE_NOT_FOUND ||
-                        ::GetLastError() == ERROR_PATH_NOT_FOUND) {
-                        break;
-                    }
-                }
-            }).detach();
-        }
-
-        cached_files_.clear();
-        volume_cache_.clear();
-        dir_attr_cache_.clear();
-        lnk_cache_.clear();
-        if (callbacks_.on_drag_leave) {
-            callbacks_.on_drag_leave();
-        }
-        return handled ? effect : DROPEFFECT_NONE;
-    }
-
 private:
     struct CachedLnkResolution {
         DropEntityKind resolved_kind = DropEntityKind::None;
@@ -2790,9 +2681,6 @@ private:
     bool dwell_fired_ = false;
 };
 
-std::mutex g_bridged_targets_mutex;
-std::unordered_map<HWND, ShellWindowDropTarget*> g_bridged_targets;
-
 } // namespace
 
 OleDragDropEngine::OleDragDropEngine() = default;
@@ -2818,26 +2706,10 @@ void OleDragDropEngine::Shutdown() noexcept {
         to_revoke.assign(registered_hwnds_.begin(), registered_hwnds_.end());
         registered_hwnds_.clear();
     }
-    std::vector<ShellWindowDropTarget*> to_release;
-    {
-        std::lock_guard lock(g_bridged_targets_mutex);
-        for (HWND hwnd : to_revoke) {
-            if (auto it = g_bridged_targets.find(hwnd); it != g_bridged_targets.end()) {
-                if (it->second) {
-                    to_release.push_back(it->second);
-                }
-                g_bridged_targets.erase(it);
-            }
-        }
-    }
     for (HWND hwnd : to_revoke) {
         if (hwnd && ::IsWindow(hwnd)) {
-            ::RemovePropW(hwnd, L"LiteShell.DropTarget");
             ::RevokeDragDrop(hwnd);
         }
-    }
-    for (ShellWindowDropTarget* tgt : to_release) {
-        tgt->Release();
     }
 }
 
@@ -3053,29 +2925,12 @@ bool OleDragDropEngine::RegisterWindowDropTarget(
     }
 
     const HRESULT hr = ::RegisterDragDrop(hwnd, target);
+    target->Release();
     if (SUCCEEDED(hr)) {
-        ::SetPropW(hwnd, L"LiteShell.DropTarget", reinterpret_cast<HANDLE>(1));
-        {
-            std::lock_guard lock(registered_mutex_);
-            registered_hwnds_.insert(hwnd);
-        }
-        ShellWindowDropTarget* old_target = nullptr;
-        {
-            std::lock_guard lock(g_bridged_targets_mutex);
-            auto it = g_bridged_targets.find(hwnd);
-            if (it != g_bridged_targets.end()) {
-                old_target = it->second;
-                it->second = target;
-            } else {
-                g_bridged_targets.emplace(hwnd, target);
-            }
-        }
-        if (old_target) {
-            old_target->Release();
-        }
+        std::lock_guard lock(registered_mutex_);
+        registered_hwnds_.insert(hwnd);
         return true;
     }
-    target->Release();
     return false;
 }
 
@@ -3084,87 +2939,9 @@ void OleDragDropEngine::RevokeWindowDropTarget(HWND hwnd) noexcept {
         std::lock_guard lock(registered_mutex_);
         registered_hwnds_.erase(hwnd);
     }
-    ShellWindowDropTarget* to_release = nullptr;
-    {
-        std::lock_guard lock(g_bridged_targets_mutex);
-        if (auto it = g_bridged_targets.find(hwnd); it != g_bridged_targets.end()) {
-            to_release = it->second;
-            g_bridged_targets.erase(it);
-        }
-    }
-    if (to_release) {
-        to_release->Release();
-    }
     if (hwnd && ::IsWindow(hwnd)) {
-        ::RemovePropW(hwnd, L"LiteShell.DropTarget");
         ::RevokeDragDrop(hwnd);
     }
-}
-
-DWORD OleDragDropEngine::DispatchBridgedDragHover(
-    HWND target_hwnd,
-    PointI screen_pt,
-    DWORD key_state,
-    DWORD allowed_effects,
-    const std::vector<std::wstring>& paths,
-    bool has_virtual_or_deferred,
-    bool is_enter) {
-    ShellWindowDropTarget* target = nullptr;
-    {
-        std::lock_guard lock(g_bridged_targets_mutex);
-        if (auto it = g_bridged_targets.find(target_hwnd); it != g_bridged_targets.end() && it->second) {
-            target = it->second;
-            target->AddRef();
-        }
-    }
-    if (!target) {
-        return DROPEFFECT_NONE;
-    }
-    const DWORD eff = target->HandleBridgedHover(
-        screen_pt, key_state, allowed_effects, paths, has_virtual_or_deferred, is_enter);
-    target->Release();
-    return eff;
-}
-
-void OleDragDropEngine::DispatchBridgedDragLeave(HWND target_hwnd) {
-    ShellWindowDropTarget* target = nullptr;
-    {
-        std::lock_guard lock(g_bridged_targets_mutex);
-        if (auto it = g_bridged_targets.find(target_hwnd); it != g_bridged_targets.end() && it->second) {
-            target = it->second;
-            target->AddRef();
-        }
-    }
-    if (!target) {
-        return;
-    }
-    target->HandleBridgedLeave();
-    target->Release();
-}
-
-DWORD OleDragDropEngine::DispatchBridgedDrop(
-    HWND target_hwnd,
-    PointI screen_pt,
-    DWORD key_state,
-    DWORD allowed_effects,
-    const std::vector<std::wstring>& paths,
-    bool is_staged_temp,
-    const std::wstring& stage_root) {
-    ShellWindowDropTarget* target = nullptr;
-    {
-        std::lock_guard lock(g_bridged_targets_mutex);
-        if (auto it = g_bridged_targets.find(target_hwnd); it != g_bridged_targets.end() && it->second) {
-            target = it->second;
-            target->AddRef();
-        }
-    }
-    if (!target) {
-        return DROPEFFECT_NONE;
-    }
-    const DWORD eff = target->HandleBridgedDrop(
-        screen_pt, key_state, allowed_effects, paths, is_staged_temp, stage_root);
-    target->Release();
-    return eff;
 }
 
 bool OleDragDropEngine::ExecutePinnedShortcutDropDelivery(

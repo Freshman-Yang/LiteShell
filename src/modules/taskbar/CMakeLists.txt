@@ -3,6 +3,8 @@ add_library(LiteShell.Module.Taskbar STATIC
     TaskbarModule.cpp
     TaskbarWindow.h
     TaskbarWindow.cpp
+    TaskbarUiaProvider.h
+    TaskbarUiaProvider.cpp
     WindowTracker.h
     WindowTracker.cpp
     AppButtonsStripView.h

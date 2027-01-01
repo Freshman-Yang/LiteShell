@@ -1,6 +1,7 @@
 #include "AltTabSwitcherWindow.h"
 
 #include "ThumbnailPeekFlyout.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/ShellHooks.h"
 #include "core/config/ThemeManager.h"
 #include "core/render/BrushAndFontCache.h"
@@ -267,6 +268,7 @@ void AltTabSwitcherWindow::BeginSession(bool forward, bool sticky) {
     }
 
     UnregisterAllDwmThumbnails();
+    outside_watch_mouse_was_down_ = false;
     cards_.clear();
     rows_.clear();
     cards_.reserve(mru_windows.size());
@@ -376,6 +378,8 @@ void AltTabSwitcherWindow::ShowSwitcherWindow() {
     SetZOrder(HWND_TOPMOST);
 
     if (IsValid()) {
+        outside_watch_mouse_was_down_ =
+            os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
         ::SetTimer(GetHwnd(), kTimerIdAltAliveGuard, kAltAliveGuardMs, nullptr);
     }
 
@@ -421,6 +425,7 @@ void AltTabSwitcherWindow::CloseSessionAndCleanup() noexcept {
     }
 
     UnregisterAllDwmThumbnails();
+    outside_watch_mouse_was_down_ = false;
     cards_.clear();
     rows_.clear();
     selected_index_ = 0;
@@ -1381,7 +1386,27 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
             if (wparam == kTimerIdShowDelay) {
                 ::KillTimer(GetHwnd(), kTimerIdShowDelay);
                 if (session_active_ && !is_shown_) {
-                    if (!sticky_session_ && (::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
+                    // Drain any already-queued Alt+Tab hook command (e.g. Commit from a fast
+                    // <140ms Alt release) before revealing the switcher to avoid a 1-frame flash.
+                    MSG queued{};
+                    while (::PeekMessageW(
+                        &queued,
+                        GetHwnd(),
+                        os::InputHookThread::kDefaultAltTabMessage,
+                        os::InputHookThread::kDefaultAltTabMessage,
+                        PM_REMOVE)) {
+                        HandleHookCommand(static_cast<os::AltTabHookCommand>(queued.wParam));
+                    }
+                    if (!session_active_ || is_shown_) {
+                        return 0;
+                    }
+                    // Medium-IL GetAsyncKeyState(VK_MENU) returns 0 due to UIPI whenever an
+                    // elevated window has foreground focus, which would falsely commit on the
+                    // first Tab press. When LiteShell.UIAccess.exe is connected, its UIAccess
+                    // WH_KEYBOARD_LL hook and Alt-alive guard timer are authoritative.
+                    if (!sticky_session_ &&
+                        !os::uiaccess::IsHelperConnected() &&
+                        (::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
                         CommitSelection();
                     } else {
                         ShowSwitcherWindow();
@@ -1392,7 +1417,8 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
             if (wparam == kTimerIdAltAliveGuard) {
                 if (session_active_) {
                     if (!sticky_session_) {
-                        if ((::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
+                        if (!os::uiaccess::IsHelperConnected() &&
+                            (::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
                             CommitSelection();
                         }
                     } else if (is_shown_) {
@@ -1413,10 +1439,11 @@ std::optional<LRESULT> AltTabSwitcherWindow::HandleMessage(
                         }
                         bool clicked_outside = false;
                         const bool any_mouse_down =
-                            ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-                            ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
-                            ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
-                        if (any_mouse_down) {
+                            os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
+                        const bool mouse_newly_pressed =
+                            any_mouse_down && !outside_watch_mouse_was_down_;
+                        outside_watch_mouse_was_down_ = any_mouse_down;
+                        if (mouse_newly_pressed) {
                             POINT pt{};
                             if (::GetCursorPos(&pt) != FALSE) {
                                 clicked_outside = !GetWindowBounds().Contains(PointI{pt.x, pt.y});

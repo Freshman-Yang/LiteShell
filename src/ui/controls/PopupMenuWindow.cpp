@@ -1,4 +1,5 @@
 #include "ui/controls/PopupMenuWindow.h"
+#include "os/system/UiAccessClient.h"
 #include "ui/LayoutEngine.h"
 #include "ui/controls/ScrollBarControl.h"
 
@@ -2070,11 +2071,8 @@ bool PopupMenuWindow::HandleOwnerWindowKeyboardMessage(
 // ============================================================================
 
 uint32_t PopupMenuWindow::QueryPhysicalMouseMask() noexcept {
-    uint32_t mask = 0;
-    if ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) mask |= 1u << 0;
-    if ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) mask |= 1u << 1;
-    if ((::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) mask |= 1u << 2;
-    return mask;
+    return os::uiaccess::QueryAsyncInputMaskWithFallback() &
+           liteshell::uiaccess::AsyncInputBit::kPrimaryMouseMask;
 }
 
 void PopupMenuWindow::InstallThreadInputHooks() noexcept {

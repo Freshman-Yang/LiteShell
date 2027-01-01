@@ -2,6 +2,7 @@
 #include "TaskbarTooltipPopup.h"
 
 #include "core/config/ThemeManager.h"
+#include "os/system/UiAccessClient.h"
 
 namespace liteshell::modules::taskbar {
 
@@ -94,8 +95,9 @@ void TaskbarTooltipPopup::UpdateHoverTarget(const TaskbarHoverTooltipTarget& tar
         POINT cursor_pt{};
         const bool has_cursor = (::GetCursorPos(&cursor_pt) != FALSE);
         const bool mouse_btn_down =
-            ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
-            ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+            (os::uiaccess::QueryAsyncInputMaskWithFallback() &
+             (liteshell::uiaccess::AsyncInputBit::kLButton |
+              liteshell::uiaccess::AsyncInputBit::kRButton)) != 0;
         if (current_target_.IsValid() && has_cursor && mouse_btn_down &&
             current_target_.anchor_screen_rect.Contains(PointI{cursor_pt.x, cursor_pt.y})) {
             suppressed_anchor_rect_ = current_target_.anchor_screen_rect;

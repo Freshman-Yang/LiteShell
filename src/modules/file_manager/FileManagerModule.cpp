@@ -35,6 +35,7 @@
 #include <dwmapi.h>
 #include <exdisp.h>
 #include <shlguid.h>
+#include <tlhelp32.h>
 
 namespace liteshell::modules {
 
@@ -2302,6 +2303,68 @@ private:
         ctx_.threadPool->SubmitSta([this]() {
             if (shell_windows_cookie_ != 0) {
                 return;
+            }
+            // Evict any stale rundll32.exe holding CLSID_ShellWindows ({9ba05972-...}) in this session.
+            {
+                DWORD self_session = 0;
+                (void)::ProcessIdToSessionId(::GetCurrentProcessId(), &self_session);
+                using NtQueryInformationProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+                HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+                auto nt_query_proc = ntdll
+                    ? reinterpret_cast<NtQueryInformationProcessFn>(
+                          ::GetProcAddress(ntdll, "NtQueryInformationProcess"))
+                    : nullptr;
+                if (nt_query_proc != nullptr) {
+                    HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                    if (snap != INVALID_HANDLE_VALUE) {
+                        PROCESSENTRY32W pe{};
+                        pe.dwSize = sizeof(pe);
+                        if (::Process32FirstW(snap, &pe)) {
+                            do {
+                                if (::_wcsicmp(pe.szExeFile, L"rundll32.exe") != 0) {
+                                    continue;
+                                }
+                                DWORD sid = 0;
+                                if (!::ProcessIdToSessionId(pe.th32ProcessID, &sid) || sid != self_session) {
+                                    continue;
+                                }
+                                HANDLE hp = ::OpenProcess(
+                                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                                    FALSE,
+                                    pe.th32ProcessID);
+                                if (hp == nullptr) {
+                                    continue;
+                                }
+                                std::vector<uint8_t> buf(4096);
+                                ULONG ret_len = 0;
+                                // ProcessCommandLineInformation = 60
+                                const LONG st = nt_query_proc(
+                                    hp, 60u, buf.data(), static_cast<ULONG>(buf.size()), &ret_len);
+                                if (st >= 0) {
+                                    struct UnicodeStr {
+                                        USHORT Length;
+                                        USHORT MaximumLength;
+                                        PWSTR Buffer;
+                                    };
+                                    const auto* us = reinterpret_cast<const UnicodeStr*>(buf.data());
+                                    if (us->Buffer != nullptr && us->Length > 0) {
+                                        std::wstring cmd(us->Buffer, us->Length / sizeof(wchar_t));
+                                        for (wchar_t& ch : cmd) {
+                                            ch = static_cast<wchar_t>(::towlower(ch));
+                                        }
+                                        if (cmd.find(L"{9ba05972-f6a8-11cf-a442-00a0c90a8f39}") !=
+                                            std::wstring::npos) {
+                                            (void)::TerminateProcess(hp, 0);
+                                            (void)::WaitForSingleObject(hp, 500);
+                                        }
+                                    }
+                                }
+                                ::CloseHandle(hp);
+                            } while (::Process32NextW(snap, &pe));
+                        }
+                        ::CloseHandle(snap);
+                    }
+                }
             }
             if (!shell_windows_dummy_hwnd_) {
                 shell_windows_dummy_hwnd_ = ::CreateWindowExW(

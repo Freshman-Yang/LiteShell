@@ -5,6 +5,7 @@
 #include "common/ImeCompat.h"
 #include "os/input/InputHookThread.h"
 #include "os/services/DefenderSecurityService.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/Win32Window.h"
 
 namespace liteshell::modules::taskbar {
@@ -327,6 +328,17 @@ void StatusAreaStripView::SetCompactMode(bool compact) noexcept {
         return;
     }
     is_half_hidden_mode_ = compact;
+    if (compact) {
+        hovered_zone_ = HitZone::None;
+        pressed_zone_ = HitZone::None;
+        middle_pressed_zone_ = HitZone::None;
+        right_pressed_zone_ = HitZone::None;
+        hovered_tray_index_.reset();
+        pressed_tray_index_.reset();
+        middle_pressed_tray_index_.reset();
+        right_pressed_tray_index_.reset();
+        hovered_pill_sub_ = PillSubZone::None;
+    }
     (void)RefreshClockText(false);
     RecalculateSlotRects();
 }
@@ -1378,26 +1390,22 @@ bool StatusAreaStripView::RefreshImeState(bool notify_width_change) noexcept {
         } else if (target_hwnd != nullptr && ::IsWindow(target_hwnd) && !::IsHungAppWindow(target_hwnd)) {
             const HWND ime_hwnd = ::ImmGetDefaultIMEWnd(target_hwnd);
             if (ime_hwnd != nullptr && ::IsWindow(ime_hwnd) && !::IsHungAppWindow(ime_hwnd)) {
-                DWORD_PTR open_status = 0;
-                DWORD_PTR conv_mode = 0;
-                const LRESULT ok_open = ::SendMessageTimeoutW(
+                LRESULT open_status = 0;
+                LRESULT conv_mode = 0;
+                const bool ok_open = os::uiaccess::SendImeControlWithFallback(
                     ime_hwnd,
-                    WM_IME_CONTROL,
                     IMC_GETOPENSTATUS,
                     0,
-                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
                     40,
                     &open_status);
-                const LRESULT ok_conv = ::SendMessageTimeoutW(
+                const bool ok_conv = os::uiaccess::SendImeControlWithFallback(
                     ime_hwnd,
-                    WM_IME_CONTROL,
                     IMC_GETCONVERSIONMODE,
                     0,
-                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
                     40,
                     &conv_mode);
 
-                if (ok_open != 0 && ok_conv != 0) {
+                if (ok_open && ok_conv) {
                     resolved_chinese = (open_status != 0) && ((conv_mode & IME_CMODE_NATIVE) != 0);
                 } else if (ok_open != 0) {
                     resolved_chinese = (open_status != 0);
@@ -2016,6 +2024,86 @@ RectI StatusAreaStripView::GetSystemPillScreenRect() const noexcept {
 
 RectI StatusAreaStripView::GetClockScreenRect() const noexcept {
     return LocalDipToScreenPx(clock_rect_dip_);
+}
+
+void StatusAreaStripView::CollectUiaControls(
+    std::vector<TaskbarUiaControlInfo>& out,
+    uint32_t id_base) const {
+    if (!IsVisible() || !host_hwnd_ || !::IsWindowVisible(host_hwnd_)) {
+        return;
+    }
+
+    auto append_local = [&](uint32_t offset,
+                            std::wstring name,
+                            std::wstring automation_id,
+                            const RectF& local_rc_dip) {
+        if (local_rc_dip.IsEmpty()) {
+            return;
+        }
+        const RectI screen_rc = LocalDipToScreenPx(local_rc_dip);
+        if (screen_rc.IsEmpty()) {
+            return;
+        }
+        TaskbarUiaControlInfo info{};
+        info.runtime_id = id_base + offset;
+        info.name = std::move(name);
+        info.automation_id = std::move(automation_id);
+        info.screen_rect_px = screen_rc;
+        out.push_back(std::move(info));
+    };
+
+    if (is_primary_monitor_ && !is_half_hidden_mode_) {
+        if (!chevron_rect_dip_.IsEmpty()) {
+            append_local(0u, L"Show Hidden Icons", L"TrayOverflowChevron", chevron_rect_dip_);
+        }
+        const size_t visible_n = (std::min)(pinned_tray_entries_.size(), pinned_tray_rects_dip_.size());
+        for (size_t i = 0; i < visible_n; ++i) {
+            std::wstring tip = pinned_tray_entries_[i].tooltip;
+            if (tip.empty()) {
+                tip = L"System Tray Icon";
+            }
+            append_local(
+                100u + static_cast<uint32_t>(i),
+                std::move(tip),
+                L"PinnedTrayIcon_" + std::to_wstring(i),
+                pinned_tray_rects_dip_[i]);
+        }
+    }
+
+    static constexpr const wchar_t* kPrivacyNames[os::PrivacyUsageSnapshot::kCapCount] = {
+        L"Location",
+        L"Camera",
+        L"Microphone",
+    };
+    for (size_t i = 0; i < os::PrivacyUsageSnapshot::kCapCount; ++i) {
+        const auto cap = static_cast<os::PrivacyCapability>(i);
+        if (privacy_usage_snapshot_.IsActive(cap) && !privacy_rects_dip_[i].IsEmpty()) {
+            append_local(
+                10u + static_cast<uint32_t>(i),
+                kPrivacyNames[i],
+                L"PrivacyIndicator_" + std::to_wstring(i),
+                privacy_rects_dip_[i]);
+        }
+    }
+
+    if (show_touch_keyboard_button_ && !touch_kbd_rect_dip_.IsEmpty()) {
+        append_local(20u, L"Touch Keyboard", L"TouchKeyboardButton", touch_kbd_rect_dip_);
+    }
+    if (notification_dnd_active_ && !dnd_rect_dip_.IsEmpty()) {
+        append_local(21u, L"Do Not Disturb", L"DndIndicator", dnd_rect_dip_);
+    }
+    if (ime_slot_mode_ != ImeSlotMode::Hidden && !ime_rect_dip_.IsEmpty()) {
+        append_local(22u, L"Input Indicator", L"ImeIndicator", ime_rect_dip_);
+    }
+    if (!system_pill_rect_dip_.IsEmpty()) {
+        append_local(23u, L"System Status", L"SystemStatusPill", system_pill_rect_dip_);
+    }
+    if (!clock_rect_dip_.IsEmpty()) {
+        append_local(24u, L"Clock", L"ClockButton", clock_rect_dip_);
+    }
+    if (!show_desktop_rect_dip_.IsEmpty()) {
+        append_local(25u, L"Show Desktop", L"ShowDesktopButton", show_desktop_rect_dip_);
+    }
 }
 
 StatusAreaStripView::HitZone StatusAreaStripView::HitTestZone(
@@ -3292,7 +3380,7 @@ void StatusAreaStripView::OnMouseLeave(ui::MouseEvent& event) {
     last_hover_move_pos_dip_ = PointF{-10000.0f, -10000.0f};
     if (!is_dragging_pinned_tray_) {
         const bool is_captured = (GetHost() != nullptr && GetHost()->GetCapturedWidget() == this);
-        const bool lbutton_down = ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        const bool lbutton_down = os::uiaccess::IsAsyncKeyDownWithFallback(VK_LBUTTON);
         if (hovered_zone_ != HitZone::None ||
             (!is_captured && !lbutton_down && pressed_zone_ != HitZone::None) ||
             hovered_tray_index_.has_value()) {
@@ -3763,15 +3851,7 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
     if (ime_slot_mode_ == ImeSlotMode::ChineseIme &&
         !ime_is_chinese_ &&
         (::GetKeyState(VK_CAPITAL) & 0x0001) != 0) {
-        INPUT caps[2]{};
-        caps[0].type = INPUT_KEYBOARD;
-        caps[0].ki.wVk = VK_CAPITAL;
-        caps[0].ki.dwExtraInfo = kInputInjectionSignature;
-        caps[1].type = INPUT_KEYBOARD;
-        caps[1].ki.wVk = VK_CAPITAL;
-        caps[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        caps[1].ki.dwExtraInfo = kInputInjectionSignature;
-        ::SendInput(2, caps, sizeof(INPUT));
+        (void)os::uiaccess::ToggleCapsLockWithFallback();
     }
 
     DWORD focus_tid = 0;
@@ -3787,72 +3867,58 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
             const HWND ime_hwnd = ::ImmGetDefaultIMEWnd(target_hwnd);
             if (ime_hwnd != nullptr && ::IsWindow(ime_hwnd) && !::IsHungAppWindow(ime_hwnd)) {
                 const bool target_chinese = !ime_is_chinese_;
-                DWORD_PTR open_status = 0;
-                ::SendMessageTimeoutW(
+                LRESULT open_status = 0;
+                (void)os::uiaccess::SendImeControlWithFallback(
                     ime_hwnd,
-                    WM_IME_CONTROL,
                     IMC_GETOPENSTATUS,
                     0,
-                    SMTO_ABORTIFHUNG | SMTO_NORMAL,
                     50,
                     &open_status);
 
                 if (target_chinese) {
                     if (open_status == 0) {
-                        ::SendMessageTimeoutW(
+                        (void)os::uiaccess::SendImeControlWithFallback(
                             ime_hwnd,
-                            WM_IME_CONTROL,
                             IMC_SETOPENSTATUS,
                             1,
-                            SMTO_ABORTIFHUNG | SMTO_NORMAL,
                             60,
                             nullptr);
                     }
-                    DWORD_PTR conv_mode = 0;
-                    ::SendMessageTimeoutW(
+                    LRESULT conv_mode = 0;
+                    (void)os::uiaccess::SendImeControlWithFallback(
                         ime_hwnd,
-                        WM_IME_CONTROL,
                         IMC_GETCONVERSIONMODE,
                         0,
-                        SMTO_ABORTIFHUNG | SMTO_NORMAL,
                         50,
                         &conv_mode);
                     conv_mode |= IME_CMODE_NATIVE;
-                    ::SendMessageTimeoutW(
+                    (void)os::uiaccess::SendImeControlWithFallback(
                         ime_hwnd,
-                        WM_IME_CONTROL,
                         IMC_SETCONVERSIONMODE,
-                        conv_mode,
-                        SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                        static_cast<LPARAM>(conv_mode),
                         60,
                         nullptr);
                 } else {
-                    DWORD_PTR conv_mode = 0;
-                    if (::SendMessageTimeoutW(
+                    LRESULT conv_mode = 0;
+                    if (os::uiaccess::SendImeControlWithFallback(
                             ime_hwnd,
-                            WM_IME_CONTROL,
                             IMC_GETCONVERSIONMODE,
                             0,
-                            SMTO_ABORTIFHUNG | SMTO_NORMAL,
                             50,
-                            &conv_mode) != 0 &&
+                            &conv_mode) &&
                         (conv_mode & IME_CMODE_NATIVE) != 0) {
-                        conv_mode &= ~static_cast<DWORD_PTR>(IME_CMODE_NATIVE);
-                        ::SendMessageTimeoutW(
+                        conv_mode &= ~static_cast<LRESULT>(IME_CMODE_NATIVE);
+                        (void)os::uiaccess::SendImeControlWithFallback(
                             ime_hwnd,
-                            WM_IME_CONTROL,
                             IMC_SETCONVERSIONMODE,
-                            conv_mode,
-                            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                            static_cast<LPARAM>(conv_mode),
                             60,
                             nullptr);
                     }
-                    ::SendMessageTimeoutW(
+                    (void)os::uiaccess::SendImeControlWithFallback(
                         ime_hwnd,
-                        WM_IME_CONTROL,
                         IMC_SETOPENSTATUS,
                         0,
-                        SMTO_ABORTIFHUNG | SMTO_NORMAL,
                         60,
                         nullptr);
                 }
@@ -3898,7 +3964,7 @@ void StatusAreaStripView::ToggleForegroundImeMode() noexcept {
                 !tsf.HasEnabledLang(LOWORD(reinterpret_cast<ULONG_PTR>(candidate)))) {
                 continue;
             }
-            ::PostMessageW(
+            (void)os::uiaccess::PostMessageWithFallback(
                 target_hwnd,
                 WM_INPUTLANGCHANGEREQUEST,
                 0,

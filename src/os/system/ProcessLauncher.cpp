@@ -1,5 +1,5 @@
 #include "os/pch.h"
-#include "common/MediumLaunchBridgeProtocol.h"
+#include "common/DetachedLaunchProtocol.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/system/DriveStorageUtils.h"
@@ -734,6 +734,54 @@ private:
     ShellFolderViewNeighboringStub* view_ = nullptr;
 };
 
+[[nodiscard]] bool IsMediaNeighboringExtension(std::wstring_view ext) noexcept {
+    if (ext.size() < 2 || ext.size() > 64 || ext.front() != L'.') {
+        return false;
+    }
+    static constexpr std::wstring_view kKnownMediaExts[] = {
+        L".jpg",  L".jpeg", L".png",  L".bmp",  L".gif",  L".webp", L".tif",  L".tiff",
+        L".ico",  L".heic", L".heif", L".avif", L".jxl",  L".jxr",  L".wdp",  L".hdp",
+        L".raw",  L".cr2",  L".cr3",  L".nef",  L".arw",  L".dng",  L".orf",  L".rw2",
+        L".raf",  L".pef",  L".srw",
+        L".mp4",  L".m4v",  L".mkv",  L".avi",  L".mov",  L".wmv",  L".webm", L".flv",
+        L".mpg",  L".mpeg", L".3gp",  L".3g2",  L".m2ts", L".mts",  L".asf",
+        L".mp3",  L".wav",  L".flac", L".aac",  L".ogg",  L".opus", L".m4a",  L".wma",
+        L".alac", L".aiff", L".aif",
+    };
+    for (const std::wstring_view known : kKnownMediaExts) {
+        if (ext == known) {
+            return true;
+        }
+    }
+    wchar_t ext_key[65]{};
+    std::memcpy(ext_key, ext.data(), ext.size() * sizeof(wchar_t));
+    ext_key[ext.size()] = L'\0';
+    wchar_t val[128]{};
+    DWORD cb = sizeof(val);
+    if (::RegGetValueW(
+            HKEY_CLASSES_ROOT, ext_key, L"PerceivedType",
+            RRF_RT_REG_SZ | RRF_NOEXPAND, nullptr, val, &cb) == ERROR_SUCCESS &&
+        cb >= sizeof(wchar_t)) {
+        if (::_wcsicmp(val, L"image") == 0 ||
+            ::_wcsicmp(val, L"video") == 0 ||
+            ::_wcsicmp(val, L"audio") == 0) {
+            return true;
+        }
+    }
+    cb = sizeof(val);
+    if (::RegGetValueW(
+            HKEY_CLASSES_ROOT, ext_key, L"Content Type",
+            RRF_RT_REG_SZ | RRF_NOEXPAND, nullptr, val, &cb) == ERROR_SUCCESS &&
+        cb >= sizeof(wchar_t)) {
+        if (::_wcsnicmp(val, L"image/", 6) == 0 ||
+            ::_wcsnicmp(val, L"video/", 6) == 0 ||
+            ::_wcsnicmp(val, L"audio/", 6) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] Microsoft::WRL::ComPtr<IUnknown> TryCreateFolderViewSiteForFile(
     std::wstring_view file_path,
     FolderViewSortField sort_field,
@@ -774,6 +822,289 @@ private:
     return result;
 }
 
+[[nodiscard]] bool DoesAssocKeyUseDelegateExecute(const std::wstring& assoc_key) noexcept {
+    if (assoc_key.empty()) {
+        return false;
+    }
+    for (const wchar_t* verb : {static_cast<const wchar_t*>(nullptr), L"open"}) {
+        wchar_t del_buf[256]{};
+        DWORD del_cch = static_cast<DWORD>(std::size(del_buf));
+        if (SUCCEEDED(::AssocQueryStringW(
+                ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN,
+                ASSOCSTR_DELEGATEEXECUTE,
+                assoc_key.c_str(),
+                verb,
+                del_buf,
+                &del_cch)) &&
+            del_buf[0] != L'\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::wstring GetSiblingWatchdogExePath() noexcept {
+    static std::mutex s_path_mutex;
+    static std::wstring s_cached_path;
+    {
+        std::lock_guard<std::mutex> lock(s_path_mutex);
+        if (!s_cached_path.empty()) {
+            return s_cached_path;
+        }
+    }
+    try {
+        std::wstring module_path(MAX_PATH, L'\0');
+        for (;;) {
+            const DWORD len = ::GetModuleFileNameW(
+                nullptr, module_path.data(), static_cast<DWORD>(module_path.size()));
+            if (len == 0) {
+                return {};
+            }
+            if (len < module_path.size()) {
+                module_path.resize(len);
+                break;
+            }
+            if (module_path.size() >= 32768u) {
+                return {};
+            }
+            module_path.resize(module_path.size() * 2u);
+        }
+        const size_t slash = module_path.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) {
+            return {};
+        }
+        std::wstring candidate = module_path.substr(0, slash + 1) + L"LiteShell.Watchdog.exe";
+        const DWORD attrs = ::GetFileAttributesW(candidate.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return {};
+        }
+        std::lock_guard<std::mutex> lock(s_path_mutex);
+        s_cached_path = candidate;
+        return candidate;
+    } catch (...) {
+        return {};
+    }
+}
+
+struct ScopedPipeHandle {
+    HANDLE handle = nullptr;
+    ~ScopedPipeHandle() noexcept { Reset(); }
+    void Reset() noexcept {
+        if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(handle);
+        }
+        handle = nullptr;
+    }
+};
+
+struct ScopedProcThreadAttrList {
+    LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
+    ~ScopedProcThreadAttrList() noexcept { Reset(); }
+    void Reset() noexcept {
+        if (list != nullptr) {
+            ::DeleteProcThreadAttributeList(list);
+            list = nullptr;
+        }
+    }
+};
+
+[[nodiscard]] bool ShowCmdAllowsForeground(int show_cmd) noexcept {
+    return show_cmd != SW_HIDE &&
+           show_cmd != SW_SHOWNOACTIVATE &&
+           show_cmd != SW_SHOWMINNOACTIVE;
+}
+
+[[nodiscard]] bool WriteAllPipeBytes(HANDLE h, const void* data, DWORD bytes) noexcept {
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    DWORD done = 0;
+    while (done < bytes) {
+        DWORD chunk = 0;
+        if (::WriteFile(h, ptr + done, bytes - done, &chunk, nullptr) == FALSE || chunk == 0) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
+[[nodiscard]] bool ReadAllPipeBytes(HANDLE h, void* data, DWORD bytes) noexcept {
+    auto* ptr = static_cast<uint8_t*>(data);
+    DWORD done = 0;
+    while (done < bytes) {
+        DWORD chunk = 0;
+        if (::ReadFile(h, ptr + done, bytes - done, &chunk, nullptr) == FALSE || chunk == 0) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
+[[nodiscard]] DetachedLaunchStatus InvokeDetachedTrampoline(
+    const liteshell::detached_launch::RequestHeader& header,
+    std::wstring_view verb,
+    std::wstring_view file,
+    std::wstring_view params,
+    std::wstring_view dir,
+    std::wstring_view cls,
+    uint32_t& out_pid,
+    DWORD& out_err) noexcept {
+    namespace dl = liteshell::detached_launch;
+    out_pid = 0;
+    out_err = ERROR_SUCCESS;
+
+    const std::wstring watchdog_exe = GetSiblingWatchdogExePath();
+    if (watchdog_exe.empty()) {
+        return DetachedLaunchStatus::TrampolineUnavailable;
+    }
+
+    const uint64_t total_chars =
+        static_cast<uint64_t>(verb.size()) +
+        static_cast<uint64_t>(file.size()) +
+        static_cast<uint64_t>(params.size()) +
+        static_cast<uint64_t>(dir.size()) +
+        static_cast<uint64_t>(cls.size());
+    const uint64_t payload_bytes = total_chars * sizeof(wchar_t);
+    if (payload_bytes > dl::kMaxPayloadBytes) {
+        return DetachedLaunchStatus::TrampolineUnavailable;
+    }
+
+    try {
+        std::vector<uint8_t> wire_buf;
+        wire_buf.reserve(sizeof(dl::RequestHeader) + static_cast<size_t>(payload_bytes));
+        const auto append_bytes = [&](const void* src, size_t n) {
+            if (n == 0) {
+                return;
+            }
+            const auto* p = static_cast<const uint8_t*>(src);
+            wire_buf.insert(wire_buf.end(), p, p + n);
+        };
+        append_bytes(&header, sizeof(header));
+        append_bytes(verb.data(), verb.size() * sizeof(wchar_t));
+        append_bytes(file.data(), file.size() * sizeof(wchar_t));
+        append_bytes(params.data(), params.size() * sizeof(wchar_t));
+        append_bytes(dir.data(), dir.size() * sizeof(wchar_t));
+        append_bytes(cls.data(), cls.size() * sizeof(wchar_t));
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = FALSE;
+
+        const DWORD pipe_buf_size = static_cast<DWORD>(
+            (wire_buf.size() + 1024u) > 4096u ? (wire_buf.size() + 1024u) : 4096u);
+        ScopedPipeHandle in_read;
+        ScopedPipeHandle in_write;
+        ScopedPipeHandle out_read;
+        ScopedPipeHandle out_write;
+        if (!::CreatePipe(&in_read.handle, &in_write.handle, &sa, pipe_buf_size)) {
+            return DetachedLaunchStatus::TrampolineUnavailable;
+        }
+        if (!::CreatePipe(&out_read.handle, &out_write.handle, &sa, 4096u)) {
+            return DetachedLaunchStatus::TrampolineUnavailable;
+        }
+
+        if (!::SetHandleInformation(in_read.handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
+            !::SetHandleInformation(out_write.handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+            return DetachedLaunchStatus::TrampolineUnavailable;
+        }
+
+        SIZE_T attr_size = 0;
+        (void)::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        std::vector<uint8_t> attr_storage(attr_size);
+        auto* raw_attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_storage.data());
+        if (attr_size == 0 ||
+            !::InitializeProcThreadAttributeList(raw_attr_list, 1, 0, &attr_size)) {
+            return DetachedLaunchStatus::TrampolineUnavailable;
+        }
+        ScopedProcThreadAttrList attr_guard{raw_attr_list};
+
+        HANDLE inherit_handles[2] = {in_read.handle, out_write.handle};
+        if (!::UpdateProcThreadAttribute(
+                attr_guard.list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_handles,
+                sizeof(inherit_handles),
+                nullptr,
+                nullptr)) {
+            return DetachedLaunchStatus::TrampolineUnavailable;
+        }
+
+        STARTUPINFOEXW siex{};
+        siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+        siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        siex.StartupInfo.wShowWindow = SW_HIDE;
+        siex.StartupInfo.hStdInput = in_read.handle;
+        siex.StartupInfo.hStdOutput = out_write.handle;
+        siex.StartupInfo.hStdError = nullptr;
+        siex.lpAttributeList = attr_guard.list;
+
+        std::wstring cmd_line;
+        cmd_line.reserve(watchdog_exe.size() + 32u);
+        cmd_line.push_back(L'"');
+        cmd_line += watchdog_exe;
+        cmd_line += L"\" ";
+        cmd_line += dl::kExecDetachedArg;
+
+        // Grant foreground handoff only for foreground user launches (never for
+        // StartupPipeline / non-activating launches), and keep ASFW_ANY broad so
+        // Watchdog + DelegateExecute / Store / single-instance apps all keep focus.
+        if ((header.flags & dl::kFlagAllowForeground) != 0) {
+            (void)::AllowSetForegroundWindow(ASFW_ANY);
+        }
+
+        PROCESS_INFORMATION pi{};
+        const BOOL spawned = ::CreateProcessW(
+            watchdog_exe.c_str(),
+            cmd_line.data(),
+            nullptr,
+            nullptr,
+            TRUE,
+            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+            nullptr,
+            nullptr,
+            &siex.StartupInfo,
+            &pi);
+
+        attr_guard.Reset();
+        in_read.Reset();
+        out_write.Reset();
+
+        if (!spawned) {
+            return DetachedLaunchStatus::TrampolineUnavailable;
+        }
+
+        ScopedPipeHandle child_thread{pi.hThread};
+        ScopedPipeHandle child_proc{pi.hProcess};
+        child_thread.Reset();
+
+        const bool wrote_ok = WriteAllPipeBytes(
+            in_write.handle, wire_buf.data(), static_cast<DWORD>(wire_buf.size()));
+        in_write.Reset();
+
+        dl::Response resp{};
+        const bool read_ok = wrote_ok && ReadAllPipeBytes(
+            out_read.handle, &resp, static_cast<DWORD>(sizeof(resp)));
+        out_read.Reset();
+        child_proc.Reset();
+
+        if (!read_ok || resp.magic != dl::kProtocolMagic) {
+            return DetachedLaunchStatus::TrampolineUnavailable;
+        }
+
+        if (resp.succeeded != 0) {
+            out_pid = resp.child_pid;
+            out_err = ERROR_SUCCESS;
+            return DetachedLaunchStatus::Succeeded;
+        }
+
+        out_err = resp.win32_error != 0 ? resp.win32_error : ERROR_GEN_FAILURE;
+        return DetachedLaunchStatus::TargetFailed;
+    } catch (...) {
+        return DetachedLaunchStatus::TrampolineUnavailable;
+    }
+}
+
 [[nodiscard]] bool ExecuteShellExHelper(
     const wchar_t* verb,
     const wchar_t* file,
@@ -786,45 +1117,47 @@ private:
     FolderViewSortField sort_field = FolderViewSortField::Name,
     bool sort_ascending = true,
     HMONITOR target_monitor = nullptr) noexcept {
+    (void)sort_field;
+    (void)sort_ascending;
     out_pid = 0;
     out_err = ERROR_SUCCESS;
 
     const bool is_runas = (verb != nullptr && EqualsCaseInsensitiveWide(verb, L"runas"));
-    if (!is_runas) {
-        bool bridge_ok = false;
-        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
-            verb,
-            file,
-            params,
-            working_dir,
-            nullptr,
-            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            show_cmd,
-            shell_site != nullptr,
-            static_cast<uint8_t>(sort_field),
-            sort_ascending,
-            bridge_ok,
-            out_err,
-            out_pid,
-            true,
-            target_monitor);
-        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
-            return bridge_ok;
-        }
-    }
 
     const auto invoke_once = [&](IUnknown* site_ptr) noexcept -> bool {
-        SHELLEXECUTEINFOW sei{};
-        sei.cbSize = sizeof(SHELLEXECUTEINFOW);
         // Pass SEE_MASK_FLAG_NO_UI for normal launches so shell32.dll never pops up delayed modal
         // error boxes (such as "文件系统错误 (-2147219195)") on background worker threads, while
         // omitting it on explicit "runas" elevation so SmartScreen / UAC policy prompts are never
         // silently suppressed. SEE_MASK_NOASYNC ensures DelegateExecute handlers complete before
         // the detached worker thread exits.
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_NOASYNC;
+        ULONG base_mask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_DOENVSUBST | SEE_MASK_NOASYNC;
         if (!is_runas) {
-            sei.fMask |= SEE_MASK_FLAG_NO_UI;
+            base_mask |= SEE_MASK_FLAG_NO_UI;
         }
+
+        if (site_ptr == nullptr) {
+            const DetachedLaunchStatus status = ProcessLauncher::ExecuteDetachedShellExecute(
+                verb,
+                file,
+                params,
+                working_dir,
+                nullptr,
+                base_mask,
+                show_cmd,
+                target_monitor,
+                out_pid,
+                out_err);
+            if (status == DetachedLaunchStatus::Succeeded) {
+                return true;
+            }
+            if (status == DetachedLaunchStatus::TargetFailed) {
+                return false;
+            }
+        }
+
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(SHELLEXECUTEINFOW);
+        sei.fMask = base_mask;
         if (site_ptr != nullptr && !is_runas) {
             sei.fMask |= SEE_MASK_FLAG_HINST_IS_SITE;
             sei.hInstApp = reinterpret_cast<HINSTANCE>(site_ptr);
@@ -1773,50 +2106,41 @@ ProcessLauncher::DiskImageMountResultCallback& GetDiskImageMountResultCallbackSl
     bool sort_ascending = true,
     HMONITOR target_monitor = nullptr) noexcept {
     out_pid = 0;
+    (void)sort_field;
+    (void)sort_ascending;
     if (clean_doc.empty() || prog_id.empty()) {
         return false;
     }
 
-    bool bridge_was_available = false;
-    for (const wchar_t* verb : {static_cast<const wchar_t*>(nullptr), L"open"}) {
-        bool bridge_ok = false;
-        DWORD bridge_err = ERROR_SUCCESS;
-        const auto bridge_status = launch_bridge::TryShellExecuteViaMediumBridge(
-            verb,
-            clean_doc.c_str(),
-            nullptr,
-            working_dir.empty() ? nullptr : working_dir.c_str(),
-            prog_id.c_str(),
+    const auto invoke_once = [&](const wchar_t* verb, IUnknown* site_ptr) noexcept -> bool {
+        constexpr ULONG kBaseMask =
             SEE_MASK_CLASSNAME | SEE_MASK_NOCLOSEPROCESS |
-                SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
-            show_cmd,
-            shell_site != nullptr,
-            static_cast<uint8_t>(sort_field),
-            sort_ascending,
-            bridge_ok,
-            bridge_err,
-            out_pid,
-            true,
-            target_monitor);
-        if (bridge_status == launch_bridge::BridgeCallStatus::Executed) {
-            bridge_was_available = true;
-            if (bridge_ok) {
+            SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI |
+            SEE_MASK_NOASYNC;
+        if (site_ptr == nullptr) {
+            DWORD err = ERROR_SUCCESS;
+            const DetachedLaunchStatus status = ProcessLauncher::ExecuteDetachedShellExecute(
+                verb,
+                clean_doc.c_str(),
+                nullptr,
+                working_dir.empty() ? nullptr : working_dir.c_str(),
+                prog_id.c_str(),
+                kBaseMask,
+                show_cmd,
+                target_monitor,
+                out_pid,
+                err);
+            if (status == DetachedLaunchStatus::Succeeded) {
                 return true;
             }
-        } else {
-            break;
+            if (status == DetachedLaunchStatus::TargetFailed) {
+                return false;
+            }
         }
-    }
-    if (bridge_was_available) {
-        return false;
-    }
 
-    const auto invoke_once = [&](const wchar_t* verb, IUnknown* site_ptr) noexcept -> bool {
         SHELLEXECUTEINFOW sei{};
         sei.cbSize = sizeof(SHELLEXECUTEINFOW);
-        sei.fMask = SEE_MASK_CLASSNAME | SEE_MASK_NOCLOSEPROCESS |
-                    SEE_MASK_DOENVSUBST | SEE_MASK_FLAG_NO_UI |
-                    SEE_MASK_NOASYNC;
+        sei.fMask = kBaseMask;
         if (site_ptr != nullptr) {
             sei.fMask |= SEE_MASK_FLAG_HINST_IS_SITE;
             sei.hInstApp = reinterpret_cast<HINSTANCE>(site_ptr);
@@ -2530,6 +2854,30 @@ std::wstring ProcessLauncher::ExpandEnvStrings(std::wstring_view input) {
     return expanded;
 }
 
+Microsoft::WRL::ComPtr<IUnknown> ProcessLauncher::TryCreateMediaFolderViewSite(
+    std::wstring_view file_path,
+    FolderViewSortField sort_field,
+    bool sort_ascending,
+    std::wstring_view explicit_prog_id) noexcept {
+    if (file_path.empty()) {
+        return {};
+    }
+    const std::wstring lower_ext = ExtractLowercaseFileExtension(file_path);
+    if (!IsMediaNeighboringExtension(lower_ext)) {
+        return {};
+    }
+    // Only attach an in-process IFolderView site when the target handler uses
+    // DelegateExecute (e.g. Microsoft Photos / Media Player). Ordinary Win32 media
+    // apps (VLC, PotPlayer, IrfanView, Photoshop) do not consume IFolderView sites
+    // and should route through the detached Watchdog trampoline instead.
+    const std::wstring assoc_key =
+        explicit_prog_id.empty() ? lower_ext : std::wstring(explicit_prog_id);
+    if (!DoesAssocKeyUseDelegateExecute(assoc_key)) {
+        return {};
+    }
+    return TryCreateFolderViewSiteForFile(file_path, sort_field, sort_ascending);
+}
+
 std::wstring ProcessLauncher::ResolveWorkingDirectory(
     std::wstring_view expanded_target,
     std::wstring_view explicit_working_dir) {
@@ -2991,12 +3339,7 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
             (file_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             const std::wstring lower_ext = ExtractLowercaseFileExtension(effective_target);
             if (!IsSelfExecutingOrSystemExtension(lower_ext)) {
-                if (launch_bridge::IsMediaNeighboringPath(effective_target)) {
-                    folder_view_site = TryCreateFolderViewSiteForFile(
-                        effective_target,
-                        request.folder_sort_field,
-                        request.folder_sort_ascending);
-                }
+                const bool is_media_ext = IsMediaNeighboringExtension(lower_ext);
                 // Step A: LiteShell user-bound "Always" override
                 bool has_liteshell_override = false;
                 if (IsSafeRegistryExtensionKey(lower_ext)) {
@@ -3056,18 +3399,26 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                                 // Never call IApplicationActivationManager::ActivateForFile here, as it
                                 // blocks waiting for ImmersiveShell (explorer.exe) when absent.
                                 uint32_t cls_pid = 0;
-                                if (!def_prog_id.empty() &&
-                                    TryLaunchWithProgIdClass(
-                                        clean_doc,
-                                        def_prog_id,
-                                        working_dir,
-                                        request.show_cmd,
-                                        cls_pid,
-                                        folder_view_site.Get(),
-                                        request.folder_sort_field,
-                                        request.folder_sort_ascending,
-                                        request.target_monitor)) {
-                                    return Result<LaunchOutcome>::Ok(LaunchOutcome{cls_pid, false});
+                                if (!def_prog_id.empty()) {
+                                    Microsoft::WRL::ComPtr<IUnknown> override_site;
+                                    if (is_media_ext && DoesAssocKeyUseDelegateExecute(def_prog_id)) {
+                                        override_site = TryCreateFolderViewSiteForFile(
+                                            effective_target,
+                                            request.folder_sort_field,
+                                            request.folder_sort_ascending);
+                                    }
+                                    if (TryLaunchWithProgIdClass(
+                                            clean_doc,
+                                            def_prog_id,
+                                            working_dir,
+                                            request.show_cmd,
+                                            cls_pid,
+                                            override_site.Get(),
+                                            request.folder_sort_field,
+                                            request.folder_sort_ascending,
+                                            request.target_monitor)) {
+                                        return Result<LaunchOutcome>::Ok(LaunchOutcome{cls_pid, false});
+                                    }
                                 }
                                 if (TryInvokeAssocHandlerOnStaWorker(
                                         clean_doc,
@@ -3109,6 +3460,13 @@ Result<LaunchOutcome> ProcessLauncher::LaunchSync(const LaunchRequest& request) 
                             return Result<LaunchOutcome>::Ok(LaunchOutcome{0, false});
                         }
                     }
+                }
+
+                if (is_media_ext && DoesAssocKeyUseDelegateExecute(lower_ext)) {
+                    folder_view_site = TryCreateFolderViewSiteForFile(
+                        effective_target,
+                        request.folder_sort_field,
+                        request.folder_sort_ascending);
                 }
             }
         }
@@ -4011,6 +4369,95 @@ void ProcessLauncher::UninstallUwpByAumidAsync(
     } catch (...) {
         s_is_uninstalling.store(false, std::memory_order_release);
     }
+}
+
+DetachedLaunchStatus ProcessLauncher::ExecuteDetachedShellExecute(
+    const wchar_t* verb,
+    const wchar_t* file,
+    const wchar_t* params,
+    const wchar_t* working_dir,
+    const wchar_t* prog_id_class,
+    ULONG f_mask,
+    int show_cmd,
+    HMONITOR target_monitor,
+    uint32_t& out_pid,
+    DWORD& out_err,
+    bool allow_foreground) noexcept {
+    namespace dl = liteshell::detached_launch;
+    out_pid = 0;
+    out_err = ERROR_SUCCESS;
+
+    if (file == nullptr || file[0] == L'\0') {
+        out_err = ERROR_INVALID_PARAMETER;
+        return DetachedLaunchStatus::TargetFailed;
+    }
+
+    const std::wstring_view verb_sv =
+        (verb != nullptr) ? std::wstring_view(verb) : std::wstring_view{};
+    const std::wstring_view file_sv(file);
+    const std::wstring_view params_sv =
+        (params != nullptr) ? std::wstring_view(params) : std::wstring_view{};
+    const std::wstring_view dir_sv =
+        (working_dir != nullptr) ? std::wstring_view(working_dir) : std::wstring_view{};
+    const std::wstring_view cls_sv =
+        (prog_id_class != nullptr) ? std::wstring_view(prog_id_class) : std::wstring_view{};
+
+    dl::RequestHeader header{};
+    header.magic = dl::kProtocolMagic;
+    header.op = static_cast<uint32_t>(dl::Op::ShellExecute);
+    header.f_mask = static_cast<uint32_t>(f_mask);
+    header.show_cmd = static_cast<int32_t>(show_cmd);
+    header.verb_chars = static_cast<uint32_t>(verb_sv.size());
+    header.file_chars = static_cast<uint32_t>(file_sv.size());
+    header.params_chars = static_cast<uint32_t>(params_sv.size());
+    header.dir_chars = static_cast<uint32_t>(dir_sv.size());
+    header.class_chars = static_cast<uint32_t>(cls_sv.size());
+    if (allow_foreground && ShowCmdAllowsForeground(show_cmd)) {
+        header.flags |= dl::kFlagAllowForeground;
+    }
+
+    if (target_monitor != nullptr) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(target_monitor, &mi) != FALSE) {
+            header.flags |= dl::kFlagHasMonitorPoint;
+            header.monitor_x = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left) / 2;
+            header.monitor_y = mi.rcMonitor.top + (mi.rcMonitor.bottom - mi.rcMonitor.top) / 2;
+        }
+    }
+
+    return InvokeDetachedTrampoline(
+        header, verb_sv, file_sv, params_sv, dir_sv, cls_sv, out_pid, out_err);
+}
+
+DetachedLaunchStatus ProcessLauncher::ExecuteDetachedCommandLine(
+    const std::wstring& cmd_line,
+    const std::wstring& working_dir,
+    int show_cmd,
+    uint32_t& out_pid,
+    DWORD& out_err,
+    bool allow_foreground) noexcept {
+    namespace dl = liteshell::detached_launch;
+    out_pid = 0;
+    out_err = ERROR_SUCCESS;
+
+    if (cmd_line.empty()) {
+        out_err = ERROR_INVALID_PARAMETER;
+        return DetachedLaunchStatus::TargetFailed;
+    }
+
+    dl::RequestHeader header{};
+    header.magic = dl::kProtocolMagic;
+    header.op = static_cast<uint32_t>(dl::Op::CreateProcessCmd);
+    header.show_cmd = static_cast<int32_t>(show_cmd);
+    header.file_chars = static_cast<uint32_t>(cmd_line.size());
+    header.dir_chars = static_cast<uint32_t>(working_dir.size());
+    if (allow_foreground && ShowCmdAllowsForeground(show_cmd)) {
+        header.flags |= dl::kFlagAllowForeground;
+    }
+
+    return InvokeDetachedTrampoline(
+        header, {}, cmd_line, {}, working_dir, {}, out_pid, out_err);
 }
 
 } // namespace liteshell::os

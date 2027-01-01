@@ -5,6 +5,7 @@
 #include "os/input/InputHookThread.h"
 #include "os/system/GlobalMemoryGuard.h"
 #include "os/system/PowerAndSession.h"
+#include "os/system/UiAccessClient.h"
 #include "ui/controls/TooltipOverlay.h"
 
 namespace liteshell::modules::taskbar {
@@ -77,9 +78,9 @@ public:
 
         if (owner_->visibility_mode_ == os::TaskbarVisibilityMode::HalfHidden &&
             !owner_->is_expanded_) {
-            owner_->PaintHalfHiddenCollapsedContent(ctx);
+            owner_->PaintHalfHiddenCollapsedContent(ctx, local.Size());
         } else if (!owner_->status_area_widget_) {
-            owner_->PaintBuiltInStatusFallback(ctx);
+            owner_->PaintBuiltInStatusFallback(ctx, local.Size());
         }
     }
 
@@ -352,6 +353,139 @@ private:
 };
 
 // ============================================================================
+// TaskbarWindow::HalfHiddenStripWindow (Display-Only Collapsed Status Strip)
+// Keeps Shell_TrayWnd hidden while HalfHidden is collapsed so foreign WS_CHILD
+// taskbar embeds (e.g. BatteryHub) are never visible or fighting expand/collapse.
+// ============================================================================
+
+class TaskbarWindow::HalfHiddenStripWindow final : public os::Win32Window {
+public:
+    static constexpr const wchar_t* kWindowClass = kHalfHiddenStripWindowClass;
+
+    explicit HalfHiddenStripWindow(TaskbarWindow* owner) noexcept : owner_(owner) {}
+    ~HalfHiddenStripWindow() noexcept override { Shutdown(); }
+
+    bool Initialize(const ShellHostContext& ctx, const RectI& bounds_px, uint32_t dpi) {
+        ctx_ = ctx;
+        os::WindowCreateParams params{};
+        params.class_name = kWindowClass;
+        params.window_name = L"LiteShell HalfHidden Strip";
+        params.style = WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        params.ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        params.bounds = bounds_px;
+        params.accept_drop_files = true;
+
+        if (!Create(params)) {
+            return false;
+        }
+
+        surface_.SetDirtyRectEnabled(false);
+        if (!surface_.Initialize(
+                ctx_.renderEngine,
+                GetHwnd(),
+                (std::max)(1, bounds_px.Width()),
+                (std::max)(1, bounds_px.Height()),
+                dpi)) {
+            Destroy();
+            return false;
+        }
+
+        ApplyMaterial();
+
+        ole_drop_target_.Attach(new (std::nothrow) TaskbarDropTarget(owner_));
+        if (ole_drop_target_) {
+            (void)::RegisterDragDrop(GetHwnd(), ole_drop_target_.Get());
+        }
+        return true;
+    }
+
+    void Shutdown() noexcept {
+        if (IsValid()) {
+            ::RevokeDragDrop(GetHwnd());
+        }
+        if (ole_drop_target_) {
+            static_cast<TaskbarDropTarget*>(ole_drop_target_.Get())->DetachOwner();
+            ole_drop_target_.Reset();
+        }
+        surface_.Shutdown();
+        Destroy();
+    }
+
+    void ApplyMaterial() {
+        if (!IsValid()) {
+            return;
+        }
+        if (ctx_.themeManager) {
+            backdrop_active_ = ctx_.themeManager->ApplyWindowMaterial(
+                GetHwnd(),
+                core::ShellSurfaceKind::Taskbar,
+                false);
+        } else {
+            backdrop_active_ = ApplyBackdropMaterial(os::WindowBackdropMode::Blur);
+            SetCornerPreference(os::WindowCornerMode::DoNotRound);
+        }
+    }
+
+    [[nodiscard]] bool IsBackdropActive() const noexcept { return backdrop_active_; }
+    [[nodiscard]] core::SwapChainSurface& Surface() noexcept { return surface_; }
+    [[nodiscard]] const core::SwapChainSurface& Surface() const noexcept { return surface_; }
+
+protected:
+    std::optional<LRESULT> HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) override {
+        if (msg == WM_MOUSEACTIVATE) {
+            return MA_NOACTIVATE;
+        }
+        if (msg == WM_ERASEBKGND) {
+            return 1;
+        }
+        if (msg == WM_MOUSEMOVE ||
+            msg == WM_LBUTTONDOWN ||
+            msg == WM_RBUTTONDOWN ||
+            msg == WM_MBUTTONDOWN) {
+            if (owner_) {
+                owner_->OnHalfHiddenStripWake();
+            }
+            return 0;
+        }
+        if (msg == WM_POINTERDOWN || msg == WM_POINTERUPDATE || msg == WM_POINTERUP) {
+            const uint32_t pointer_id = GET_POINTERID_WPARAM(wparam);
+            POINTER_INFO pi{};
+            if (::GetPointerInfo(pointer_id, &pi) && pi.pointerType == PT_TOUCH) {
+                if (owner_) {
+                    owner_->OnHalfHiddenStripWake();
+                }
+                return 0;
+            }
+        }
+        return os::Win32Window::HandleMessage(msg, wparam, lparam);
+    }
+
+    void OnDpiChanged(uint32_t new_dpi, const RectI& /*suggested_rect*/) override {
+        // Do NOT let Win32Window::OnDpiChanged apply Windows' linearly scaled suggested_rect:
+        // TaskbarWindow strictly owns exact monitor-edge bounds and swapchain resizing.
+        if (owner_) {
+            owner_->OnHalfHiddenStripDpiChanged(new_dpi);
+        }
+    }
+
+    void OnPaint() override {
+        PAINTSTRUCT ps{};
+        ::BeginPaint(GetHwnd(), &ps);
+        if (owner_) {
+            owner_->PaintHalfHiddenStripFrame();
+        }
+        ::EndPaint(GetHwnd(), &ps);
+    }
+
+private:
+    TaskbarWindow* owner_ = nullptr;
+    ShellHostContext ctx_{};
+    core::SwapChainSurface surface_;
+    Microsoft::WRL::ComPtr<IDropTarget> ole_drop_target_;
+    bool backdrop_active_ = false;
+};
+
+// ============================================================================
 // TaskbarWindow Implementation
 // ============================================================================
 
@@ -430,7 +564,11 @@ bool TaskbarWindow::Initialize(
     widget_host_.SetDpi(monitor_info_.dpi);
     widget_host_.SetInvalidateCallback([this](const RectF&) {
         StartOrStopFrameTimer();
-        ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+        if (IsUsingHalfHiddenStrip() && half_strip_ && half_strip_->IsValid()) {
+            ::InvalidateRect(half_strip_->GetHwnd(), nullptr, FALSE);
+        } else {
+            ::InvalidateRect(GetHwnd(), nullptr, FALSE);
+        }
     });
 
     root_widget_ = std::make_shared<TaskbarRootWidget>(this);
@@ -492,13 +630,18 @@ bool TaskbarWindow::Initialize(
     EvaluatePinOpenStateMachine();
     UpdateWindowBoundsForState(false);
 
-    Show(SW_SHOWNOACTIVATE);
+    if (!IsUsingHalfHiddenStrip()) {
+        Show(SW_SHOWNOACTIVATE);
+    }
     ArmMinuteAlignedClockTimer();
     PaintTaskbarFrame();
     return true;
 }
 
 void TaskbarWindow::Shutdown() noexcept {
+    uia_provider_.Shutdown();
+    DestroyHalfHiddenStrip();
+
     primary_msg_handler_ = nullptr;
     blank_context_menu_cb_ = nullptr;
     geometry_changed_cb_ = nullptr;
@@ -703,13 +846,24 @@ void TaskbarWindow::ApplyThemeAndMaterial() {
     if (status_strip_ && status_strip_->RefreshClockMetrics(false)) {
         (void)SyncHorizontalStripBudgets();
     }
+    if (half_strip_ && half_strip_->IsValid()) {
+        half_strip_->ApplyMaterial();
+    }
     widget_host_.InvalidateAll();
     StartOrStopFrameTimer();
     PaintTaskbarFrame();
 }
 
 void TaskbarWindow::OnDeviceLostRecovered() {
+    bool recovered = false;
     if (surface_.RecreateSurfaceResources()) {
+        recovered = true;
+    }
+    if (half_strip_ && half_strip_->IsValid() &&
+        half_strip_->Surface().RecreateSurfaceResources()) {
+        recovered = true;
+    }
+    if (recovered) {
         widget_host_.InvalidateAll();
         PaintTaskbarFrame();
     }
@@ -729,7 +883,7 @@ void TaskbarWindow::RefreshAppGroups() {
 
     EvaluatePinOpenStateMachine();
     StartOrStopFrameTimer();
-    if (surface_.HasDirtyRegion()) {
+    if (!IsUsingHalfHiddenStrip() && surface_.HasDirtyRegion()) {
         RequestCoalescedPaint();
     }
 }
@@ -866,6 +1020,33 @@ float TaskbarWindow::ComputeStatusMaxWidthBudgetDip(float taskbar_width_dip) con
 bool TaskbarWindow::SyncHorizontalStripBudgets() {
     if (!IsValid() || !status_strip_ || !app_strip_ || is_fullscreen_retreated_) {
         return false;
+    }
+    if (IsUsingHalfHiddenStrip()) {
+        if (!half_strip_ || !half_strip_->IsValid()) {
+            return false;
+        }
+        const SizeF size_dip = half_strip_->Surface().GetSizeDip();
+        if (size_dip.width <= 0.0f || size_dip.height <= 0.0f) {
+            return false;
+        }
+        const float prev_status_w =
+            status_area_widget_ ? status_area_widget_->GetBounds().Width() : 0.0f;
+        status_strip_->SetMaxWidthBudgetDip(ComputeStatusMaxWidthBudgetDip(size_dip.width));
+        const float reserved_right_dip = GetStatusReservedWidthDip();
+        if (std::abs(reserved_right_dip - prev_status_w) <= 0.5f) {
+            return false;
+        }
+        if (status_area_widget_) {
+            status_area_widget_->SetBounds(RectF{
+                (std::max)(0.0f, size_dip.width - reserved_right_dip),
+                0.0f,
+                size_dip.width,
+                size_dip.height,
+            });
+            status_area_widget_->Arrange(status_area_widget_->GetBounds());
+        }
+        PaintHalfHiddenStripFrame();
+        return true;
     }
     if (visibility_mode_ != os::TaskbarVisibilityMode::AlwaysVisible && !is_expanded_) {
         return false;
@@ -1135,8 +1316,10 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
             SyncAutoHideEdgePollTimer();
             StartOrStopFrameTimer();
             Hide();
+            if (half_strip_ && half_strip_->IsValid()) {
+                half_strip_->Hide();
+            }
         } else {
-            Show(SW_SHOWNOACTIVATE);
             if (status_strip_) {
                 (void)status_strip_->RefreshClockText(false);
                 status_strip_->RefreshBatteryState();
@@ -1145,7 +1328,7 @@ void TaskbarWindow::OnMonitorOcclusionChanged(events::OcclusionState state) {
             ArmMinuteAlignedClockTimer();
             EvaluatePinOpenStateMachine();
             UpdateWindowBoundsForState(false);
-            if (!tray_z_order_yielded_ && IsValid() &&
+            if (!IsUsingHalfHiddenStrip() && !tray_z_order_yielded_ && IsValid() &&
                 (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
                 SetZOrder(
                     HWND_TOPMOST,
@@ -1198,7 +1381,7 @@ void TaskbarWindow::OnAutoHideEdgePollTick() {
          pt.y <= mon_rc.bottom);
 
     if (at_bottom_edge) {
-        const bool lbutton_down = ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        const bool lbutton_down = os::uiaccess::IsAsyncKeyDownWithFallback(VK_LBUTTON);
         if (!lbutton_down || is_ole_dragging_ || is_tray_dragging_) {
             if (!tray_z_order_yielded_) {
                 SetZOrder(HWND_TOPMOST);
@@ -1224,6 +1407,10 @@ bool TaskbarWindow::IsCursorPhysicallyInsideTaskbar() const noexcept {
     if (!::GetCursorPos(&cursor_pt)) {
         return false;
     }
+    if (IsUsingHalfHiddenStrip()) {
+        return half_strip_ && half_strip_->IsValid() &&
+               IsPointInsideWindow(half_strip_->GetHwnd(), cursor_pt);
+    }
     if (IsPointInsideWindow(GetHwnd(), cursor_pt)) {
         return true;
     }
@@ -1247,15 +1434,7 @@ void TaskbarWindow::SetTrayZOrderYielded(bool yielded) noexcept {
         if (!IsValid() || is_fullscreen_retreated_) {
             return;
         }
-        const bool was_yielded = tray_z_order_yielded_;
         tray_z_order_yielded_ = true;
-        const bool has_topmost =
-            (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-        if (!was_yielded || has_topmost) {
-            SetZOrder(
-                HWND_NOTOPMOST,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-        }
         if (!tray_yield_timer_running_) {
             if (::SetTimer(
                     GetHwnd(), kTimerIdTrayYieldWatch, kTrayYieldWatchIntervalMs, nullptr) != 0) {
@@ -1274,9 +1453,6 @@ void TaskbarWindow::SetTrayZOrderYielded(bool yielded) noexcept {
         tray_yield_timer_running_ = false;
     }
     if (was_yielded && IsValid() && !is_fullscreen_retreated_ && IsVisible()) {
-        SetZOrder(
-            HWND_TOPMOST,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
         EvaluatePinOpenStateMachine();
     }
 }
@@ -1434,6 +1610,84 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
     const int32_t half_h_px =
         (std::max)(1, DipToPhysical(half_height_dip_, monitor_info_.dpi));
 
+    // Decoupled display-only HalfHidden collapsed strip:
+    // Keep Shell_TrayWnd hidden at its full-height bounds so third-party WS_CHILD taskbar
+    // embeds (e.g. BatteryHub) are completely hidden and never resized/jittered on expand/collapse.
+    if (IsUsingHalfHiddenStrip()) {
+        const RectI full_bounds{mon_left, mon_bottom - full_h_px, mon_right, mon_bottom};
+        const RectI half_bounds{mon_left, mon_bottom - half_h_px, mon_right, mon_bottom};
+
+        if (EnsureHalfHiddenStripCreated()) {
+            // Keep hidden Shell_TrayWnd parked at full-height bounds with a warm surface
+            // so expanding back to full taskbar is instant with zero swapchain resize.
+            const RectI cur_main_rc = GetWindowBounds();
+            if (cur_main_rc != full_bounds) {
+                SetBounds(
+                    full_bounds,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+            }
+            const SizeI full_sz = full_bounds.Size();
+            if (surface_.GetSizePx() != full_sz || surface_.GetDpi() != monitor_info_.dpi) {
+                surface_.Resize(
+                    (std::max)(1, full_sz.width),
+                    (std::max)(1, full_sz.height),
+                    monitor_info_.dpi);
+            }
+
+            if (status_strip_) {
+                status_strip_->SetCompactMode(true);
+            }
+
+            const SizeI half_sz = half_bounds.Size();
+            const SizeF half_size_dip{
+                PhysicalToDip(half_sz.width, monitor_info_.dpi),
+                PhysicalToDip(half_sz.height, monitor_info_.dpi),
+            };
+            if (status_strip_) {
+                status_strip_->SetMaxWidthBudgetDip(
+                    ComputeStatusMaxWidthBudgetDip(half_size_dip.width));
+            }
+            const float reserved_right_dip = GetStatusReservedWidthDip();
+
+            if (app_strip_) {
+                app_strip_->SetVisible(false);
+            }
+            if (status_area_widget_) {
+                status_area_widget_->SetVisible(true);
+                status_area_widget_->SetBounds(RectF{
+                    (std::max)(0.0f, half_size_dip.width - reserved_right_dip),
+                    0.0f,
+                    half_size_dip.width,
+                    half_size_dip.height,
+                });
+                status_area_widget_->Arrange(status_area_widget_->GetBounds());
+            }
+
+            half_strip_->Surface().Resize(
+                (std::max)(1, half_sz.width),
+                (std::max)(1, half_sz.height),
+                monitor_info_.dpi);
+
+            // Render before showing so there is never an uninitialized flash frame.
+            PaintHalfHiddenStripFrame();
+
+            half_strip_->SetBounds(
+                half_bounds,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            half_strip_->SetZOrder(HWND_TOPMOST);
+
+            if (IsVisible()) {
+                Hide();
+            }
+            return;
+        }
+    } else if (visibility_mode_ != os::TaskbarVisibilityMode::HalfHidden) {
+        DestroyHalfHiddenStrip();
+    }
+
+    const bool revealing_from_half_strip =
+        (half_strip_ && half_strip_->IsValid() && half_strip_->IsVisible());
+
     RectI target_bounds{};
     if (visibility_mode_ == os::TaskbarVisibilityMode::AlwaysVisible || is_expanded_) {
         target_bounds = RectI{mon_left, mon_bottom - full_h_px, mon_right, mon_bottom};
@@ -1452,6 +1706,7 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
     const RectI prev_bounds = GetWindowBounds();
     const bool can_animate =
         animate &&
+        !revealing_from_half_strip &&
         ui::AnimationScheduler::AreUiAnimationsEnabled() &&
         IsVisible() &&
         !prev_bounds.IsEmpty() &&
@@ -1473,10 +1728,15 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
                             (::GetTickCount64() - status_strip_->GetLastTrayClickTickMs()) < 2000)));
     const bool keep_current_z = IsVisible() && popup_or_tray_menu_busy;
 
-    if (!can_animate) {
+    if (!can_animate && !revealing_from_half_strip) {
         SetBounds(target_bounds, SWP_NOACTIVATE | SWP_SHOWWINDOW | (keep_current_z ? SWP_NOZORDER : 0));
         if (!keep_current_z) {
             SetZOrder(HWND_TOPMOST);
+        }
+        SyncBackdropMaterialForCollapseState();
+    } else if (revealing_from_half_strip) {
+        if (GetWindowBounds() != target_bounds) {
+            SetBounds(target_bounds, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
         }
         SyncBackdropMaterialForCollapseState();
     } else {
@@ -1537,7 +1797,21 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
     widget_host_.UpdateLayout(size_dip);
     widget_host_.InvalidateAll();
 
-    if (can_animate) {
+    if (revealing_from_half_strip) {
+        // Render full-height Shell_TrayWnd while still hidden, sync TrayNotifyWnd bounds,
+        // then reveal Shell_TrayWnd above HalfHiddenStripWindow before hiding the strip.
+        PaintTaskbarFrame();
+        if (geometry_changed_cb_) {
+            geometry_changed_cb_();
+        }
+        SetBounds(target_bounds, SWP_NOACTIVATE | SWP_SHOWWINDOW | (keep_current_z ? SWP_NOZORDER : 0));
+        if (!keep_current_z) {
+            SetZOrder(HWND_TOPMOST);
+        }
+        if (half_strip_ && half_strip_->IsValid()) {
+            half_strip_->Hide();
+        }
+    } else if (can_animate) {
         const float start_top = static_cast<float>(prev_bounds.top);
         const float end_top = static_cast<float>(target_bounds.top);
         const bool expanding = (end_top < start_top);
@@ -1571,14 +1845,15 @@ void TaskbarWindow::UpdateWindowBoundsForState(bool animate) {
                         monitor_info_.dpi);
                     widget_host_.InvalidateAll();
                     PaintTaskbarFrame();
+                    if (geometry_changed_cb_) {
+                        geometry_changed_cb_();
+                    }
                 }
             },
             0.0f,
             kTaskbarExpandAnimTag);
         StartOrStopFrameTimer();
-    }
-
-    if (geometry_changed_cb_) {
+    } else if (geometry_changed_cb_) {
         geometry_changed_cb_();
     }
 }
@@ -1608,6 +1883,11 @@ void TaskbarWindow::PaintTaskbarFrame() {
     }
     last_paint_tick_ms_ = ::GetTickCount64();
 
+    if (IsUsingHalfHiddenStrip()) {
+        PaintHalfHiddenStripFrame();
+        return;
+    }
+
     if (visibility_mode_ == os::TaskbarVisibilityMode::AutoHide && !is_expanded_) {
         // 2px wake strip is nearly transparent
         surface_.Invalidate();
@@ -1632,9 +1912,145 @@ void TaskbarWindow::PaintTaskbarFrame() {
     (void)widget_host_.RenderToSurface(bg_clear, false);
 }
 
-void TaskbarWindow::PaintHalfHiddenCollapsedContent(const ui::PaintContext& ctx) {
+bool TaskbarWindow::EnsureHalfHiddenStripCreated() {
+    if (half_strip_ && half_strip_->IsValid()) {
+        return true;
+    }
+    const int32_t half_h_px =
+        (std::max)(1, DipToPhysical(half_height_dip_, monitor_info_.dpi));
+    const RectI half_bounds{
+        monitor_info_.monitor_rect.left,
+        monitor_info_.monitor_rect.bottom - half_h_px,
+        monitor_info_.monitor_rect.right,
+        monitor_info_.monitor_rect.bottom,
+    };
+    auto strip = std::make_unique<HalfHiddenStripWindow>(this);
+    if (!strip->Initialize(ctx_, half_bounds, monitor_info_.dpi)) {
+        return false;
+    }
+    half_strip_ = std::move(strip);
+    return true;
+}
+
+void TaskbarWindow::DestroyHalfHiddenStrip() noexcept {
+    if (half_strip_) {
+        half_strip_->Shutdown();
+        half_strip_.reset();
+    }
+}
+
+void TaskbarWindow::OnHalfHiddenStripWake() {
+    if (!IsValid() || is_fullscreen_retreated_ || is_expanded_) {
+        return;
+    }
+    is_mouse_inside_ = true;
+    if (status_strip_) {
+        if (monitor_info_.is_primary) {
+            (void)status_strip_->RefreshImeState();
+        } else {
+            status_strip_->RequestImeProbe(/*immediate=*/true);
+        }
+    }
+    ExpandTaskbarOverlay();
+
+    // Immediately arm TME_LEAVE on the newly revealed Shell_TrayWnd so a quick
+    // brush over the half-hidden strip cleanly collapses back after auto_hide_delay_ms_.
+    if (IsValid() && IsVisible()) {
+        TRACKMOUSEEVENT tme{};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = GetHwnd();
+        mouse_leave_tracked_ = (::TrackMouseEvent(&tme) != FALSE);
+    }
+    StartOrStopFrameTimer();
+}
+
+void TaskbarWindow::PaintHalfHiddenStripFrame() {
+    if (!half_strip_ || !half_strip_->IsValid() || is_fullscreen_retreated_ ||
+        !ctx_.brushFontCache) {
+        return;
+    }
+
+    auto& strip_surface = half_strip_->Surface();
+    if (!strip_surface.IsValid()) {
+        return;
+    }
+
+    ColorRgba bg_clear{0.118f, 0.118f, 0.133f, 0.58f};
+    if (ctx_.themeManager) {
+        const auto resolved = ctx_.themeManager->GetResolvedTheme();
+        bg_clear = core::ThemeManager::ResolveWindowSurfaceTint(
+            resolved,
+            core::ShellSurfaceKind::Taskbar,
+            half_strip_->IsBackdropActive(),
+            /*elevated_flyout=*/false);
+    } else {
+        bg_clear = ctx_.brushFontCache->GetBrushColor(core::ThemeBrushRole::BgPrimary);
+    }
+
+    if (!strip_surface.BeginDraw(bg_clear)) {
+        return;
+    }
+
+    ui::PaintContext paint_ctx{};
+    paint_ctx.dc = strip_surface.GetDeviceContext();
+    paint_ctx.brushes = ctx_.brushFontCache;
+    paint_ctx.textures = ctx_.texturePool;
+    paint_ctx.engine = ctx_.renderEngine;
+    paint_ctx.dpi = strip_surface.GetDpi();
+    paint_ctx.scale_factor = strip_surface.GetScaleFactor();
+    paint_ctx.accumulated_opacity = 1.0f;
+
+    const SizeF size_dip = strip_surface.GetSizeDip();
+    if (auto* border_br = paint_ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
+        const float px_stroke = 1.0f / paint_ctx.scale_factor;
+        const float y_hairline = 0.5f * px_stroke;
+        paint_ctx.dc->DrawLine(
+            D2D1::Point2F(0.0f, y_hairline),
+            D2D1::Point2F(size_dip.width, y_hairline),
+            border_br,
+            px_stroke);
+    }
+
+    PaintHalfHiddenCollapsedContent(paint_ctx, size_dip);
+
+    if (status_area_widget_ && status_area_widget_->IsVisible()) {
+        const RectF status_rc = status_area_widget_->GetBounds();
+        D2D1_MATRIX_3X2_F saved_tx{};
+        paint_ctx.dc->GetTransform(&saved_tx);
+        paint_ctx.dc->SetTransform(
+            D2D1::Matrix3x2F::Translation(status_rc.left, status_rc.top) * saved_tx);
+        status_area_widget_->OnPaint(paint_ctx);
+        paint_ctx.dc->SetTransform(saved_tx);
+    }
+
+    if (strip_surface.EndDrawAndPresent(false)) {
+        ::ValidateRect(half_strip_->GetHwnd(), nullptr);
+    }
+}
+
+std::vector<TaskbarUiaControlInfo> TaskbarWindow::CollectUiaControls() const {
+    std::vector<TaskbarUiaControlInfo> controls;
+    if (!IsValid() || !IsVisible() || is_fullscreen_retreated_) {
+        return controls;
+    }
+    if (visibility_mode_ != os::TaskbarVisibilityMode::AlwaysVisible && !is_expanded_) {
+        return controls;
+    }
+    controls.reserve(24);
+    if (app_strip_) {
+        app_strip_->CollectUiaControls(controls, 1000u);
+    }
+    if (status_strip_) {
+        status_strip_->CollectUiaControls(controls, 2000u);
+    }
+    return controls;
+}
+
+void TaskbarWindow::PaintHalfHiddenCollapsedContent(
+    const ui::PaintContext& ctx,
+    const SizeF& size_dip) {
     // 1. Centered rounded Pill Handle (36 DIP wide, 4 DIP thick, 2 DIP radius, secondary foreground @ 60% alpha)
-    const SizeF size_dip = surface_.GetSizeDip();
     const float pill_w = pill_handle_width_dip_;
     const float pill_h = kPillHandleHeightDip;
     const float pill_x = (size_dip.width - pill_w) * 0.5f;
@@ -1655,12 +2071,13 @@ void TaskbarWindow::PaintHalfHiddenCollapsedContent(const ui::PaintContext& ctx)
 
     // 2. Right-side single-line compact status (中/英, network, volume, HH:mm)
     if (!status_area_widget_) {
-        PaintBuiltInStatusFallback(ctx);
+        PaintBuiltInStatusFallback(ctx, size_dip);
     }
 }
 
-void TaskbarWindow::PaintBuiltInStatusFallback(const ui::PaintContext& ctx) {
-    const SizeF size_dip = surface_.GetSizeDip();
+void TaskbarWindow::PaintBuiltInStatusFallback(
+    const ui::PaintContext& ctx,
+    const SizeF& size_dip) {
     const bool is_compact =
         (visibility_mode_ == os::TaskbarVisibilityMode::HalfHidden && !is_expanded_);
 
@@ -1803,10 +2220,12 @@ void TaskbarWindow::StartOrStopFrameTimer() {
         return;
     }
 
+    const bool any_surface_visible =
+        IsVisible() || (half_strip_ && half_strip_->IsValid() && half_strip_->IsVisible());
     const bool can_tick =
         !is_fullscreen_retreated_ &&
         !is_display_off_ &&
-        IsVisible() &&
+        any_surface_visible &&
         occlusion_state_ != events::OcclusionState::FullscreenExclusiveGame &&
         occlusion_state_ != events::OcclusionState::FullscreenRemoteOrVm;
 
@@ -1816,11 +2235,12 @@ void TaskbarWindow::StartOrStopFrameTimer() {
          widget_host_.GetAnimations().HasActiveAnimations() ||
          (widget_host_.GetTooltipOverlay() &&
           widget_host_.GetTooltipOverlay()->HasPendingTimer()) ||
-         (app_strip_ && app_strip_->NeedsInteractiveFrameTick()) ||
+         (!IsUsingHalfHiddenStrip() && app_strip_ && app_strip_->NeedsInteractiveFrameTick()) ||
          (status_strip_ && status_strip_->NeedsFrameTick()));
 
     const bool need_indeterminate_timer =
         can_tick &&
+        !IsUsingHalfHiddenStrip() &&
         (app_strip_ && app_strip_->HasIndeterminateProgress());
 
     UINT desired_interval_ms = 0u;
@@ -1849,7 +2269,9 @@ void TaskbarWindow::StartOrStopFrameTimer() {
 }
 
 void TaskbarWindow::OnFrameTimerTick() {
-    if (is_fullscreen_retreated_ || is_display_off_ || !IsVisible() ||
+    const bool any_surface_visible =
+        IsVisible() || (half_strip_ && half_strip_->IsValid() && half_strip_->IsVisible());
+    if (is_fullscreen_retreated_ || is_display_off_ || !any_surface_visible ||
         occlusion_state_ == events::OcclusionState::FullscreenExclusiveGame ||
         occlusion_state_ == events::OcclusionState::FullscreenRemoteOrVm) {
         StartOrStopFrameTimer();
@@ -1871,11 +2293,24 @@ void TaskbarWindow::OnFrameTimerTick() {
         dirty = true;
     }
 
-    if (dirty || deferred_paint_pending_ || surface_.HasDirtyRegion()) {
+    if (dirty || deferred_paint_pending_ ||
+        (!IsUsingHalfHiddenStrip() && surface_.HasDirtyRegion())) {
         PaintTaskbarFrame();
     }
 
     StartOrStopFrameTimer();
+}
+
+void TaskbarWindow::OnHalfHiddenStripDpiChanged(uint32_t new_dpi) {
+    if (new_dpi == 0) {
+        return;
+    }
+    if (monitor_info_.dpi != new_dpi) {
+        monitor_info_.dpi = new_dpi;
+        widget_host_.SetDpi(new_dpi);
+    }
+    UpdateWindowBoundsForState(false);
+    PaintTaskbarFrame();
 }
 
 void TaskbarWindow::OnDpiChanged(uint32_t new_dpi, const RectI& suggested_rect) {
@@ -1909,6 +2344,15 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
     // 1. Anti-Focus-Stealing Contract: never steal focus from foreground app
     if (msg == WM_MOUSEACTIVATE) {
         return MA_NOACTIVATE;
+    }
+
+    // 1b. Lazy Win32 UI Automation Provider for taskbar buttons & accessibility/occupancy probing
+    if (msg == WM_GETOBJECT) {
+        if (auto res = uia_provider_.HandleGetObject(
+                GetHwnd(), wparam, lparam, [this]() { return CollectUiaControls(); });
+            res.has_value()) {
+            return res;
+        }
     }
 
     // 2. Delegate primary taskbar messages (ShellHook, WM_COPYDATA, etc.) to TaskbarModule
@@ -2069,7 +2513,13 @@ std::optional<LRESULT> TaskbarWindow::HandleMessage(
                         SyncAutoHideEdgePollTimer();
                         StartOrStopFrameTimer();
                     } else {
-                        if (!tray_z_order_yielded_ && !is_fullscreen_retreated_ && IsValid() &&
+                        if (IsUsingHalfHiddenStrip() && !is_fullscreen_retreated_ &&
+                            half_strip_ && half_strip_->IsValid() && half_strip_->IsVisible() &&
+                            (::GetWindowLongPtrW(half_strip_->GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                            half_strip_->SetZOrder(
+                                HWND_TOPMOST,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+                        } else if (!tray_z_order_yielded_ && !is_fullscreen_retreated_ && IsValid() &&
                             IsVisible() &&
                             (::GetWindowLongPtrW(GetHwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
                             SetZOrder(

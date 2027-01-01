@@ -113,10 +113,6 @@ public:
 
     [[nodiscard]] bool HasForegroundShiftedToUnrelatedWindow() const noexcept;
 
-    // Drops target_hwnd out of ZBID_UIACCESS (HWND_NOTOPMOST) and, if a non-topmost active
-    // tray popup overlaps target_hwnd from below, inserts target_hwnd directly behind it.
-    void DemoteWindowBehindActivePopups(HWND target_hwnd) const noexcept;
-
     [[nodiscard]] static bool IsNativePopupMenuVisible() noexcept;
     [[nodiscard]] static bool IsCandidateTrayPopupWindow(
         HWND hwnd,

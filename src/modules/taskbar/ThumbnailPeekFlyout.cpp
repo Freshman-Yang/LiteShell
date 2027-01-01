@@ -9,6 +9,7 @@
 #include "common/Constants.h"
 #include "common/I18n.h"
 #include "core/config/ThemeManager.h"
+#include "os/system/UiAccessClient.h"
 #include "os/window/ShellHooks.h"
 #include "shell_view/DesktopNamespaceModel.h"
 #include "shell_view/IconExtractionPipeline.h"
@@ -1450,6 +1451,8 @@ void ThumbnailPeekFlyout::ShowForGroup(
     SyncDwmThumbnailProperties();
     PaintFlyoutFrame();
 
+    outside_watch_mouse_was_down_ =
+        os::uiaccess::IsAnyPrimaryMouseButtonDownWithFallback();
     ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, kOutsideWatchIntervalMs, nullptr);
     if ((!was_open_before || prev_monitor != anchor_monitor_) && visibility_changed_cb_) {
         visibility_changed_cb_(true);
@@ -1640,6 +1643,7 @@ void ThumbnailPeekFlyout::DismissImmediately() noexcept {
     is_open_ = false;
     is_mouse_inside_ = false;
     stick_open_ = false;
+    outside_watch_mouse_was_down_ = false;
     hovered_card_index_.reset();
     hovered_close_button_ = false;
     hovered_thumb_btn_index_.reset();
@@ -3583,7 +3587,7 @@ void ThumbnailPeekFlyout::InvokeThumbBarButton(size_t card_index, size_t btn_ind
         const WPARAM wp = MAKEWPARAM(
             static_cast<WORD>(btn_id & 0xFFFFu),
             static_cast<WORD>(os::kThumbBarClickCommandCode));
-        (void)::PostMessageW(target_hwnd, WM_COMMAND, wp, 0);
+        (void)os::uiaccess::PostMessageWithFallback(target_hwnd, WM_COMMAND, wp, 0);
     }
 
     if (dismiss_on_click) {
@@ -3609,12 +3613,12 @@ void ThumbnailPeekFlyout::SendCloseToWindowSafe(HWND hwnd) noexcept {
         // Only bring un-minimized occluded windows to foreground; calling SetForegroundWindow
         // on an iconic window does not unminimize it and only causes a spurious active-pill flash
         // right before SC_CLOSE destroys it.
-        if (!::IsIconic(hwnd)) {
-            (void)::SetForegroundWindow(hwnd);
+        if (!::IsIconic(hwnd) && !::SetForegroundWindow(hwnd)) {
+            (void)os::uiaccess::ActivateWindowViaHelper(hwnd);
         }
     }
-    if (!::PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
-        (void)::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    if (!os::uiaccess::PostMessageWithFallback(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0)) {
+        (void)os::uiaccess::PostMessageWithFallback(hwnd, WM_CLOSE, 0, 0);
     }
 }
 
@@ -3747,12 +3751,19 @@ std::optional<LRESULT> ThumbnailPeekFlyout::HandleMessage(
             return 0;
         }
         if (wparam == kTimerIdOutsideWatch && is_open_) {
+            const uint32_t input_mask = os::uiaccess::QueryAsyncInputMaskWithFallback();
+            if ((input_mask & liteshell::uiaccess::AsyncInputBit::kEscape) != 0) {
+                DismissImmediately();
+                return 0;
+            }
+            const bool any_mouse_down =
+                (input_mask & liteshell::uiaccess::AsyncInputBit::kPrimaryMouseMask) != 0;
+            const bool mouse_newly_pressed = any_mouse_down && !outside_watch_mouse_was_down_;
+            outside_watch_mouse_was_down_ = any_mouse_down;
             POINT pt{};
             if (::GetCursorPos(&pt)) {
                 const PointI screen_pt{pt.x, pt.y};
-                const bool lbtn_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                const bool rbtn_down = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-                if (lbtn_down || rbtn_down) {
+                if (mouse_newly_pressed) {
                     if (!GetWindowBounds().Contains(screen_pt) &&
                         !anchor_button_rect_.Contains(screen_pt)) {
                         DismissImmediately();

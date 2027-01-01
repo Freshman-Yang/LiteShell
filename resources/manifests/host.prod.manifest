@@ -5,7 +5,7 @@
     name="LiteShell.Host"
     version="1.0.0.0"
     processorArchitecture="*" />
-  <description>LiteShell Core Host Process (Production Mode with UIAccess)</description>
+  <description>LiteShell Core Host Process (Production Mode, Medium IL)</description>
 
   <!-- Common Controls v6 for modern native dialogs (RunFileDlg, IContextMenu, TaskDialog) -->
   <dependency>
@@ -20,11 +20,12 @@
     </dependentAssembly>
   </dependency>
 
-  <!-- UAC & UIPI Privilege Level: uiAccess="true" for cross-UIPI administrative window management -->
+  <!-- Standard Medium IL (matches native Win11 explorer.exe). Cross-UIPI elevated window
+       operations and global input hooks are isolated in LiteShell.UIAccess.exe. -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="true" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

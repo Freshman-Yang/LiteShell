@@ -16,15 +16,12 @@
 #include <vector>
 
 #include "common/Constants.h"
+#include "common/DetachedLaunchProtocol.h"
 #include "common/Logger.h"
 #include "common/ProcessPriority.h"
 #include "common/Types.h"
 #include "common/WorkspaceRecoveryShm.h"
 #include "watchdog/EmergencyHotkeys.h"
-#include "watchdog/MediumShellBridgeServer.h"
-#include "watchdog/MediumLaunchBridgeServer.h"
-#include "watchdog/MediumWorkerBrokerServer.h"
-#include "watchdog/MsixExtBridgeServer.h"
 #include "watchdog/ShellInstaller.h"
 
 namespace {
@@ -102,6 +99,271 @@ private:
     ::FreeLibrary(hshell32);
     ::SetLastError(saved_err);
     return ok;
+}
+
+[[nodiscard]] bool ReadAllHandleSync(HANDLE h, void* buf, DWORD size) noexcept {
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    auto* dst = static_cast<uint8_t*>(buf);
+    DWORD total = 0;
+    while (total < size) {
+        DWORD got = 0;
+        if (::ReadFile(h, dst + total, size - total, &got, nullptr) == FALSE || got == 0) {
+            return false;
+        }
+        total += got;
+    }
+    return true;
+}
+
+[[nodiscard]] bool WriteAllHandleSync(HANDLE h, const void* buf, DWORD size) noexcept {
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const auto* src = static_cast<const uint8_t*>(buf);
+    DWORD total = 0;
+    while (total < size) {
+        DWORD written = 0;
+        if (::WriteFile(h, src + total, size - total, &written, nullptr) == FALSE || written == 0) {
+            return false;
+        }
+        total += written;
+    }
+    return true;
+}
+
+void PumpStaMessagesForMs(DWORD duration_ms) noexcept {
+    const ULONGLONG deadline = ::GetTickCount64() + duration_ms;
+    for (;;) {
+        MSG msg{};
+        while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) != FALSE) {
+            if (msg.message == WM_QUIT) {
+                return;
+            }
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        }
+        const ULONGLONG now = ::GetTickCount64();
+        if (now >= deadline) {
+            break;
+        }
+        const DWORD rem = static_cast<DWORD>(deadline - now);
+        (void)::MsgWaitForMultipleObjectsEx(0, nullptr, rem, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+// Short-lived detached launcher trampoline (`LiteShell.Watchdog.exe --exec-detached`).
+// Exits immediately after spawning the target app so launched processes have a terminated
+// ParentProcessId (matching native explorer.exe under userinit.exe) and appear as independent
+// top-level apps in Windows Task Manager rather than nested under LiteShell.Host.exe.
+int RunDetachedLauncherFromStdHandles() noexcept {
+    using namespace liteshell::detached_launch;
+
+    // Match Host's Per-Monitor V2 DPI coordinate space so MonitorFromPoint() on
+    // physical monitor center coordinates resolves the exact intended monitor.
+    if (HMODULE huser32 = ::GetModuleHandleW(L"user32.dll")) {
+        using FnSetThreadDpiAwarenessContext =
+            DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+        const auto fn_set_dpi = reinterpret_cast<FnSetThreadDpiAwarenessContext>(
+            ::GetProcAddress(huser32, "SetThreadDpiAwarenessContext"));
+        if (fn_set_dpi != nullptr) {
+            (void)fn_set_dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
+    HANDLE h_in = ::GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE h_out = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h_in != nullptr && h_in != INVALID_HANDLE_VALUE) {
+        (void)::SetHandleInformation(h_in, HANDLE_FLAG_INHERIT, 0);
+    }
+    if (h_out != nullptr && h_out != INVALID_HANDLE_VALUE) {
+        (void)::SetHandleInformation(h_out, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    auto close_stdin_and_clear_std_handles = [&]() noexcept {
+        if (h_in != nullptr && h_in != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(h_in);
+            h_in = INVALID_HANDLE_VALUE;
+        }
+        (void)::SetStdHandle(STD_INPUT_HANDLE, nullptr);
+        (void)::SetStdHandle(STD_OUTPUT_HANDLE, nullptr);
+    };
+
+    Response resp{};
+    // Leave magic=0 until request parsing succeeds and an operation is dispatched so
+    // pipe read / OOM transport failures surface as TrampolineUnavailable (allowing fallback)
+    // instead of a false TargetFailed.
+    resp.magic = 0;
+    resp.succeeded = 0;
+    resp.win32_error = ERROR_INVALID_PARAMETER;
+    resp.child_pid = 0;
+
+    bool needs_com_grace = false;
+    HMODULE hshell32 = nullptr;
+    ScopedDynamicComApartment* com_apartment = nullptr;
+    alignas(ScopedDynamicComApartment) uint8_t com_storage[sizeof(ScopedDynamicComApartment)]{};
+
+    RequestHeader req{};
+    if (ReadAllHandleSync(h_in, &req, static_cast<DWORD>(sizeof(req))) &&
+        req.magic == kProtocolMagic) {
+        const uint64_t total_chars =
+            static_cast<uint64_t>(req.verb_chars) +
+            static_cast<uint64_t>(req.file_chars) +
+            static_cast<uint64_t>(req.params_chars) +
+            static_cast<uint64_t>(req.dir_chars) +
+            static_cast<uint64_t>(req.class_chars);
+        if (total_chars * sizeof(wchar_t) <= kMaxPayloadBytes) {
+            std::vector<wchar_t> blob;
+            bool payload_ok = true;
+            if (total_chars > 0) {
+                try {
+                    blob.resize(static_cast<size_t>(total_chars));
+                    payload_ok = ReadAllHandleSync(
+                        h_in,
+                        blob.data(),
+                        static_cast<DWORD>(total_chars * sizeof(wchar_t)));
+                } catch (...) {
+                    payload_ok = false;
+                }
+            }
+            // Close stdin and clear process std handles before spawning any child so no
+            // launched app can ever inherit our response pipe.
+            close_stdin_and_clear_std_handles();
+
+            if (payload_ok) {
+                size_t pos = 0;
+                auto slice_str = [&](uint32_t count) -> std::wstring {
+                    if (count == 0 || pos + count > blob.size()) {
+                        return {};
+                    }
+                    std::wstring s(blob.data() + pos, count);
+                    pos += count;
+                    return s;
+                };
+                const std::wstring verb = slice_str(req.verb_chars);
+                const std::wstring file = slice_str(req.file_chars);
+                const std::wstring params = slice_str(req.params_chars);
+                const std::wstring dir = slice_str(req.dir_chars);
+                const std::wstring cls = slice_str(req.class_chars);
+
+                const auto op = static_cast<Op>(req.op);
+                if (op == Op::ShellExecute && !file.empty()) {
+                    com_apartment = new (com_storage) ScopedDynamicComApartment();
+                    hshell32 = ::LoadLibraryExW(
+                        L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                    using FnShellExecuteExW = BOOL(WINAPI*)(SHELLEXECUTEINFOW*);
+                    const auto fn_shell_exec = hshell32
+                        ? reinterpret_cast<FnShellExecuteExW>(
+                              ::GetProcAddress(hshell32, "ShellExecuteExW"))
+                        : nullptr;
+                    if (fn_shell_exec != nullptr) {
+                        resp.magic = kProtocolMagic;
+                        static constexpr ULONG kSafeMask =
+                            SEE_MASK_FLAG_NO_UI | SEE_MASK_DOENVSUBST | SEE_MASK_NOASYNC |
+                            SEE_MASK_UNICODE | SEE_MASK_NOZONECHECKS | SEE_MASK_FLAG_LOG_USAGE |
+                            SEE_MASK_ASYNCOK;
+                        SHELLEXECUTEINFOW sei{};
+                        sei.cbSize = sizeof(sei);
+                        sei.fMask = (req.f_mask & kSafeMask) | SEE_MASK_NOCLOSEPROCESS;
+                        if (!cls.empty()) {
+                            sei.fMask |= SEE_MASK_CLASSNAME;
+                            sei.lpClass = cls.c_str();
+                        }
+                        if ((req.flags & kFlagHasMonitorPoint) != 0) {
+                            HMONITOR mon = ::MonitorFromPoint(
+                                POINT{req.monitor_x, req.monitor_y},
+                                MONITOR_DEFAULTTONEAREST);
+                            if (mon != nullptr) {
+                                sei.fMask |= SEE_MASK_HMONITOR;
+                                sei.hMonitor = mon;
+                            }
+                        }
+                        sei.hwnd = nullptr;
+                        sei.lpVerb = verb.empty() ? nullptr : verb.c_str();
+                        sei.lpFile = file.c_str();
+                        sei.lpParameters = params.empty() ? nullptr : params.c_str();
+                        sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
+                        sei.nShow = req.show_cmd;
+
+                        if ((req.flags & kFlagAllowForeground) != 0) {
+                            (void)::AllowSetForegroundWindow(ASFW_ANY);
+                        }
+
+                        if (fn_shell_exec(&sei) != FALSE) {
+                            resp.succeeded = 1u;
+                            resp.win32_error = ERROR_SUCCESS;
+                            bool has_process = false;
+                            if (sei.hProcess != nullptr) {
+                                has_process = true;
+                                resp.child_pid = ::GetProcessId(sei.hProcess);
+                                ::CloseHandle(sei.hProcess);
+                            }
+                            needs_com_grace = !has_process;
+                        } else {
+                            resp.succeeded = 0u;
+                            resp.win32_error = ::GetLastError();
+                        }
+                    } else {
+                        resp.win32_error = ERROR_MOD_NOT_FOUND;
+                    }
+                } else if (op == Op::CreateProcessCmd && !file.empty()) {
+                    resp.magic = kProtocolMagic;
+                    std::wstring mutable_cmd = file;
+                    STARTUPINFOW si{};
+                    si.cb = sizeof(si);
+                    si.dwFlags = STARTF_USESHOWWINDOW;
+                    si.wShowWindow = static_cast<WORD>(req.show_cmd);
+                    PROCESS_INFORMATION pi{};
+                    const wchar_t* cwd = dir.empty() ? nullptr : dir.c_str();
+                    if ((req.flags & kFlagAllowForeground) != 0) {
+                        (void)::AllowSetForegroundWindow(ASFW_ANY);
+                    }
+                    if (::CreateProcessW(
+                            nullptr,
+                            mutable_cmd.data(),
+                            nullptr,
+                            nullptr,
+                            FALSE,
+                            CREATE_DEFAULT_ERROR_MODE,
+                            nullptr,
+                            cwd,
+                            &si,
+                            &pi) != FALSE) {
+                        resp.succeeded = 1u;
+                        resp.win32_error = ERROR_SUCCESS;
+                        resp.child_pid = pi.dwProcessId;
+                        ::CloseHandle(pi.hThread);
+                        ::CloseHandle(pi.hProcess);
+                    } else {
+                        resp.succeeded = 0u;
+                        resp.win32_error = ::GetLastError();
+                    }
+                }
+            }
+        }
+    }
+
+    close_stdin_and_clear_std_handles();
+
+    // Write response and close stdout BEFORE any post-launch COM grace period so
+    // Host returns immediately with zero added latency.
+    (void)WriteAllHandleSync(h_out, &resp, static_cast<DWORD>(sizeof(resp)));
+    if (h_out != nullptr && h_out != INVALID_HANDLE_VALUE) {
+        (void)::FlushFileBuffers(h_out);
+        ::CloseHandle(h_out);
+    }
+
+    if (needs_com_grace) {
+        PumpStaMessagesForMs(300);
+    }
+    if (com_apartment != nullptr) {
+        com_apartment->~ScopedDynamicComApartment();
+    }
+    if (hshell32 != nullptr) {
+        ::FreeLibrary(hshell32);
+    }
+    return resp.succeeded ? 0 : 1;
 }
 
 LONG WINAPI WatchdogUnhandledExceptionFilter(EXCEPTION_POINTERS* ex_info) noexcept {
@@ -201,10 +463,8 @@ void WriteWatchdogMiniDumpAndLog(
         LS_LOG_ERROR("Watchdog", "pid={} exit_code=0x{:08X} ({}) reason={}", process_id, exit_code, exit_code, reason);
     }
 
-    // Capture best-effort process MiniDump via dbghelp!MiniDumpWriteDump only when Host is
-    // readable at Watchdog's IL (e.g. non-UIAccess/debug builds). Production UIAccess Host
-    // stays at MediumPlus (0x2010), so Medium-IL OpenProcess(PROCESS_VM_READ) is intentionally
-    // denied; crash dumps are written in-process by Host's own UnhandledExceptionFilter.
+    // Capture process MiniDump via dbghelp!MiniDumpWriteDump (Medium-IL Watchdog now
+    // supervises Medium-IL Host directly via CreateProcessW with full dump/terminate rights).
     if (hProcess == nullptr || process_id == 0) {
         return;
     }
@@ -356,37 +616,22 @@ void ReadCustomWatchdogHotkeysIfPresent(
     }
 }
 
-void RestoreWorkspaceHiddenWindowsBestEffort(bool invoke_uiaccess_helper_if_denied) noexcept {
+void RestoreWorkspaceHiddenWindowsBestEffort() noexcept {
+    // Medium-IL windows are restored here immediately; High-IL windows parked via
+    // LiteShell.UIAccess.exe are restored automatically by LiteShell.UIAccess.exe
+    // when it observes Host pipe disconnect / abnormal exit.
     const auto res = liteshell::workspace_recovery::RestoreHiddenWindowsFromShmEx();
     if (res.restored > 0) {
         LS_LOG_INFO(
             "Watchdog",
-            "Restored {} Medium-IL workspace-hidden windows (access_denied={})",
+            "Restored {} workspace-hidden windows (access_denied={})",
             res.restored,
             res.access_denied);
-    }
-    if (res.access_denied > 0 && invoke_uiaccess_helper_if_denied) {
-        const std::filesystem::path host_exe =
-            ShellInstaller::GetCurrentExecutablePath().parent_path() / L"LiteShell.Host.exe";
-        std::error_code ec;
-        if (std::filesystem::exists(host_exe, ec)) {
-            SHELLEXECUTEINFOW sei{};
-            sei.cbSize = sizeof(sei);
-            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-            sei.lpVerb = L"open";
-            sei.lpFile = host_exe.c_str();
-            sei.lpParameters = L"--restore-workspaces-only";
-            sei.nShow = SW_HIDE;
-            if (InvokeShellExecuteExDynamic(&sei) != FALSE && sei.hProcess != nullptr) {
-                (void)::WaitForSingleObject(sei.hProcess, 2500);
-                ::CloseHandle(sei.hProcess);
-            }
-        }
     }
 }
 
 void TriggerCircuitBreakerFallbackToExplorer(bool clear_winlogon_shell_permanently) noexcept {
-    RestoreWorkspaceHiddenWindowsBestEffort(true);
+    RestoreWorkspaceHiddenWindowsBestEffort();
     if (clear_winlogon_shell_permanently) {
         ShellInstaller::ClearWinlogonShellIfManaged();
         ShellInstaller::EnsureDesktopSwitchShortcut();
@@ -401,8 +646,7 @@ void TriggerCircuitBreakerFallbackToExplorer(bool clear_winlogon_shell_permanent
 // Returns true if Host exited gracefully after the polite IPC request,
 // or false if Watchdog had to force-terminate a hung Host process.
 bool StopSupervisedHostGracefullyOrForce(
-    HANDLE hWaitProcess,
-    HANDLE hTerminateProcess,
+    HANDLE hProcess,
     DWORD process_id,
     const wchar_t* ipc_command,
     uint32_t fallback_exit_code,
@@ -413,31 +657,28 @@ bool StopSupervisedHostGracefullyOrForce(
         //    SetTaskmanWindow(nullptr), SetShellWindow(nullptr), and WorkAreaManager.
         (void)ShellInstaller::SendHostIpcCommand(ipc_command);
 
-        // 2. Wait up to 3000ms on hWaitProcess (SYNCHRONIZE is granted even when spawned via ShellExecuteExW)
-        if (hWaitProcess != nullptr && ::WaitForSingleObject(hWaitProcess, 3000) == WAIT_OBJECT_0) {
+        // 2. Wait up to 3000ms on hProcess
+        if (hProcess != nullptr && ::WaitForSingleObject(hProcess, 3000) == WAIT_OBJECT_0) {
             ShellInstaller::WaitForLiteShellWindowsTeardown(1500);
             return true;
         }
     }
 
-    // 3. Host is already hung or did not exit within 3000ms -> log (+ best-effort dump if readable)
-    //    and force-terminate using the restricted PROCESS_TERMINATE handle handed off by Host.
+    // 3. Host is already hung or did not exit within 3000ms -> capture MiniDump and force-terminate.
     if (hung_reason_tag != nullptr) {
-        WriteWatchdogMiniDumpAndLog(hWaitProcess, process_id, fallback_exit_code, hung_reason_tag);
+        WriteWatchdogMiniDumpAndLog(hProcess, process_id, fallback_exit_code, hung_reason_tag);
     }
 
-    const HANDLE kill_handle = (hTerminateProcess != nullptr) ? hTerminateProcess : hWaitProcess;
-    if (kill_handle != nullptr && ::TerminateProcess(kill_handle, fallback_exit_code) != FALSE) {
-        const HANDLE wait_target = (hWaitProcess != nullptr) ? hWaitProcess : kill_handle;
-        if (::WaitForSingleObject(wait_target, 800) == WAIT_OBJECT_0) {
+    if (hProcess != nullptr && ::TerminateProcess(hProcess, fallback_exit_code) != FALSE) {
+        if (::WaitForSingleObject(hProcess, 800) == WAIT_OBJECT_0) {
             ShellInstaller::WaitForLiteShellWindowsTeardown(1500);
             return false;
         }
     }
 
     ShellInstaller::ForceTerminateProcessByPid(process_id, fallback_exit_code);
-    if (hWaitProcess != nullptr) {
-        ::WaitForSingleObject(hWaitProcess, 1000);
+    if (hProcess != nullptr) {
+        ::WaitForSingleObject(hProcess, 1000);
     }
     ShellInstaller::WaitForLiteShellWindowsTeardown(2000);
     return false;
@@ -472,266 +713,6 @@ struct ScopedKernelSecurityAttributes {
 };
 
 // Overlapped same-user named pipe server receiving the strictly restricted
-// (PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION) handle from the
-// supervised UIAccess Host process so Watchdog can still force-terminate a hung Host while
-// Host retains its native MediumPlus Mandatory Label.
-class HostControlPipeServer {
-public:
-    explicit HostControlPipeServer(const ScopedKernelSecurityAttributes& sec) noexcept {
-        DWORD session_id = 0;
-        (void)::ProcessIdToSessionId(::GetCurrentProcessId(), &session_id);
-        const std::wstring pipe_name =
-            liteshell::BuildSessionWatchdogHostControlPipeName(session_id);
-
-        connect_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        io_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (connect_event_ == nullptr || io_event_ == nullptr) {
-            return;
-        }
-
-        const DWORD open_mode =
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
-        const DWORD pipe_mode =
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-
-        if (sec.sa.lpSecurityDescriptor != nullptr) {
-            pipe_ = ::CreateNamedPipeW(
-                pipe_name.c_str(),
-                open_mode,
-                pipe_mode,
-                1,
-                256,
-                256,
-                500,
-                const_cast<SECURITY_ATTRIBUTES*>(&sec.sa));
-        }
-        if (pipe_ == INVALID_HANDLE_VALUE && sec.dacl_only_sa.lpSecurityDescriptor != nullptr) {
-            pipe_ = ::CreateNamedPipeW(
-                pipe_name.c_str(),
-                open_mode,
-                pipe_mode,
-                1,
-                256,
-                256,
-                500,
-                const_cast<SECURITY_ATTRIBUTES*>(&sec.dacl_only_sa));
-        }
-        if (pipe_ == INVALID_HANDLE_VALUE) {
-            LS_LOG_WARN(
-                "Watchdog",
-                "Failed to create Host control pipe (err={})",
-                static_cast<unsigned long>(::GetLastError()));
-        }
-    }
-
-    ~HostControlPipeServer() noexcept {
-        CancelAndDisconnect();
-        if (pipe_ != INVALID_HANDLE_VALUE) {
-            ::CloseHandle(pipe_);
-            pipe_ = INVALID_HANDLE_VALUE;
-        }
-        if (connect_event_ != nullptr) {
-            ::CloseHandle(connect_event_);
-            connect_event_ = nullptr;
-        }
-        if (io_event_ != nullptr) {
-            ::CloseHandle(io_event_);
-            io_event_ = nullptr;
-        }
-    }
-
-    HostControlPipeServer(const HostControlPipeServer&) = delete;
-    HostControlPipeServer& operator=(const HostControlPipeServer&) = delete;
-
-    void ArmForHostLaunch() noexcept {
-        if (pipe_ == INVALID_HANDLE_VALUE || connect_event_ == nullptr) {
-            return;
-        }
-        CancelAndDisconnect();
-        StartAccept();
-    }
-
-    void CancelAndDisconnect() noexcept {
-        if (pipe_ == INVALID_HANDLE_VALUE) {
-            return;
-        }
-        if (connect_io_pending_) {
-            (void)::CancelIoEx(pipe_, &connect_ov_);
-            DWORD dummy = 0;
-            (void)::GetOverlappedResult(pipe_, &connect_ov_, &dummy, TRUE);
-            connect_io_pending_ = false;
-        }
-        listening_ = false;
-        if (connect_event_ != nullptr) {
-            (void)::ResetEvent(connect_event_);
-        }
-        (void)::DisconnectNamedPipe(pipe_);
-    }
-
-    [[nodiscard]] bool IsListening() const noexcept {
-        return pipe_ != INVALID_HANDLE_VALUE && listening_;
-    }
-
-    [[nodiscard]] HANDLE GetConnectEvent() const noexcept {
-        return connect_event_;
-    }
-
-    bool TryHandleConnection(DWORD expected_host_pid, HANDLE& out_terminate_handle) noexcept {
-        if (pipe_ == INVALID_HANDLE_VALUE || !listening_) {
-            return false;
-        }
-
-        if (connect_io_pending_) {
-            DWORD dummy = 0;
-            const BOOL ok = ::GetOverlappedResult(pipe_, &connect_ov_, &dummy, FALSE);
-            connect_io_pending_ = false;
-            if (ok == FALSE) {
-                listening_ = false;
-                (void)::ResetEvent(connect_event_);
-                (void)::DisconnectNamedPipe(pipe_);
-                StartAccept();
-                return false;
-            }
-        }
-        listening_ = false;
-        (void)::ResetEvent(connect_event_);
-
-        DWORD client_pid = 0;
-        if (expected_host_pid == 0 ||
-            ::GetNamedPipeClientProcessId(pipe_, &client_pid) == FALSE ||
-            client_pid != expected_host_pid) {
-            // Reject any client other than the exact supervised Host PID without reading payload.
-            (void)::DisconnectNamedPipe(pipe_);
-            StartAccept();
-            return false;
-        }
-
-        liteshell::WatchdogHostControlHandoffMessage msg{};
-        DWORD bytes_read = 0;
-        const bool read_ok = ReadWithTimeout(&msg, static_cast<DWORD>(sizeof(msg)), bytes_read, 500);
-
-        bool accepted = false;
-        if (read_ok &&
-            bytes_read == sizeof(msg) &&
-            msg.magic == liteshell::kWatchdogHostControlMagic &&
-            msg.version == liteshell::kWatchdogHostControlVersion &&
-            msg.host_pid == expected_host_pid &&
-            msg.handle_value != 0) {
-            HANDLE candidate = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(msg.handle_value));
-            if (::GetProcessId(candidate) == expected_host_pid) {
-                if (out_terminate_handle != nullptr) {
-                    ::CloseHandle(out_terminate_handle);
-                }
-                out_terminate_handle = candidate;
-                accepted = true;
-            }
-        }
-
-        liteshell::WatchdogHostControlHandoffAck ack{
-            liteshell::kWatchdogHostControlMagic,
-            liteshell::kWatchdogHostControlVersion,
-            accepted ? 1u : 0u,
-            0u};
-        DWORD bytes_written = 0;
-        if (WriteWithTimeout(&ack, static_cast<DWORD>(sizeof(ack)), bytes_written, 250)) {
-            (void)::FlushFileBuffers(pipe_);
-        }
-        (void)::DisconnectNamedPipe(pipe_);
-
-        if (accepted) {
-            LS_LOG_INFO(
-                "Watchdog",
-                "Accepted restricted terminate handle from supervised Host (pid={})",
-                static_cast<unsigned long>(expected_host_pid));
-            return true;
-        }
-
-        StartAccept();
-        return false;
-    }
-
-private:
-    void StartAccept() noexcept {
-        if (pipe_ == INVALID_HANDLE_VALUE || connect_event_ == nullptr) {
-            return;
-        }
-        (void)::ResetEvent(connect_event_);
-        connect_ov_ = {};
-        connect_ov_.hEvent = connect_event_;
-        if (::ConnectNamedPipe(pipe_, &connect_ov_) != FALSE) {
-            connect_io_pending_ = false;
-            listening_ = true;
-            (void)::SetEvent(connect_event_);
-            return;
-        }
-        const DWORD err = ::GetLastError();
-        if (err == ERROR_IO_PENDING) {
-            connect_io_pending_ = true;
-            listening_ = true;
-        } else if (err == ERROR_PIPE_CONNECTED) {
-            connect_io_pending_ = false;
-            listening_ = true;
-            (void)::SetEvent(connect_event_);
-        } else {
-            connect_io_pending_ = false;
-            listening_ = false;
-        }
-    }
-
-    bool ReadWithTimeout(void* buf, DWORD len, DWORD& out_read, DWORD timeout_ms) noexcept {
-        out_read = 0;
-        if (pipe_ == INVALID_HANDLE_VALUE || io_event_ == nullptr) {
-            return false;
-        }
-        (void)::ResetEvent(io_event_);
-        OVERLAPPED ov{};
-        ov.hEvent = io_event_;
-        if (::ReadFile(pipe_, buf, len, &out_read, &ov) != FALSE) {
-            return ::GetOverlappedResult(pipe_, &ov, &out_read, FALSE) != FALSE;
-        }
-        if (::GetLastError() != ERROR_IO_PENDING) {
-            return false;
-        }
-        if (::WaitForSingleObject(io_event_, timeout_ms) != WAIT_OBJECT_0) {
-            (void)::CancelIoEx(pipe_, &ov);
-            DWORD dummy = 0;
-            (void)::GetOverlappedResult(pipe_, &ov, &dummy, TRUE);
-            return false;
-        }
-        return ::GetOverlappedResult(pipe_, &ov, &out_read, FALSE) != FALSE;
-    }
-
-    bool WriteWithTimeout(const void* buf, DWORD len, DWORD& out_written, DWORD timeout_ms) noexcept {
-        out_written = 0;
-        if (pipe_ == INVALID_HANDLE_VALUE || io_event_ == nullptr) {
-            return false;
-        }
-        (void)::ResetEvent(io_event_);
-        OVERLAPPED ov{};
-        ov.hEvent = io_event_;
-        if (::WriteFile(pipe_, buf, len, &out_written, &ov) != FALSE) {
-            return ::GetOverlappedResult(pipe_, &ov, &out_written, FALSE) != FALSE;
-        }
-        if (::GetLastError() != ERROR_IO_PENDING) {
-            return false;
-        }
-        if (::WaitForSingleObject(io_event_, timeout_ms) != WAIT_OBJECT_0) {
-            (void)::CancelIoEx(pipe_, &ov);
-            DWORD dummy = 0;
-            (void)::GetOverlappedResult(pipe_, &ov, &dummy, TRUE);
-            return false;
-        }
-        return ::GetOverlappedResult(pipe_, &ov, &out_written, FALSE) != FALSE;
-    }
-
-    HANDLE pipe_{INVALID_HANDLE_VALUE};
-    HANDLE connect_event_{nullptr};
-    HANDLE io_event_{nullptr};
-    OVERLAPPED connect_ov_{};
-    bool connect_io_pending_{false};
-    bool listening_{false};
-};
-
 [[nodiscard]] HANDLE CreateMutexSameUser(
     const ScopedKernelSecurityAttributes& sec,
     BOOL initial_owner,
@@ -1014,64 +995,29 @@ int HandleSwitchToLiteShellCommand() noexcept {
 
 } // namespace
 
-namespace {
-
-[[nodiscard]] bool HasExecDetachedSwitch(const wchar_t* cmd_line) noexcept {
-    if (cmd_line == nullptr || cmd_line[0] == L'\0') {
-        return false;
-    }
-    constexpr wchar_t kSwitch[] = L"--exec-detached";
-    constexpr size_t kSwitchLen = 15;
-    const wchar_t* p = cmd_line;
-    while (*p != L'\0') {
-        while (*p == L' ' || *p == L'\t') {
-            ++p;
-        }
-        if (*p == L'\0') {
-            break;
-        }
-        const bool quoted = (*p == L'"');
-        if (quoted) {
-            ++p;
-        }
-        const wchar_t* start = p;
-        while (*p != L'\0' && (quoted ? (*p != L'"') : (*p != L' ' && *p != L'\t'))) {
-            ++p;
-        }
-        const size_t len = static_cast<size_t>(p - start);
-        if (len == kSwitchLen && ::_wcsnicmp(start, kSwitch, kSwitchLen) == 0) {
-            return true;
-        }
-        if (quoted && *p == L'"') {
-            ++p;
-        }
-    }
-    return false;
-}
-
-} // namespace
-
 int WINAPI wWinMain(
     _In_ HINSTANCE /*hInstance*/,
     _In_opt_ HINSTANCE /*hPrevInstance*/,
-    _In_ LPWSTR lpCmdLine,
+    _In_ LPWSTR /*lpCmdLine*/,
     _In_ int /*nShowCmd*/) {
     // 0. Harden process-wide DLL search order against CWD / binary planting hijacks
     ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    LockWorkingDirectoryToSystem32();
+    ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 
-    // Fast-path: short-lived detached launcher trampoline (`LiteShell.Watchdog.exe --exec-detached`).
-    // Bypass all supervisor initialization to minimize launch latency and keep foreground activation intact.
-    if (HasExecDetachedSwitch(lpCmdLine)) {
-        ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-        return liteshell::watchdog::MediumLaunchBridgeServer::RunDetachedLauncherFromStdHandles();
+    // Fast path for short-lived detached app-launch trampoline (skips logging, dump dir, priority init).
+    const std::vector<std::wstring> args =
+        ShellInstaller::SplitCommandLineArgs(::GetCommandLineW());
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (::_wcsicmp(args[i].c_str(), liteshell::detached_launch::kExecDetachedArg) == 0) {
+            return RunDetachedLauncherFromStdHandles();
+        }
     }
 
-    // 1. Lock working directory to System32, normalize any degraded inherited scheduling
-    //    priority (e.g. Task Scheduler default Priority=7), and register crash handler
-    LockWorkingDirectoryToSystem32();
+    // 1. Normalize any degraded inherited scheduling priority (e.g. Task Scheduler default
+    //    Priority=7) and register crash handler
     const liteshell::ProcessPriorityNormalizationResult prio_norm =
         liteshell::EnsureNormalProcessSchedulingPriority();
-    ::SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     liteshell::Logger::PrepareCrashDumpsDirectory(liteshell::kMaxRetainedMiniDumps);
     ::SetUnhandledExceptionFilter(&WatchdogUnhandledExceptionFilter);
 
@@ -1083,8 +1029,6 @@ int WINAPI wWinMain(
     bool no_launch_explorer = false;
     bool req_switch_to_liteshell = false;
     bool req_repair_winlogon_hklm = false;
-    const std::vector<std::wstring> args =
-        ShellInstaller::SplitCommandLineArgs(::GetCommandLineW());
     for (size_t i = 1; i < args.size(); ++i) {
         const wchar_t* arg = args[i].c_str();
         if (::_wcsicmp(arg, liteshell::kArgInstall) == 0) {
@@ -1186,9 +1130,9 @@ int WINAPI wWinMain(
             prio_norm.memory_restored,
             prio_norm.eco_qos_cleared);
     }
-    // Keep Watchdog process at NORMAL_PRIORITY_CLASS so child apps launched via
-    // MediumLaunchBridgeServer inherit clean Normal priority, while elevating only
-    // Watchdog's own event-driven supervisor/hotkey thread above Normal CPU-bound loads.
+    // Keep Watchdog process at NORMAL_PRIORITY_CLASS so child processes (Host, etc.)
+    // inherit clean Normal priority, while elevating only Watchdog's own event-driven
+    // supervisor/hotkey thread above Normal CPU-bound loads.
     (void)liteshell::ElevateInteractiveUiThreadPriority();
 
     // 3.5. Windows Safe Mode (SM_CLEANBOOT: 1 = Minimal, 2 = Networking) is an emergency
@@ -1252,26 +1196,6 @@ int WINAPI wWinMain(
     EmergencyHotkeys emergency_hotkeys;
     emergency_hotkeys.Initialize(restart_chord, fallback_chord);
 
-    // Initialize STA COM apartment on Watchdog's main thread BEFORE any ShellExecuteExW call
-    // (required by MSDN for ShellExecuteExW and UIAccess AppInfo activation at early boot).
-    ScopedDynamicComApartment com_apartment;
-
-    // Start isolated Medium-IL CLSCTX_LOCAL_SERVER MSIX COM RPC bridge for UIAccess Host.
-    liteshell::watchdog::MsixExtBridgeServer msix_ext_bridge;
-    msix_ext_bridge.Start();
-
-    // Start Medium-IL CLSID_ShellWindows & cross-UIPI OLE Drop Proxy bridge for UIAccess Host.
-    liteshell::watchdog::MediumShellBridgeServer shell_bridge;
-    shell_bridge.Start();
-
-    // Start Medium-IL launch proxy so UIAccess Host launches user apps at clean Medium IL (UIAccess=0).
-    liteshell::watchdog::MediumLaunchBridgeServer launch_bridge;
-    launch_bridge.Start();
-
-    // Start Medium-IL Worker broker so UIAccess Host launches LiteShell.Worker.exe at clean Medium IL (UIAccess=0).
-    liteshell::watchdog::MediumWorkerBrokerServer worker_broker;
-    worker_broker.Start();
-
     // 6. Supervisor Loop with Bounded Logon Retry & 10s / 3-Crash Sliding Window Circuit Breaker
     std::deque<uint64_t> crash_timestamps_ms;
     bool keep_supervising = true;
@@ -1312,10 +1236,6 @@ int WINAPI wWinMain(
     liteshell::workspace_recovery::WatchdogWorkspaceRecoveryPin workspace_shm_pin;
     (void)workspace_shm_pin.EnsurePinned();
 
-    // Named pipe server receiving a strictly restricted (PROCESS_TERMINATE | SYNCHRONIZE |
-    // PROCESS_QUERY_LIMITED_INFORMATION) handle from the supervised UIAccess Host.
-    HostControlPipeServer host_control_pipe(kernel_sec);
-
     while (keep_supervising) {
         // Gracefully dismiss any running Explorer desktop/taskbar shell (posting 0x05B4 to
         // Shell_TrayWnd and waiting for Progman / GetShellWindow teardown) so LiteShell.Host.exe
@@ -1326,62 +1246,36 @@ int WINAPI wWinMain(
             (void)::ResetEvent(clean_exit_ack_event);
         }
 
-        host_control_pipe.ArmForHostLaunch();
-
         PROCESS_INFORMATION pi{};
-        HANDLE host_terminate_handle = nullptr;
         BOOL launched = FALSE;
         DWORD last_launch_err = 0;
         bool aborted_by_fallback_hotkey = false;
 
-        // Bounded retry loop (up to 8 attempts over ~4s) around ShellExecuteExW + CreateProcessW.
-        // Production Host embeds uiAccess="true". Calling ShellExecuteExW first lets Windows AppInfo
-        // mint the Medium+UIAccess token directly without first creating a doomed CreateProcessW
-        // probe process (STATUS_ELEVATION_REQUIRED / 0xC000042C) or spamming UAC/Operational #1,
-        // while keeping Watchdog's PE imports free of shell32.dll and falling back to CreateProcessW
-        // for -NoUIAccess / degraded environments.
+        // Medium-IL LiteShell.Host.exe is launched directly via CreateProcessW so Watchdog
+        // holds full process handle rights (MiniDumpWriteDump + TerminateProcess) with zero
+        // AppInfo/ShellExecuteExW overhead.
         for (uint32_t attempt = 0;
              attempt < ShellInstaller::kHostLaunchMaxAttempts && !launched;
              ++attempt) {
-            SHELLEXECUTEINFOW sei{};
-            sei.cbSize = sizeof(sei);
-            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-            sei.lpVerb = L"open";
-            sei.lpFile = host_exe.c_str();
-            sei.lpParameters = nullptr;
-            sei.lpDirectory = sys_dir[0] != L'\0' ? sys_dir : nullptr;
-            sei.nShow = SW_SHOWNORMAL;
+            std::wstring host_cmd = L"\"" + host_exe.wstring() + L"\"";
 
-            if (InvokeShellExecuteExDynamic(&sei) != FALSE && sei.hProcess != nullptr) {
-                pi.hProcess = sei.hProcess;
-                pi.dwProcessId = ::GetProcessId(sei.hProcess);
-                launched = TRUE;
-            } else {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_FORCEOFFFEEDBACK;
+
+            launched = ::CreateProcessW(
+                host_exe.c_str(),
+                host_cmd.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                0,
+                nullptr,
+                sys_dir[0] != L'\0' ? sys_dir : nullptr,
+                &si,
+                &pi);
+            if (launched == FALSE) {
                 last_launch_err = ::GetLastError();
-                if (sei.hProcess != nullptr) {
-                    ::CloseHandle(sei.hProcess);
-                }
-
-                std::wstring host_cmd = L"\"" + host_exe.wstring() + L"\"";
-
-                STARTUPINFOW si{};
-                si.cb = sizeof(si);
-                si.dwFlags = STARTF_FORCEOFFFEEDBACK;
-
-                launched = ::CreateProcessW(
-                    host_exe.c_str(),
-                    host_cmd.data(),
-                    nullptr,
-                    nullptr,
-                    FALSE,
-                    0,
-                    nullptr,
-                    sys_dir[0] != L'\0' ? sys_dir : nullptr,
-                    &si,
-                    &pi);
-                if (launched == FALSE) {
-                    last_launch_err = ::GetLastError();
-                }
             }
 
             if (!launched && (attempt + 1) < ShellInstaller::kHostLaunchMaxAttempts) {
@@ -1411,8 +1305,6 @@ int WINAPI wWinMain(
             break;
         }
 
-        shell_bridge.SetHostProcessId(pi.dwProcessId);
-        worker_broker.SetHostProcessId(pi.dwProcessId);
         LS_LOG_INFO("Watchdog", "Supervised Host launched (pid={})", static_cast<unsigned long>(pi.dwProcessId));
 
         const uint64_t launch_tick_ms = ::GetTickCount64();
@@ -1423,9 +1315,9 @@ int WINAPI wWinMain(
         bool forced_kill_on_restart = false;
         bool forced_fallback_by_hotkey = false;
 
-        // Monitor Host process handle + Heartbeat event + Log-Level Sync event + Control pipe + Emergency Hotkey messages
+        // Monitor Host process handle + Heartbeat event + Log-Level Sync event + Emergency Hotkey messages
         while (true) {
-            HANDLE wait_handles[4]{};
+            HANDLE wait_handles[3]{};
             DWORD handle_count = 0;
             const DWORD host_idx = handle_count++;
             wait_handles[host_idx] = pi.hProcess;
@@ -1438,11 +1330,6 @@ int WINAPI wWinMain(
             if (log_level_sync_event != nullptr) {
                 log_sync_idx = handle_count++;
                 wait_handles[log_sync_idx] = log_level_sync_event;
-            }
-            DWORD ctrl_idx = WAIT_FAILED;
-            if (host_terminate_handle == nullptr && host_control_pipe.IsListening()) {
-                ctrl_idx = handle_count++;
-                wait_handles[ctrl_idx] = host_control_pipe.GetConnectEvent();
             }
 
             const DWORD wait_res = ::MsgWaitForMultipleObjectsEx(
@@ -1461,10 +1348,6 @@ int WINAPI wWinMain(
                     forced_fallback_by_hotkey = true;
                 }
                 break;
-            }
-
-            if (ctrl_idx != WAIT_FAILED && wait_res == WAIT_OBJECT_0 + ctrl_idx) {
-                (void)host_control_pipe.TryHandleConnection(pi.dwProcessId, host_terminate_handle);
             }
 
             if (log_sync_idx != WAIT_FAILED && wait_res == WAIT_OBJECT_0 + log_sync_idx) {
@@ -1526,7 +1409,6 @@ int WINAPI wWinMain(
                 // Ctrl+Alt+Shift+R: Request clean restart over IPC, falling back to force-kill if hung
                 const bool exited_gracefully = StopSupervisedHostGracefullyOrForce(
                     pi.hProcess,
-                    host_terminate_handle,
                     pi.dwProcessId,
                     L"LiteShell.Host.exe --restart",
                     ToExitCodeValue(HostExitCode::RestartRequested),
@@ -1548,7 +1430,6 @@ int WINAPI wWinMain(
                     "emergency_hotkey_fallback");
                 (void)StopSupervisedHostGracefullyOrForce(
                     pi.hProcess,
-                    host_terminate_handle,
                     pi.dwProcessId,
                     L"LiteShell.Host.exe --fallback-explorer",
                     ToExitCodeValue(HostExitCode::FallbackToExplorer),
@@ -1588,10 +1469,7 @@ int WINAPI wWinMain(
         // Restore any windows parked on inactive workspaces unless Host itself completed
         // a polite restart (PrepareForRestart saved snapshot for seamless handoff to new Host).
         if (!host_completed_polite_restart) {
-            const bool host_will_not_relaunch =
-                (raw_exit_code == ToExitCodeValue(HostExitCode::CleanExit) ||
-                 raw_exit_code == ToExitCodeValue(HostExitCode::FallbackToExplorer));
-            RestoreWorkspaceHiddenWindowsBestEffort(host_will_not_relaunch);
+            RestoreWorkspaceHiddenWindowsBestEffort();
         }
 
         // Dispatch according to 7.2.1 (2) HostExitCode Contract
@@ -1656,14 +1534,6 @@ int WINAPI wWinMain(
             }
         }
 
-        shell_bridge.SetHostProcessId(0);
-        worker_broker.SetHostProcessId(0);
-        host_control_pipe.CancelAndDisconnect();
-
-        if (host_terminate_handle != nullptr) {
-            ::CloseHandle(host_terminate_handle);
-            host_terminate_handle = nullptr;
-        }
         if (pi.hThread != nullptr) {
             ::CloseHandle(pi.hThread);
         }
@@ -1672,10 +1542,6 @@ int WINAPI wWinMain(
         }
     }
 
-    worker_broker.Stop();
-    launch_bridge.Stop();
-    shell_bridge.Stop();
-    msix_ext_bridge.Stop();
     signal_desktop_switch_failsafe();
     emergency_hotkeys.Shutdown();
 

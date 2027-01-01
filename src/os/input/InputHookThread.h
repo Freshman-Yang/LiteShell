@@ -1,6 +1,32 @@
 #pragma once
 
+#ifdef LITESHELL_STANDALONE_INPUT_HOOK
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dwmapi.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+#include "common/Constants.h"
+#include "common/Hash.h"
+#else
 #include "os/pch.h"
+#endif
 
 namespace liteshell::os {
 
@@ -86,6 +112,21 @@ public:
         return running_.load(std::memory_order_acquire);
     }
 
+    void SetTargetWindow(HWND target_hwnd, UINT notify_msg) noexcept {
+        notify_msg_.store(notify_msg, std::memory_order_release);
+        target_hwnd_.store(target_hwnd, std::memory_order_release);
+    }
+
+    void SetPassthroughProcessHashes(std::span<const uint64_t> hashes) noexcept;
+
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    // Called by UiAccessClient when the headless UIAccess helper connects/disconnects.
+    // Seamlessly hands off WH_KEYBOARD_LL / OS hotkeys to the UIAccess helper and
+    // resumes local Medium-IL hooks immediately on disconnect.
+    void OnRemoteUiAccessConnected() noexcept;
+    void OnRemoteUiAccessDisconnected() noexcept;
+#endif
+
     // Registers an O(1) lookup hotkey in the 256x16 lock-free bitmap table.
     // Optionally also registers via Win32 RegisterHotKey on the input thread when prefer_os_hotkey is true.
     bool RegisterShortcut(
@@ -96,84 +137,43 @@ public:
     void UnregisterShortcut(HotkeyChord chord) noexcept;
     void ClearAllShortcuts() noexcept;
 
-    void SetSingleWinKeyEnabled(bool enabled) noexcept {
-        single_win_enabled_.store(enabled, std::memory_order_release);
-    }
+    void SetSingleWinKeyEnabled(bool enabled) noexcept;
 
-    void SetWinComboPassthroughEnabled(bool enabled) noexcept {
-        win_passthrough_enabled_.store(enabled, std::memory_order_release);
-    }
+    void SetWinComboPassthroughEnabled(bool enabled) noexcept;
 
     // Registers an optional non-blocking observer window (Primary Taskbar) notified via PostMessageW
     // when bare Shift, Ctrl+Space, Alt+Shift, Ctrl+Shift, Win+Space, or CapsLock is released.
     void SetImeToggleObserverWindow(
         HWND observer_hwnd,
-        UINT notify_msg = kDefaultImeToggleCandidateMessage) noexcept {
-        ime_observer_msg_.store(notify_msg, std::memory_order_release);
-        ime_observer_hwnd_.store(observer_hwnd, std::memory_order_release);
-    }
+        UINT notify_msg = kDefaultImeToggleCandidateMessage) noexcept;
 
-    void ClearImeToggleObserverWindow(HWND expected_hwnd) noexcept {
-        ime_observer_hwnd_.compare_exchange_strong(
-            expected_hwnd, nullptr, std::memory_order_acq_rel);
-    }
+    void ClearImeToggleObserverWindow(HWND expected_hwnd) noexcept;
 
     // Registers/clears a non-activating transient shell flyout (StartMenu, QuickSettings, Calendar,
     // Win+X / context menus) to receive navigation keystrokes without stealing foreground focus.
-    void SetTransientNavigationWindow(HWND nav_hwnd, bool accept_mnemonics = false) noexcept {
-        ::AcquireSRWLockExclusive(&transient_nav_lock_);
-        transient_nav_hwnd_ = nav_hwnd;
-        transient_nav_accept_mnemonics_ = (nav_hwnd != nullptr) && accept_mnemonics;
-        ++transient_nav_gen_;
-        ::ReleaseSRWLockExclusive(&transient_nav_lock_);
-    }
+    void SetTransientNavigationWindow(HWND nav_hwnd, bool accept_mnemonics = false) noexcept;
 
-    void ClearTransientNavigationWindow(HWND expected_hwnd) noexcept {
-        ::AcquireSRWLockExclusive(&transient_nav_lock_);
-        if (transient_nav_hwnd_ == expected_hwnd) {
-            transient_nav_hwnd_ = nullptr;
-            transient_nav_accept_mnemonics_ = false;
-            ++transient_nav_gen_;
-        }
-        ::ReleaseSRWLockExclusive(&transient_nav_lock_);
-    }
+    void ClearTransientNavigationWindow(HWND expected_hwnd) noexcept;
 
     // Registers/clears the lightweight custom Alt+Tab switcher target window.
     // While enabled, pure Alt+Tab / Alt+Shift+Tab starts a modal keyboard session on the hook thread
     // and posts AltTabHookCommand values via notify_msg (wParam = static_cast<WPARAM>(cmd)).
     void SetAltTabTargetWindow(
         HWND target_hwnd,
-        UINT notify_msg = kDefaultAltTabMessage) noexcept {
-        alt_tab_msg_.store(notify_msg, std::memory_order_release);
-        alt_tab_target_hwnd_.store(target_hwnd, std::memory_order_release);
-    }
+        UINT notify_msg = kDefaultAltTabMessage) noexcept;
 
-    void ClearAltTabTargetWindow(HWND expected_hwnd) noexcept {
-        if (alt_tab_target_hwnd_.compare_exchange_strong(
-                expected_hwnd, nullptr, std::memory_order_acq_rel)) {
-            alt_tab_session_active_.store(false, std::memory_order_release);
-            alt_tab_sticky_.store(false, std::memory_order_release);
-        }
-    }
+    void ClearAltTabTargetWindow(HWND expected_hwnd) noexcept;
 
-    void SetAltTabEnabled(bool enabled) noexcept {
-        alt_tab_enabled_.store(enabled, std::memory_order_release);
-        if (!enabled && alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
-            alt_tab_sticky_.store(false, std::memory_order_release);
-            PostAltTabCommand(AltTabHookCommand::Cancel);
-        }
-    }
+    void SetAltTabEnabled(bool enabled) noexcept;
 
-    void EndAltTabSessionFromUi() noexcept {
-        alt_tab_session_active_.store(false, std::memory_order_release);
-        alt_tab_sticky_.store(false, std::memory_order_release);
-    }
+    void EndAltTabSessionFromUi() noexcept;
 
     // Updates the lock-free pre-hashed process name whitelist for fullscreen RDP/VM passthrough.
     void SetPassthroughProcessWhitelist(std::span<const std::string> utf8_exe_names) noexcept;
 
     [[nodiscard]] bool IsHookInstalled() const noexcept {
-        return hook_installed_.load(std::memory_order_acquire);
+        return remote_uiaccess_active_.load(std::memory_order_acquire) ||
+               hook_installed_.load(std::memory_order_acquire);
     }
 
     // Called by main UI thread when mouse button down or wheel scroll occurs while Win key may be held.
@@ -186,9 +186,7 @@ public:
 
     // Called periodically by Host main UI thread so WH_KEYBOARD_LL knows main thread is responsive;
     // if main thread stalls beyond kHeartbeatTimeoutMs, non-Win rescue chords pass through to Watchdog.
-    void NotifyMainThreadHeartbeat() noexcept {
-        last_main_heartbeat_ms_.store(::GetTickCount64(), std::memory_order_release);
-    }
+    void NotifyMainThreadHeartbeat() noexcept;
 
     // Lock-free, zero-allocation hook invoked directly on the TIME_CRITICAL input thread
     // as soon as any registered shortcut fires (before heartbeat passthrough or UI PostMessageW).
@@ -238,6 +236,8 @@ private:
     LRESULT HandleMouseHook(int n_code, WPARAM wparam, LPARAM lparam) noexcept;
     void EnsureMouseHookInstalled() noexcept;
     void UnhookMouseHookIfActive() noexcept;
+    void EnsureAltTabAliveGuardTimer() noexcept;
+    void StopAltTabAliveGuardTimer() noexcept;
     [[nodiscard]] bool IsForegroundFullscreenPassthroughClient() noexcept;
 
     void ResetModifierTracking() noexcept;
@@ -246,9 +246,19 @@ private:
     void PostImeToggleCandidate() noexcept;
     void PostAltTabCommand(AltTabHookCommand cmd) noexcept;
 
+    struct RegisteredShortcutRecord {
+        uint32_t action_id = 0;
+        HotkeyChord chord{};
+        bool prefer_os_hotkey = false;
+    };
+
     std::atomic<bool> running_{false};
     std::atomic<bool> hook_installed_{false};
+    std::atomic<bool> remote_uiaccess_active_{false};
     std::atomic<DWORD> thread_id_{0};
+    HANDLE local_suspend_ack_event_{nullptr};
+    mutable std::mutex shadow_shortcuts_mutex_;
+    std::vector<RegisteredShortcutRecord> shadow_shortcuts_;
     std::atomic<HWND> target_hwnd_{nullptr};
     std::atomic<UINT> notify_msg_{kDefaultHotkeyWindowMessage};
     std::atomic<HWND> ime_observer_hwnd_{nullptr};
@@ -299,6 +309,7 @@ private:
 
     HHOOK keyboard_hook_ = nullptr;
     HHOOK mouse_hook_ = nullptr;
+    UINT_PTR alt_tab_guard_timer_id_ = 0;
     HANDLE ready_event_ = nullptr;
     std::thread worker_thread_;
     HotkeyTriggeredCallback callback_;

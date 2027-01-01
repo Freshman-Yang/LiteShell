@@ -1902,8 +1902,8 @@ try {
         }
     }
 
-    # 2d. Force-terminate any remaining Watchdog, Host, and Worker processes, and poll up to 3s for lock release
-    foreach ($procName in @("LiteShell.Watchdog", "LiteShell.Host", "LiteShell.Worker")) {
+    # 2d. Force-terminate any remaining Watchdog, Host, UIAccess, and Worker processes, and poll up to 3s for lock release
+    foreach ($procName in @("LiteShell.Watchdog", "LiteShell.Host", "LiteShell.UIAccess", "LiteShell.Worker")) {
         $remProcs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
         foreach ($rp in $remProcs) {
             Stop-Process -Id $rp.Id -Force -ErrorAction SilentlyContinue
@@ -1914,14 +1914,16 @@ try {
     }
 
     $workerExe = if (-not [string]::IsNullOrWhiteSpace($DeployDir)) { Join-Path $DeployDir "LiteShell.Worker.exe" } else { "" }
+    $uiAccessExe = if (-not [string]::IsNullOrWhiteSpace($DeployDir)) { Join-Path $DeployDir "LiteShell.UIAccess.exe" } else { "" }
     $unlockDeadline = (Get-Date).AddMilliseconds(3000)
     while ((Get-Date) -lt $unlockDeadline) {
-        $aliveAny = @(Get-Process -Name "LiteShell.Watchdog", "LiteShell.Host", "LiteShell.Worker" -ErrorAction SilentlyContinue)
+        $aliveAny = @(Get-Process -Name "LiteShell.Watchdog", "LiteShell.Host", "LiteShell.UIAccess", "LiteShell.Worker" -ErrorAction SilentlyContinue)
         if ($aliveAny.Count -eq 0) {
             $wdUnlocked = Test-FileUnlocked -FilePath $watchdogExe
             $hostUnlocked = Test-FileUnlocked -FilePath $hostExe
             $workerUnlocked = [string]::IsNullOrWhiteSpace($workerExe) -or (-not (Test-Path -LiteralPath $workerExe)) -or (Test-FileUnlocked -FilePath $workerExe)
-            if ($wdUnlocked -and $hostUnlocked -and $workerUnlocked) {
+            $uiAccessUnlocked = [string]::IsNullOrWhiteSpace($uiAccessExe) -or (-not (Test-Path -LiteralPath $uiAccessExe)) -or (Test-FileUnlocked -FilePath $uiAccessExe)
+            if ($wdUnlocked -and $hostUnlocked -and $workerUnlocked -and $uiAccessUnlocked) {
                 break
             }
         }

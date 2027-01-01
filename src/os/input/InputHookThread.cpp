@@ -1,4 +1,7 @@
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
 #include "os/pch.h"
+#include "os/system/UiAccessClient.h"
+#endif
 #include "os/input/InputHookThread.h"
 
 namespace liteshell::os {
@@ -10,6 +13,10 @@ inline constexpr UINT kThreadMsgVerifyAndResetHook = WM_APP + 2;
 inline constexpr UINT kThreadMsgRegisterOsHotkey = WM_APP + 3;
 inline constexpr UINT kThreadMsgMouseActivity = WM_APP + 4;
 inline constexpr UINT kThreadMsgClearOsHotkeys = WM_APP + 5;
+inline constexpr UINT kThreadMsgSuspendLocalHook = WM_APP + 6;
+inline constexpr UINT kThreadMsgResumeLocalHook = WM_APP + 7;
+inline constexpr UINT kThreadMsgStopAltTabGuardTimer = WM_APP + 8;
+inline constexpr UINT kAltTabAliveGuardIntervalMs = 250u;
 inline constexpr WORD kMaskKeyVk = 0xE8; // Unassigned VK used to disarm kernel single-Win trigger
 
 std::atomic<InputHookThread*> g_active_hook_instance{nullptr};
@@ -245,6 +252,7 @@ std::optional<HotkeyChord> ParseHotkeyString(std::wstring_view chord_str) noexce
 }
 
 InputHookThread::InputHookThread() {
+    local_suspend_ack_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     ClearAllShortcuts();
     const std::array<std::string, 9> defaults = {
         "mstsc.exe",
@@ -262,6 +270,10 @@ InputHookThread::InputHookThread() {
 
 InputHookThread::~InputHookThread() noexcept {
     Stop();
+    if (local_suspend_ack_event_ != nullptr) {
+        ::CloseHandle(local_suspend_ack_event_);
+        local_suspend_ack_event_ = nullptr;
+    }
 }
 
 bool InputHookThread::Start(
@@ -323,7 +335,38 @@ bool InputHookThread::RegisterShortcut(
     }
 
     const size_t idx = ComputeTableIndex(chord.modifiers, chord.vk_code);
-    shortcut_table_[idx].store(action_id, std::memory_order_release);
+    bool forward_remote = false;
+    {
+        std::lock_guard<std::mutex> lock(shadow_shortcuts_mutex_);
+        bool updated = false;
+        for (auto& rec : shadow_shortcuts_) {
+            if (rec.chord == chord) {
+                rec.action_id = action_id;
+                rec.prefer_os_hotkey = prefer_os_hotkey;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            shadow_shortcuts_.push_back(RegisteredShortcutRecord{action_id, chord, prefer_os_hotkey});
+        }
+        shortcut_table_[idx].store(action_id, std::memory_order_release);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+        if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+            liteshell::uiaccess::HookSyncFrame frame{};
+            frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::RegisterShortcut);
+            frame.u32_a = action_id;
+            frame.u32_b = chord.modifiers;
+            frame.u32_c = chord.vk_code;
+            frame.u32_d = prefer_os_hotkey ? 1u : 0u;
+            UiAccessClient::Instance().PostHookSyncFrame(frame);
+            forward_remote = true;
+        }
+#endif
+    }
+    if (forward_remote) {
+        return true;
+    }
 
     if (prefer_os_hotkey) {
         const DWORD tid = thread_id_.load(std::memory_order_acquire);
@@ -346,17 +389,217 @@ void InputHookThread::UnregisterShortcut(HotkeyChord chord) noexcept {
         return;
     }
     const size_t idx = ComputeTableIndex(chord.modifiers, chord.vk_code);
-    shortcut_table_[idx].store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(shadow_shortcuts_mutex_);
+        std::erase_if(shadow_shortcuts_, [&](const RegisteredShortcutRecord& rec) {
+            return rec.chord == chord;
+        });
+        shortcut_table_[idx].store(0, std::memory_order_release);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+        if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+            liteshell::uiaccess::HookSyncFrame frame{};
+            frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::UnregisterShortcut);
+            frame.u32_b = chord.modifiers;
+            frame.u32_c = chord.vk_code;
+            UiAccessClient::Instance().PostHookSyncFrame(frame);
+        }
+#endif
+    }
 }
 
 void InputHookThread::ClearAllShortcuts() noexcept {
-    for (auto& slot : shortcut_table_) {
-        slot.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(shadow_shortcuts_mutex_);
+        shadow_shortcuts_.clear();
+        for (auto& slot : shortcut_table_) {
+            slot.store(0, std::memory_order_relaxed);
+        }
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+        if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+            liteshell::uiaccess::HookSyncFrame frame{};
+            frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::ClearShortcuts);
+            UiAccessClient::Instance().PostHookSyncFrame(frame);
+        }
+#endif
     }
     const DWORD tid = thread_id_.load(std::memory_order_acquire);
     if (tid != 0) {
         ::PostThreadMessageW(tid, kThreadMsgClearOsHotkeys, 0, 0);
     }
+}
+
+void InputHookThread::SetSingleWinKeyEnabled(bool enabled) noexcept {
+    single_win_enabled_.store(enabled, std::memory_order_release);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetSingleWinEnabled);
+        frame.u32_a = enabled ? 1u : 0u;
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+void InputHookThread::SetWinComboPassthroughEnabled(bool enabled) noexcept {
+    win_passthrough_enabled_.store(enabled, std::memory_order_release);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetWinPassthroughEnabled);
+        frame.u32_a = enabled ? 1u : 0u;
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+void InputHookThread::SetImeToggleObserverWindow(HWND observer_hwnd, UINT notify_msg) noexcept {
+    ime_observer_msg_.store(notify_msg, std::memory_order_release);
+    ime_observer_hwnd_.store(observer_hwnd, std::memory_order_release);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetImeObserver);
+        frame.hwnd_a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(observer_hwnd));
+        frame.u32_a = notify_msg;
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+void InputHookThread::ClearImeToggleObserverWindow(HWND expected_hwnd) noexcept {
+    if (ime_observer_hwnd_.compare_exchange_strong(
+            expected_hwnd, nullptr, std::memory_order_acq_rel)) {
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+        if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+            liteshell::uiaccess::HookSyncFrame frame{};
+            frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetImeObserver);
+            frame.hwnd_a = 0;
+            frame.u32_a = ime_observer_msg_.load(std::memory_order_acquire);
+            UiAccessClient::Instance().PostHookSyncFrame(frame);
+        }
+#endif
+    }
+}
+
+void InputHookThread::SetTransientNavigationWindow(HWND nav_hwnd, bool accept_mnemonics) noexcept {
+    ::AcquireSRWLockExclusive(&transient_nav_lock_);
+    transient_nav_hwnd_ = nav_hwnd;
+    transient_nav_accept_mnemonics_ = (nav_hwnd != nullptr) && accept_mnemonics;
+    ++transient_nav_gen_;
+    ::ReleaseSRWLockExclusive(&transient_nav_lock_);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetTransientNav);
+        frame.hwnd_a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nav_hwnd));
+        frame.u32_a = (nav_hwnd != nullptr && accept_mnemonics) ? 1u : 0u;
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+void InputHookThread::ClearTransientNavigationWindow(HWND expected_hwnd) noexcept {
+    bool cleared = false;
+    ::AcquireSRWLockExclusive(&transient_nav_lock_);
+    if (transient_nav_hwnd_ == expected_hwnd) {
+        transient_nav_hwnd_ = nullptr;
+        transient_nav_accept_mnemonics_ = false;
+        ++transient_nav_gen_;
+        cleared = true;
+    }
+    ::ReleaseSRWLockExclusive(&transient_nav_lock_);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (cleared && remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetTransientNav);
+        frame.hwnd_a = 0;
+        frame.u32_a = 0;
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+void InputHookThread::SetAltTabTargetWindow(HWND target_hwnd, UINT notify_msg) noexcept {
+    alt_tab_msg_.store(notify_msg, std::memory_order_release);
+    alt_tab_target_hwnd_.store(target_hwnd, std::memory_order_release);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetAltTabTarget);
+        frame.hwnd_a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target_hwnd));
+        frame.u32_a = notify_msg;
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+void InputHookThread::ClearAltTabTargetWindow(HWND expected_hwnd) noexcept {
+    if (alt_tab_target_hwnd_.compare_exchange_strong(
+            expected_hwnd, nullptr, std::memory_order_acq_rel)) {
+        alt_tab_session_active_.store(false, std::memory_order_release);
+        alt_tab_sticky_.store(false, std::memory_order_release);
+        if (const DWORD tid = thread_id_.load(std::memory_order_acquire); tid != 0) {
+            ::PostThreadMessageW(tid, kThreadMsgStopAltTabGuardTimer, 0, 0);
+        }
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+        if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+            liteshell::uiaccess::HookSyncFrame frame{};
+            frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetAltTabTarget);
+            frame.hwnd_a = 0;
+            frame.u32_a = alt_tab_msg_.load(std::memory_order_acquire);
+            UiAccessClient::Instance().PostHookSyncFrame(frame);
+        }
+#endif
+    }
+}
+
+void InputHookThread::SetAltTabEnabled(bool enabled) noexcept {
+    alt_tab_enabled_.store(enabled, std::memory_order_release);
+    if (!enabled && alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+        alt_tab_sticky_.store(false, std::memory_order_release);
+        if (const DWORD tid = thread_id_.load(std::memory_order_acquire); tid != 0) {
+            ::PostThreadMessageW(tid, kThreadMsgStopAltTabGuardTimer, 0, 0);
+        }
+        PostAltTabCommand(AltTabHookCommand::Cancel);
+    }
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetAltTabEnabled);
+        frame.u32_a = enabled ? 1u : 0u;
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+void InputHookThread::EndAltTabSessionFromUi() noexcept {
+    alt_tab_session_active_.store(false, std::memory_order_release);
+    alt_tab_sticky_.store(false, std::memory_order_release);
+    if (const DWORD tid = thread_id_.load(std::memory_order_acquire); tid != 0) {
+        ::PostThreadMessageW(tid, kThreadMsgStopAltTabGuardTimer, 0, 0);
+    }
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::EndAltTabSession);
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+void InputHookThread::SetPassthroughProcessHashes(std::span<const uint64_t> hashes) noexcept {
+    const uint32_t next_slot = (writer_passthrough_slot_ + 1u) & 3u;
+    writer_passthrough_slot_ = next_slot;
+
+    PassthroughSnapshot& snap = passthrough_slots_[next_slot];
+    snap.count = 0;
+    for (uint64_t h : hashes) {
+        if (h == 0 || snap.count >= kMaxPassthroughWhitelist) {
+            break;
+        }
+        snap.name_hashes[snap.count++] = h;
+    }
+    active_passthrough_slot_.store(next_slot, std::memory_order_release);
 }
 
 void InputHookThread::SetPassthroughProcessWhitelist(
@@ -413,9 +656,29 @@ void InputHookThread::SetPassthroughProcessWhitelist(
     }
 
     active_passthrough_slot_.store(next_slot, std::memory_order_release);
+
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SetPassthroughHashes);
+        frame.hash_count = snap.count;
+        for (uint32_t i = 0; i < snap.count; ++i) {
+            frame.hashes[i] = snap.name_hashes[i];
+        }
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
 }
 
 void InputHookThread::NotifyMouseOrPointerActivity() noexcept {
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::NotifyMouseActivity);
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+        return;
+    }
+#endif
     const auto state = win_cycle_state_.load(std::memory_order_acquire);
     if (state == WinKeyCycleState::PressedPure) {
         win_cycle_state_.store(WinKeyCycleState::ComboConsumed, std::memory_order_release);
@@ -430,11 +693,108 @@ void InputHookThread::NotifyMouseOrPointerActivity() noexcept {
 
 void InputHookThread::OnSessionUnlockOrPowerResume() noexcept {
     ResetModifierTracking();
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::SessionUnlockOrResume);
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+        return;
+    }
+#endif
     const DWORD tid = thread_id_.load(std::memory_order_acquire);
     if (tid != 0) {
         ::PostThreadMessageW(tid, kThreadMsgVerifyAndResetHook, 0, 0);
     }
 }
+
+void InputHookThread::NotifyMainThreadHeartbeat() noexcept {
+    last_main_heartbeat_ms_.store(::GetTickCount64(), std::memory_order_release);
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+    if (remote_uiaccess_active_.load(std::memory_order_acquire)) {
+        liteshell::uiaccess::HookSyncFrame frame{};
+        frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::Heartbeat);
+        UiAccessClient::Instance().PostHookSyncFrame(frame);
+    }
+#endif
+}
+
+#ifndef LITESHELL_STANDALONE_INPUT_HOOK
+void InputHookThread::OnRemoteUiAccessConnected() noexcept {
+    // Suspend local hook and wait briefly for OS hotkeys to unregister BEFORE syncing to helper
+    // so RegisterHotKey in LiteShell.UIAccess.exe does not collide.
+    if (const DWORD tid = thread_id_.load(std::memory_order_acquire); tid != 0) {
+        if (local_suspend_ack_event_ != nullptr) {
+            ::ResetEvent(local_suspend_ack_event_);
+        }
+        if (::PostThreadMessageW(tid, kThreadMsgSuspendLocalHook, 0, 0) &&
+            local_suspend_ack_event_ != nullptr) {
+            (void)::WaitForSingleObject(local_suspend_ack_event_, 200);
+        }
+    }
+
+    // Hold shadow_shortcuts_mutex_ across remote_uiaccess_active_ activation, ResetAndSync,
+    // and shortcut replay so Main UI Thread shortcut mutations cannot interleave out of order.
+    std::lock_guard<std::mutex> lock(shadow_shortcuts_mutex_);
+    remote_uiaccess_active_.store(true, std::memory_order_release);
+
+    liteshell::uiaccess::HookSyncFrame init_frame{};
+    init_frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::ResetAndSync);
+    init_frame.hwnd_a = static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(target_hwnd_.load(std::memory_order_acquire)));
+    init_frame.u32_a = notify_msg_.load(std::memory_order_acquire);
+    init_frame.hwnd_b = static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(ime_observer_hwnd_.load(std::memory_order_acquire)));
+    init_frame.u32_b = ime_observer_msg_.load(std::memory_order_acquire);
+    {
+        ::AcquireSRWLockShared(&transient_nav_lock_);
+        init_frame.hwnd_c = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(transient_nav_hwnd_));
+        if (transient_nav_accept_mnemonics_) {
+            init_frame.flags |= (1u << 2);
+        }
+        ::ReleaseSRWLockShared(&transient_nav_lock_);
+    }
+    init_frame.hwnd_d = static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(alt_tab_target_hwnd_.load(std::memory_order_acquire)));
+    init_frame.u32_c = alt_tab_msg_.load(std::memory_order_acquire);
+    if (single_win_enabled_.load(std::memory_order_acquire)) {
+        init_frame.flags |= (1u << 0);
+    }
+    if (win_passthrough_enabled_.load(std::memory_order_acquire)) {
+        init_frame.flags |= (1u << 1);
+    }
+    if (alt_tab_enabled_.load(std::memory_order_acquire)) {
+        init_frame.flags |= (1u << 3);
+    }
+    {
+        const uint32_t slot = active_passthrough_slot_.load(std::memory_order_acquire) & 3u;
+        const PassthroughSnapshot& snap = passthrough_slots_[slot];
+        init_frame.hash_count = snap.count;
+        for (uint32_t i = 0; i < snap.count; ++i) {
+            init_frame.hashes[i] = snap.name_hashes[i];
+        }
+    }
+    UiAccessClient::Instance().PostHookSyncFrame(init_frame);
+
+    for (const auto& rec : shadow_shortcuts_) {
+        liteshell::uiaccess::HookSyncFrame sc_frame{};
+        sc_frame.cmd = static_cast<uint32_t>(liteshell::uiaccess::HookCmd::RegisterShortcut);
+        sc_frame.u32_a = rec.action_id;
+        sc_frame.u32_b = rec.chord.modifiers;
+        sc_frame.u32_c = rec.chord.vk_code;
+        sc_frame.u32_d = rec.prefer_os_hotkey ? 1u : 0u;
+        UiAccessClient::Instance().PostHookSyncFrame(sc_frame);
+    }
+}
+
+void InputHookThread::OnRemoteUiAccessDisconnected() noexcept {
+    if (!remote_uiaccess_active_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (const DWORD tid = thread_id_.load(std::memory_order_acquire); tid != 0) {
+        ::PostThreadMessageW(tid, kThreadMsgResumeLocalHook, 0, 0);
+    }
+}
+#endif
 
 void InputHookThread::InjectDummyMaskKey() noexcept {
     // Injects unassigned virtual key 0xE8 down + up tagged with kInputInjectionSignature.
@@ -481,10 +841,67 @@ void InputHookThread::ThreadMain() {
 
     std::vector<int> registered_os_hotkey_ids;
     registered_os_hotkey_ids.reserve(32);
+    bool local_hook_suspended = false;
 
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == kThreadMsgStop) {
             break;
+        }
+
+        if (msg.message == kThreadMsgSuspendLocalHook) {
+            local_hook_suspended = true;
+            ResetModifierTracking();
+            swallowed_key_down_.fill(false);
+            transient_nav_key_down_.fill(false);
+            for (int id : registered_os_hotkey_ids) {
+                ::UnregisterHotKey(nullptr, id);
+            }
+            registered_os_hotkey_ids.clear();
+            UnhookMouseHookIfActive();
+            StopAltTabAliveGuardTimer();
+            if (keyboard_hook_ != nullptr) {
+                ::UnhookWindowsHookEx(keyboard_hook_);
+                keyboard_hook_ = nullptr;
+            }
+            hook_installed_.store(false, std::memory_order_release);
+            if (local_suspend_ack_event_ != nullptr) {
+                ::SetEvent(local_suspend_ack_event_);
+            }
+            continue;
+        }
+
+        if (msg.message == kThreadMsgResumeLocalHook) {
+            local_hook_suspended = false;
+            ResetModifierTracking();
+            swallowed_key_down_.fill(false);
+            transient_nav_key_down_.fill(false);
+            if (keyboard_hook_ == nullptr) {
+                keyboard_hook_ = ::SetWindowsHookExW(
+                    WH_KEYBOARD_LL, &InputHookThread::LowLevelKeyboardProc, hinst, 0);
+                hook_installed_.store(keyboard_hook_ != nullptr, std::memory_order_release);
+            }
+            // Replay shortcut_table_ and OS hotkeys from shadow_shortcuts_.
+            std::vector<RegisteredShortcutRecord> shortcuts_copy;
+            {
+                std::lock_guard<std::mutex> lock(shadow_shortcuts_mutex_);
+                shortcuts_copy = shadow_shortcuts_;
+            }
+            for (const auto& rec : shortcuts_copy) {
+                const size_t idx = ComputeTableIndex(rec.chord.modifiers, rec.chord.vk_code);
+                shortcut_table_[idx].store(rec.action_id, std::memory_order_release);
+                if (rec.prefer_os_hotkey) {
+                    UINT win32_mods = MOD_NOREPEAT;
+                    if ((rec.chord.modifiers & kModWin) != 0) win32_mods |= MOD_WIN;
+                    if ((rec.chord.modifiers & kModCtrl) != 0) win32_mods |= MOD_CONTROL;
+                    if ((rec.chord.modifiers & kModAlt) != 0) win32_mods |= MOD_ALT;
+                    if ((rec.chord.modifiers & kModShift) != 0) win32_mods |= MOD_SHIFT;
+                    if (::RegisterHotKey(nullptr, static_cast<int>(rec.action_id), win32_mods, rec.chord.vk_code)) {
+                        registered_os_hotkey_ids.push_back(static_cast<int>(rec.action_id));
+                        shortcut_table_[idx].store(0, std::memory_order_release);
+                    }
+                }
+            }
+            continue;
         }
 
         if (msg.message == kThreadMsgVerifyAndResetHook) {
@@ -496,11 +913,16 @@ void InputHookThread::ThreadMain() {
             cached_fg_hwnd_ = nullptr;
             cached_fg_pid_ = 0;
 
+            if (local_hook_suspended) {
+                continue;
+            }
+
             if (keyboard_hook_ != nullptr) {
                 ::UnhookWindowsHookEx(keyboard_hook_);
                 keyboard_hook_ = nullptr;
             }
             UnhookMouseHookIfActive();
+            StopAltTabAliveGuardTimer();
 
             keyboard_hook_ = ::SetWindowsHookExW(
                 WH_KEYBOARD_LL, &InputHookThread::LowLevelKeyboardProc, hinst, 0);
@@ -523,6 +945,9 @@ void InputHookThread::ThreadMain() {
         }
 
         if (msg.message == kThreadMsgRegisterOsHotkey) {
+            if (local_hook_suspended) {
+                continue;
+            }
             const int id = static_cast<int>(msg.wParam);
             const uint8_t mods = static_cast<uint8_t>(LOWORD(msg.lParam));
             const uint8_t vk = static_cast<uint8_t>(HIWORD(msg.lParam));
@@ -538,6 +963,34 @@ void InputHookThread::ThreadMain() {
                 // Remove from WH_KEYBOARD_LL table if OS RegisterHotKey succeeded on first track
                 const size_t idx = ComputeTableIndex(mods, vk);
                 shortcut_table_[idx].store(0, std::memory_order_release);
+            }
+            continue;
+        }
+
+        if (msg.message == kThreadMsgStopAltTabGuardTimer) {
+            StopAltTabAliveGuardTimer();
+            continue;
+        }
+
+        if (msg.message == WM_TIMER &&
+            alt_tab_guard_timer_id_ != 0 &&
+            msg.wParam == alt_tab_guard_timer_id_) {
+            if (!alt_tab_session_active_.load(std::memory_order_acquire) ||
+                alt_tab_sticky_.load(std::memory_order_acquire)) {
+                StopAltTabAliveGuardTimer();
+            } else {
+                const bool alt_still_down =
+                    ((::GetAsyncKeyState(VK_LMENU) & 0x8000) != 0) ||
+                    ((::GetAsyncKeyState(VK_RMENU) & 0x8000) != 0) ||
+                    ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+                if (!alt_still_down) {
+                    lalt_down_.store(false, std::memory_order_relaxed);
+                    ralt_down_.store(false, std::memory_order_relaxed);
+                    StopAltTabAliveGuardTimer();
+                    if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+                        PostAltTabCommand(AltTabHookCommand::Commit);
+                    }
+                }
             }
             continue;
         }
@@ -563,6 +1016,7 @@ void InputHookThread::ThreadMain() {
     }
 
     UnhookMouseHookIfActive();
+    StopAltTabAliveGuardTimer();
     if (keyboard_hook_ != nullptr) {
         ::UnhookWindowsHookEx(keyboard_hook_);
         keyboard_hook_ = nullptr;
@@ -586,6 +1040,19 @@ void InputHookThread::UnhookMouseHookIfActive() noexcept {
     if (mouse_hook_ != nullptr) {
         ::UnhookWindowsHookEx(mouse_hook_);
         mouse_hook_ = nullptr;
+    }
+}
+
+void InputHookThread::EnsureAltTabAliveGuardTimer() noexcept {
+    if (alt_tab_guard_timer_id_ == 0) {
+        alt_tab_guard_timer_id_ = ::SetTimer(nullptr, 0, kAltTabAliveGuardIntervalMs, nullptr);
+    }
+}
+
+void InputHookThread::StopAltTabAliveGuardTimer() noexcept {
+    if (alt_tab_guard_timer_id_ != 0) {
+        ::KillTimer(nullptr, alt_tab_guard_timer_id_);
+        alt_tab_guard_timer_id_ = 0;
     }
 }
 
@@ -750,6 +1217,7 @@ LRESULT InputHookThread::HandleKeyboardHook(
     // 2. Single Win key state machine: NEVER swallow VK_LWIN or VK_RWIN
     if (vk == VK_LWIN || vk == VK_RWIN) {
         if (is_key_down && alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+            StopAltTabAliveGuardTimer();
             PostAltTabCommand(AltTabHookCommand::Cancel);
         }
         if (is_key_down) {
@@ -842,6 +1310,7 @@ LRESULT InputHookThread::HandleKeyboardHook(
             if (!still_alt_down &&
                 !alt_tab_sticky_.load(std::memory_order_acquire) &&
                 alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
+                StopAltTabAliveGuardTimer();
                 PostAltTabCommand(AltTabHookCommand::Commit);
             }
         }
@@ -962,6 +1431,7 @@ LRESULT InputHookThread::HandleKeyboardHook(
             const bool session_active = alt_tab_session_active_.load(std::memory_order_acquire);
             const bool sticky_active = alt_tab_sticky_.load(std::memory_order_acquire);
             if (session_active && !sticky_active && (active_mods & kModAlt) == 0) {
+                StopAltTabAliveGuardTimer();
                 if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
                     PostAltTabCommand(AltTabHookCommand::Commit);
                 }
@@ -978,6 +1448,7 @@ LRESULT InputHookThread::HandleKeyboardHook(
                 if (session_active) {
                     if (!alt_tab_ready || !host_responsive) {
                         alt_tab_sticky_.store(false, std::memory_order_release);
+                        StopAltTabAliveGuardTimer();
                         if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
                             PostAltTabCommand(AltTabHookCommand::Cancel);
                         }
@@ -993,6 +1464,7 @@ LRESULT InputHookThread::HandleKeyboardHook(
                     } else if (vk == VK_ESCAPE) {
                         alt_tab_sticky_.store(false, std::memory_order_release);
                         alt_tab_session_active_.store(false, std::memory_order_release);
+                        StopAltTabAliveGuardTimer();
                         swallowed_key_down_[vk] = true;
                         transient_nav_key_down_[vk] = false;
                         PostAltTabCommand(AltTabHookCommand::Cancel);
@@ -1000,6 +1472,7 @@ LRESULT InputHookThread::HandleKeyboardHook(
                     } else if (vk == VK_RETURN || vk == VK_SPACE) {
                         alt_tab_sticky_.store(false, std::memory_order_release);
                         alt_tab_session_active_.store(false, std::memory_order_release);
+                        StopAltTabAliveGuardTimer();
                         swallowed_key_down_[vk] = true;
                         transient_nav_key_down_[vk] = false;
                         PostAltTabCommand(AltTabHookCommand::Commit);
@@ -1027,6 +1500,7 @@ LRESULT InputHookThread::HandleKeyboardHook(
                         return 1;
                     } else {
                         alt_tab_sticky_.store(false, std::memory_order_release);
+                        StopAltTabAliveGuardTimer();
                         if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
                             PostAltTabCommand(AltTabHookCommand::Cancel);
                         }
@@ -1040,6 +1514,9 @@ LRESULT InputHookThread::HandleKeyboardHook(
                     const bool is_sticky = (active_mods & kModCtrl) != 0;
                     alt_tab_sticky_.store(is_sticky, std::memory_order_release);
                     alt_tab_session_active_.store(true, std::memory_order_release);
+                    if (!is_sticky) {
+                        EnsureAltTabAliveGuardTimer();
+                    }
                     // Inject unassigned mask key 0xE8 while Alt is held so releasing Alt
                     // never activates the foreground application's menu bar / ribbon KeyTips.
                     InjectDummyMaskKey();
@@ -1180,6 +1657,7 @@ void InputHookThread::ResetModifierTracking() noexcept {
     rshift_down_.store(false, std::memory_order_relaxed);
     win_cycle_state_.store(WinKeyCycleState::Idle, std::memory_order_release);
     alt_tab_sticky_.store(false, std::memory_order_release);
+    StopAltTabAliveGuardTimer();
     if (alt_tab_session_active_.exchange(false, std::memory_order_acq_rel)) {
         PostAltTabCommand(AltTabHookCommand::Cancel);
     }

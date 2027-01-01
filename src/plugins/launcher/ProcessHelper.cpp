@@ -84,13 +84,28 @@ void ProcessHelper::RunAsAdmin(const std::wstring& filePath) {
                 }
             }
 
-            SHELLEXECUTEINFOW sei = {sizeof(sei)};
-            sei.fMask = SEE_MASK_NOASYNC;
-            sei.lpVerb = L"runas";
-            sei.lpFile = filePath.c_str();
-            sei.lpDirectory = workDir.empty() ? nullptr : workDir.c_str();
-            sei.nShow = SW_SHOWNORMAL;
-            ::ShellExecuteExW(&sei);
+            uint32_t pid = 0;
+            DWORD err = ERROR_SUCCESS;
+            const auto status = os::ProcessLauncher::ExecuteDetachedShellExecute(
+                L"runas",
+                filePath.c_str(),
+                nullptr,
+                workDir.empty() ? nullptr : workDir.c_str(),
+                nullptr,
+                SEE_MASK_NOASYNC,
+                SW_SHOWNORMAL,
+                nullptr,
+                pid,
+                err);
+            if (status == os::DetachedLaunchStatus::TrampolineUnavailable) {
+                SHELLEXECUTEINFOW sei = {sizeof(sei)};
+                sei.fMask = SEE_MASK_NOASYNC;
+                sei.lpVerb = L"runas";
+                sei.lpFile = filePath.c_str();
+                sei.lpDirectory = workDir.empty() ? nullptr : workDir.c_str();
+                sei.nShow = SW_SHOWNORMAL;
+                ::ShellExecuteExW(&sei);
+            }
 
             if (SUCCEEDED(hr)) {
                 ::CoUninitialize();

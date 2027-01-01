@@ -6,6 +6,7 @@
 #include "os/system/FileSystemUtils.h"
 #include "os/system/GlobalMemoryGuard.h"
 #include "os/system/ProcessLauncher.h"
+#include "os/system/UiAccessClient.h"
 
 #include <appmodel.h>
 #include <propkey.h>
@@ -2337,7 +2338,9 @@ void WindowTracker::MinimizeAllWindows() {
         desktop_hwnd = ::FindWindowW(kDesktopWindowClass, nullptr);
     }
     if (desktop_hwnd != nullptr && ::IsWindow(desktop_hwnd)) {
-        ::SetForegroundWindow(desktop_hwnd);
+        if (!::SetForegroundWindow(desktop_hwnd)) {
+            (void)os::uiaccess::ActivateWindowViaHelper(desktop_hwnd);
+        }
     }
 
     for (const auto& entry : show_desktop_snapshot_) {
@@ -2345,7 +2348,7 @@ void WindowTracker::MinimizeAllWindows() {
             if (pre_minimize_cb_) {
                 pre_minimize_cb_(entry.hwnd);
             }
-            ::ShowWindowAsync(entry.hwnd, SW_SHOWMINNOACTIVE);
+            (void)os::uiaccess::ShowWindowWithFallback(entry.hwnd, SW_SHOWMINNOACTIVE, true);
         }
     }
 
@@ -2393,10 +2396,10 @@ void WindowTracker::RestoreSnapshotWindows() {
         if (!::IsWindow(it->hwnd) || it->hwnd == foreground_to_restore) {
             continue;
         }
-        ::ShowWindowAsync(it->hwnd, SW_SHOWNOACTIVATE);
+        (void)os::uiaccess::ShowWindowWithFallback(it->hwnd, SW_SHOWNOACTIVATE, true);
         if (anchor_non_topmost &&
             (::GetWindowLongPtrW(it->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-            (void)::SetWindowPos(
+            (void)os::uiaccess::SetWindowPosWithFallback(
                 it->hwnd,
                 foreground_to_restore,
                 0,
@@ -2442,10 +2445,10 @@ void WindowTracker::ToggleMinimizeOtherWindows() {
                  it != minimize_others_snapshot_.rend();
                  ++it) {
                 if (::IsWindow(it->hwnd) && it->hwnd != current_fg) {
-                    ::ShowWindowAsync(it->hwnd, SW_SHOWNOACTIVATE);
+                    (void)os::uiaccess::ShowWindowWithFallback(it->hwnd, SW_SHOWNOACTIVATE, true);
                     if (anchor_non_topmost &&
                         (::GetWindowLongPtrW(it->hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-                        (void)::SetWindowPos(
+                        (void)os::uiaccess::SetWindowPosWithFallback(
                             it->hwnd,
                             current_fg,
                             0,
@@ -2480,7 +2483,7 @@ void WindowTracker::ToggleMinimizeOtherWindows() {
         if (pre_minimize_cb_) {
             pre_minimize_cb_(hwnd);
         }
-        ::ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE);
+        (void)os::uiaccess::ShowWindowWithFallback(hwnd, SW_SHOWMINNOACTIVE, true);
     }
 
     RefreshAllWindows();

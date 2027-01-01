@@ -11,6 +11,7 @@
 #include "ui/Widget.h"
 #include "PinnedTrayStateStore.h"
 #include "TaskbarTooltipPopup.h"
+#include "TaskbarUiaProvider.h"
 #include "WindowTracker.h"
 
 namespace liteshell::modules::taskbar {
@@ -324,6 +325,9 @@ public:
     [[nodiscard]] RectI GetChevronScreenRect() const noexcept;
     [[nodiscard]] RectI GetSystemPillScreenRect() const noexcept;
     [[nodiscard]] RectI GetClockScreenRect() const noexcept;
+    void CollectUiaControls(
+        std::vector<TaskbarUiaControlInfo>& out,
+        uint32_t id_base) const;
 
     void RefreshStatusSnapshots();
     bool RefreshImeState(bool notify_width_change = true) noexcept;

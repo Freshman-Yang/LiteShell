@@ -2158,7 +2158,10 @@ void ShellInstaller::TerminateRunningLiteShellProcesses(bool include_other_watch
     }
 
     // 2. Send polite IPC --exit to Host.exe and wait up to 3000ms for graceful teardown
-    //    (releases Shell_TrayWnd, SetTaskmanWindow, SetShellWindow, WorkAreaManager & state files).
+    //    (releases Shell_TrayWnd, SetTaskmanWindow, SetShellWindow, WorkAreaManager & state files,
+    //     and lets LiteShell.UIAccess.exe unhook and exit cleanly).
+    constexpr wchar_t kUiAccessExe[] = L"LiteShell.UIAccess.exe";
+    constexpr wchar_t kWorkerExe[] = L"LiteShell.Worker.exe";
     auto host_pids = CollectSessionPidsByExeName(kHostExecutableName, self_session_id, self_pid);
     if (!host_pids.empty()) {
         (void)SendHostIpcCommand(L"LiteShell.Host.exe --exit");
@@ -2167,17 +2170,41 @@ void ShellInstaller::TerminateRunningLiteShellProcesses(bool include_other_watch
         while (::GetTickCount64() < wait_deadline) {
             host_pids =
                 CollectSessionPidsByExeName(kHostExecutableName, self_session_id, self_pid);
-            if (host_pids.empty()) {
+            const auto uiaccess_rem =
+                CollectSessionPidsByExeName(kUiAccessExe, self_session_id, self_pid);
+            if (host_pids.empty() && uiaccess_rem.empty()) {
                 break;
             }
             ::Sleep(80);
         }
     }
 
-    // 3. Force-kill any hung Host.exe or lingering Watchdog.exe in the current session
+    // 3. Force-kill any hung Host.exe, lingering UIAccess/Worker helper, or Watchdog.exe in the current session
     host_pids = CollectSessionPidsByExeName(kHostExecutableName, self_session_id, self_pid);
     for (DWORD hpid : host_pids) {
         ForceTerminateProcessByPid(hpid, static_cast<UINT>(HostExitCode::CleanExit));
+    }
+
+    auto uiaccess_pids = CollectSessionPidsByExeName(kUiAccessExe, self_session_id, self_pid);
+    for (DWORD upid : uiaccess_pids) {
+        ForceTerminateProcessByPid(upid, static_cast<UINT>(HostExitCode::CleanExit));
+    }
+
+    const auto worker_pids = CollectSessionPidsByExeName(kWorkerExe, self_session_id, self_pid);
+    for (DWORD wkpid : worker_pids) {
+        ForceTerminateProcessByPid(wkpid, static_cast<UINT>(HostExitCode::CleanExit));
+    }
+
+    // A Medium-IL caller cannot TerminateProcess a MediumPlus UIAccess helper (ERROR_ACCESS_DENIED);
+    // if any helper survived Step 3, wait briefly for its pipe-disconnect / 2s failsafe self-exit.
+    if (!uiaccess_pids.empty()) {
+        const uint64_t uiaccess_deadline = ::GetTickCount64() + 2200ULL;
+        while (::GetTickCount64() < uiaccess_deadline) {
+            if (CollectSessionPidsByExeName(kUiAccessExe, self_session_id, self_pid).empty()) {
+                break;
+            }
+            ::Sleep(80);
+        }
     }
 
     if (include_other_watchdogs) {
