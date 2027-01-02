@@ -12,6 +12,7 @@
 #include "ui/controls/InlineEditBox.h"
 #include "ui/controls/ItemCheckboxPainter.h"
 #include "ui/controls/MessageDialogWindow.h"
+#include "ui/controls/ToggleSwitchControl.h"
 #include "ui/SmoothScrollController.h"
 #include "ui/controls/ScrollBarControl.h"
 
@@ -377,7 +378,7 @@ public:
     void CommitActiveHoursPickerModal();
     void CommitColorPickerModal();
     void ClearAllRows() noexcept;
-    void ReleaseCornerSpriteCache() noexcept;
+    void ReleaseCenteredFormatCache() noexcept;
     [[nodiscard]] static constexpr RectF UnionRectF(const RectF& a, const RectF& b) noexcept {
         if (a.IsEmpty()) {
             return b;
@@ -855,11 +856,6 @@ private:
     bool nc_max_btn_pressed_ = false;
     bool accessibility_expanded_ = false;
     bool keyboard_expanded_ = false;
-    struct CornerDiskCacheEntry {
-        uint32_t r_px = 0;
-        uint32_t premul_bgra = 0;
-        Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
-    };
     void FillRoundedRectZeroCurve(
         const ui::PaintContext& ctx,
         const D2D1_RECT_F& rect_dip,
@@ -873,8 +869,6 @@ private:
         IDWriteTextFormat* centered_fmt = nullptr;
     };
     mutable std::array<CenteredFormatSlot, 3> centered_format_cache_{};
-    mutable ID2D1DeviceContext* corner_sprite_dc_ = nullptr;
-    mutable std::vector<CornerDiskCacheEntry> corner_sprite_cache_;
 };
 
 } // namespace liteshell::modules

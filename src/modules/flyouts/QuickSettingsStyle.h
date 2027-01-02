@@ -3,6 +3,8 @@
 #include "os/pch.h"
 #include "core/render/BrushAndFontCache.h"
 #include "ui/Widget.h"
+#include "ui/controls/ButtonControl.h"
+#include "ui/controls/ToggleSwitchControl.h"
 
 namespace liteshell::modules::qs_style {
 
@@ -23,16 +25,57 @@ inline constexpr float kHeaderRefreshBtnSizeDip = 32.0f;
 inline constexpr float kHeaderRefreshRightInsetDip = 12.0f;
 
 inline constexpr float kButtonRadiusDip = 6.0f;
-inline constexpr float kSwitchWidthDip = 40.0f;
-inline constexpr float kSwitchHeightDip = 20.0f;
-inline constexpr float kToggleHitPadDip = 6.0f;
+inline constexpr float kSwitchWidthDip = ui::kToggleSwitchWidthDip;
+inline constexpr float kSwitchHeightDip = ui::kToggleSwitchHeightDip;
+inline constexpr float kToggleHitPadDip = ui::kToggleSwitchHitPadDip;
 
 [[nodiscard]] constexpr RectF ExpandToggleHitRect(const RectF& rc) noexcept {
-    return RectF{
-        rc.left - kToggleHitPadDip,
-        rc.top - kToggleHitPadDip,
-        rc.right + kToggleHitPadDip,
-        rc.bottom + kToggleHitPadDip};
+    return ui::ExpandToggleSwitchHitRect(rc, kToggleHitPadDip);
+}
+
+[[nodiscard]] inline std::shared_ptr<ButtonControl> CreateSubViewIconButton(
+    FluentIconGlyph glyph,
+    float icon_size_dip,
+    std::function<void()> on_click,
+    std::wstring tooltip = {}) {
+    auto btn = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
+    btn->SetContentLayout(ButtonContentLayout::IconOnly);
+    btn->SetIconGlyph(glyph, icon_size_dip);
+    btn->SetCornerRadius(kButtonRadiusDip);
+    if (!tooltip.empty()) {
+        btn->SetTooltipText(std::move(tooltip));
+    }
+    btn->SetOnClick([cb = std::move(on_click)](ButtonControl*, const MouseEvent&) {
+        if (cb) {
+            cb();
+        }
+    });
+    return btn;
+}
+
+[[nodiscard]] inline std::shared_ptr<ButtonControl> CreateSubViewBackButton(
+    std::function<void()> on_back) {
+    return CreateSubViewIconButton(FluentIconGlyph::ArrowLeft, 15.0f, std::move(on_back));
+}
+
+[[nodiscard]] inline std::shared_ptr<ButtonControl> CreateSubViewRefreshButton(
+    std::wstring tooltip,
+    std::function<void()> on_refresh) {
+    return CreateSubViewIconButton(
+        FluentIconGlyph::Refresh, 14.0f, std::move(on_refresh), std::move(tooltip));
+}
+
+inline void PaintSubViewHeaderDivider(
+    ID2D1DeviceContext* dc,
+    ID2D1SolidColorBrush* divider_brush,
+    float width_dip,
+    uint32_t dpi,
+    float header_height_dip = kHeaderHeightDip) noexcept {
+    if (dc == nullptr || divider_brush == nullptr || width_dip <= 0.0f) {
+        return;
+    }
+    const float hdr_y = LayoutEngine::SnapDipToPixel(header_height_dip, dpi);
+    dc->DrawLine(D2D1::Point2F(0.0f, hdr_y), D2D1::Point2F(width_dip, hdr_y), divider_brush, 1.0f);
 }
 
 // Fill-first Bento card/tile surface (crisp porcelain in light mode, subtle graphite in dark mode)
@@ -182,9 +225,7 @@ inline void PaintRowAccentIndicator(
     return ColorRgba{0.0f, 0.0f, 0.0f, a * opacity};
 }
 
-// Unified zero-curve pill toggle switch matching SettingsRootWidget::PaintToggleSwitch:
-// track uses 9-slice FillRoundedRectZeroCurve and knob uses Segoe Fluent Icons CircleFill (0xEA3B)
-// so multi-switch views stay at 0 D2D curve primitives (immune to Qualcomm Adreno's ~20-curve VB cliff).
+// Unified zero-curve pill toggle switch (delegates to shared ui::DrawToggleSwitch in LiteUI)
 inline void DrawToggleSwitch(
     ID2D1DeviceContext* dc,
     BrushAndFontCache* brushes,
@@ -195,52 +236,22 @@ inline void DrawToggleSwitch(
     bool hovered,
     bool pressed,
     float opacity) noexcept {
-    if (dc == nullptr || brushes == nullptr || rc.IsEmpty()) {
-        return;
-    }
+    ui::ToggleSwitchPaintOptions opts{};
+    opts.is_on = is_on;
+    opts.is_enabled = is_enabled;
+    opts.is_dark = is_dark;
+    opts.is_hovered = hovered;
+    opts.is_pressed = pressed;
+    opts.opacity = opacity;
+    ui::DrawToggleSwitch(dc, brushes, rc, opts);
+}
 
-    const float eff_op = opacity * (is_enabled ? 1.0f : 0.42f);
-    const float h = rc.Height();
-    const float r = h * 0.5f;
-
-    float dpi_x = 96.0f;
-    float dpi_y = 96.0f;
-    dc->GetDpi(&dpi_x, &dpi_y);
-    const float scale = (dpi_x > 1.0f) ? (dpi_x / 96.0f) : 1.0f;
-
-    ColorRgba track_col{};
-    if (is_on) {
-        track_col = ResolveActiveFill(
-            brushes->GetBrushColor(ThemeBrushRole::Accent),
-            is_enabled && hovered,
-            is_enabled && pressed,
-            eff_op);
-    } else if (is_dark) {
-        const float a = (is_enabled && pressed) ? 0.26f : ((is_enabled && hovered) ? 0.22f : 0.16f);
-        track_col = ColorRgba{1.0f, 1.0f, 1.0f, a * eff_op};
-    } else {
-        const float a = (is_enabled && pressed) ? 0.26f : ((is_enabled && hovered) ? 0.20f : 0.15f);
-        track_col = ColorRgba{0.0f, 0.0f, 0.0f, a * eff_op};
-    }
-
-    brushes->FillRoundedRectZeroCurve(
-        dc,
-        scale,
-        D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom),
-        r,
-        track_col);
-
-    const RectF knob_rc = is_on
-        ? RectF{rc.right - h, rc.top, rc.right, rc.bottom}
-        : RectF{rc.left, rc.top, rc.left + h, rc.bottom};
-    const float knob_glyph_size = h * (is_on ? 0.575f : 0.525f);
-
-    const ColorRgba knob_col = is_on
-        ? brushes->GetBrushColor(ThemeBrushRole::AccentText).WithAlpha(eff_op)
-        : ColorRgba{1.0f, 1.0f, 1.0f, (is_dark ? 0.92f : 0.98f) * eff_op};
-    if (auto* knob_b = brushes->GetOrCreateSolidBrush(knob_col)) {
-        brushes->DrawIconGlyph(dc, FluentIconGlyph::CircleFill, knob_rc, knob_b, knob_glyph_size);
-    }
+inline void DrawToggleSwitchFocusRing(
+    ID2D1DeviceContext* dc,
+    BrushAndFontCache* brushes,
+    const RectF& sw_rc,
+    float opacity = 1.0f) noexcept {
+    ui::DrawToggleSwitchFocusRing(dc, brushes, sw_rc, opacity);
 }
 
 inline void DrawKeyboardFocusRing(
@@ -249,21 +260,7 @@ inline void DrawKeyboardFocusRing(
     const RectF& rc,
     float radius_dip,
     float opacity = 1.0f) noexcept {
-    if (dc == nullptr || brushes == nullptr || rc.IsEmpty() || opacity <= 0.01f) {
-        return;
-    }
-    const RectF r = rc.Inflate(-0.75f, -0.75f);
-    if (r.IsEmpty()) {
-        return;
-    }
-    const ColorRgba col = brushes->GetBrushColor(ThemeBrushRole::BorderFocus).WithAlpha(opacity);
-    if (auto* focus_b = brushes->GetOrCreateSolidBrush(col)) {
-        const float rad = (std::max)(1.0f, radius_dip);
-        dc->DrawRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), rad, rad),
-            focus_b,
-            1.5f);
-    }
+    ui::DrawKeyboardFocusRing(dc, brushes, rc, radius_dip, opacity);
 }
 
 } // namespace liteshell::modules::qs_style

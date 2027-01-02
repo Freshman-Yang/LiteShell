@@ -319,29 +319,22 @@ private:
 CastSubView::CastSubView() {
     SetFocusable(true);
 
-    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
-    back_btn_->SetCornerRadius(6.0f);
-    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    back_btn_ = qs_style::CreateSubViewBackButton([this]() {
         CancelPinInput(false);
         if (on_back_requested_) {
             on_back_requested_();
         }
     });
 
-    refresh_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    refresh_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    refresh_btn_->SetIconGlyph(FluentIconGlyph::Refresh, 14.0f);
-    refresh_btn_->SetCornerRadius(6.0f);
-    refresh_btn_->SetTooltipText(TrZhEnC(L"刷新可用显示器", L"Refresh available displays"));
-    refresh_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
-        if (ctx_.castService != nullptr) {
-            ctx_.castService->RefreshActiveSessionsAsync();
-            ctx_.castService->StopDiscovery();
-            ctx_.castService->StartDiscovery();
-        }
-    });
+    refresh_btn_ = qs_style::CreateSubViewRefreshButton(
+        TrZhEnC(L"刷新可用显示器", L"Refresh available displays"),
+        [this]() {
+            if (ctx_.castService != nullptr) {
+                ctx_.castService->RefreshActiveSessionsAsync();
+                ctx_.castService->StopDiscovery();
+                ctx_.castService->StartDiscovery();
+            }
+        });
 
     body_viewport_ = std::make_shared<BodyViewportWidget>(this);
 
@@ -1043,8 +1036,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                     qs_style::DrawToggleSwitch(
                         ctx.dc, ctx.brushes, sw_rc, snapshot_.uibc_enabled, true, is_dark_theme, uibc_hovered_, uibc_pressed_, op);
                     if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::UibcRow) {
-                        qs_style::DrawKeyboardFocusRing(
-                            ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+                        qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, sw_rc, op);
                     }
                 }
             }

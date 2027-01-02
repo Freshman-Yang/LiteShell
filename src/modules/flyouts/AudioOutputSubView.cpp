@@ -239,24 +239,17 @@ private:
 AudioOutputSubView::AudioOutputSubView() {
     SetFocusable(true);
 
-    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
-    back_btn_->SetCornerRadius(qs_style::kButtonRadiusDip);
-    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    back_btn_ = qs_style::CreateSubViewBackButton([this]() {
         if (on_back_requested_) {
             on_back_requested_();
         }
     });
 
-    refresh_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    refresh_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    refresh_btn_->SetIconGlyph(FluentIconGlyph::Refresh, 14.0f);
-    refresh_btn_->SetCornerRadius(qs_style::kButtonRadiusDip);
-    refresh_btn_->SetTooltipText(TrZhEnC(L"刷新", L"Refresh"));
-    refresh_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
-        RefreshAllFromService();
-    });
+    refresh_btn_ = qs_style::CreateSubViewRefreshButton(
+        TrZhEnC(L"刷新", L"Refresh"),
+        [this]() {
+            RefreshAllFromService();
+        });
 
     scroll_viewport_ = std::make_shared<ContentViewport>(this);
 

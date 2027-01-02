@@ -216,7 +216,7 @@ void SettingsDialogWindow::SettingsRootWidget::CommitColorPickerModal() {
 
 void SettingsDialogWindow::SettingsRootWidget::ClearAllRows() noexcept {
     ReleaseColorPickerGradientCaches();
-    ReleaseCornerSpriteCache();
+    ReleaseCenteredFormatCache();
     rows_.clear();
     rows_.shrink_to_fit();
     updates_section_row_index_.reset();
@@ -244,10 +244,7 @@ void SettingsDialogWindow::SettingsRootWidget::ClearAllRows() noexcept {
     }
 }
 
-void SettingsDialogWindow::SettingsRootWidget::ReleaseCornerSpriteCache() noexcept {
-    corner_sprite_cache_.clear();
-    corner_sprite_cache_.shrink_to_fit();
-    corner_sprite_dc_ = nullptr;
+void SettingsDialogWindow::SettingsRootWidget::ReleaseCenteredFormatCache() noexcept {
     centered_format_cache_.fill({});
 }
 
@@ -3644,67 +3641,19 @@ void SettingsDialogWindow::SettingsRootWidget::PaintToggleSwitch(
     bool is_dark,
     bool flat_rect,
     bool is_enabled) const {
-    // Track uses zero-curve 9-slice rounded fill (0 D2D curve primitives -> immune to Adreno
-    // ~20-curve dynamic VB cliff); circular thumb uses Segoe Fluent Icons CircleFill (0xEA3B).
-    const D2D1_RECT_F track_rc = D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom);
-    const float track_r = rc.Height() * 0.5f;
-
-    if (!is_enabled) {
-        const ColorRgba track_fill = is_dark
-            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.055f}
-            : ColorRgba{0.0f, 0.0f, 0.0f, 0.045f};
-        if (flat_rect) {
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(track_fill)) {
-                ctx.dc->FillRectangle(track_rc, br);
-            }
-        } else {
-            FillRoundedRectZeroCurve(ctx, track_rc, track_r, track_fill);
-        }
-        const ColorRgba knob_col = is_dark
-            ? ColorRgba{1.0f, 1.0f, 1.0f, 0.28f}
-            : ColorRgba{0.0f, 0.0f, 0.0f, 0.24f};
-        const RectF krc = is_on
-            ? RectF{rc.right - 20.0f, rc.top, rc.right, rc.bottom}
-            : RectF{rc.left, rc.top, rc.left + 20.0f, rc.bottom};
-        if (auto* kbr = ctx.brushes->GetOrCreateSolidBrush(knob_col)) {
-            ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, krc, kbr, 10.5f);
-        }
+    if (!ctx.IsValid()) {
         return;
     }
-
-    if (is_on) {
-        ColorRgba fill = ctx.brushes->GetBrushColor(
-            is_hovered ? core::ThemeBrushRole::AccentLight : core::ThemeBrushRole::Accent);
-        if (flat_rect) {
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(fill)) {
-                ctx.dc->FillRectangle(track_rc, br);
-            }
-        } else {
-            FillRoundedRectZeroCurve(ctx, track_rc, track_r, fill);
-        }
-        const RectF krc{rc.right - 20.0f, rc.top, rc.right, rc.bottom};
-        if (auto* kbr = ctx.brushes->GetBrush(core::ThemeBrushRole::AccentText)) {
-            ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, krc, kbr, 11.5f);
-        }
-    } else {
-        const ColorRgba track_fill = is_dark
-            ? ColorRgba{1.0f, 1.0f, 1.0f, is_hovered ? 0.17f : 0.12f}
-            : ColorRgba{0.0f, 0.0f, 0.0f, is_hovered ? 0.145f : 0.10f};
-        if (flat_rect) {
-            if (auto* br = ctx.brushes->GetOrCreateSolidBrush(track_fill)) {
-                ctx.dc->FillRectangle(track_rc, br);
-            }
-        } else {
-            FillRoundedRectZeroCurve(ctx, track_rc, track_r, track_fill);
-        }
-        const ColorRgba knob_col = is_dark
-            ? ColorRgba{1.0f, 1.0f, 1.0f, is_hovered ? 0.92f : 0.80f}
-            : ColorRgba{1.0f, 1.0f, 1.0f, 0.98f};
-        const RectF krc{rc.left, rc.top, rc.left + 20.0f, rc.bottom};
-        if (auto* kbr = ctx.brushes->GetOrCreateSolidBrush(knob_col)) {
-            ctx.brushes->DrawIconGlyph(ctx.dc, core::FluentIconGlyph::CircleFill, krc, kbr, 10.5f);
-        }
-    }
+    ui::ToggleSwitchPaintOptions opts{};
+    opts.is_on = is_on;
+    opts.is_enabled = is_enabled;
+    opts.is_dark = is_dark;
+    opts.is_hovered = is_hovered;
+    opts.is_pressed = false;
+    opts.opacity = ctx.accumulated_opacity;
+    opts.scale_factor = ctx.scale_factor;
+    opts.flat_rect = flat_rect;
+    ui::DrawToggleSwitch(ctx.dc, ctx.brushes, rc, opts);
 }
 
 void SettingsDialogWindow::SettingsRootWidget::PaintInlineButton(
@@ -7371,156 +7320,10 @@ void SettingsDialogWindow::SettingsRootWidget::FillRoundedRectZeroCurve(
     const D2D1_RECT_F& rect_dip,
     float radius_dip,
     ColorRgba color) const noexcept {
-    if (!ctx.IsValid() || color.a <= 0.002f ||
-        rect_dip.right <= rect_dip.left || rect_dip.bottom <= rect_dip.top) {
+    if (!ctx.IsValid()) {
         return;
     }
-    const float scale = (std::max)(0.5f, ctx.scale_factor);
-    D2D1_MATRIX_3X2_F tf{};
-    ctx.dc->GetTransform(&tf);
-    const int px_l = static_cast<int>(std::lround((rect_dip.left + tf.dx) * scale));
-    const int px_t = static_cast<int>(std::lround((rect_dip.top + tf.dy) * scale));
-    const int px_r = static_cast<int>(std::lround((rect_dip.right + tf.dx) * scale));
-    const int px_b = static_cast<int>(std::lround((rect_dip.bottom + tf.dy) * scale));
-    const int px_w = px_r - px_l;
-    const int px_h = px_b - px_t;
-    if (px_w <= 0 || px_h <= 0) {
-        return;
-    }
-
-    const float inv_s = 1.0f / scale;
-    const float x0 = static_cast<float>(px_l) * inv_s - tf.dx;
-    const float y0 = static_cast<float>(px_t) * inv_s - tf.dy;
-    const float x1 = static_cast<float>(px_r) * inv_s - tf.dx;
-    const float y1 = static_cast<float>(px_b) * inv_s - tf.dy;
-
-    const int max_r_px = (std::min)(px_w, px_h) / 2;
-    const int r_px = std::clamp(static_cast<int>(std::lround(radius_dip * scale)), 0, max_r_px);
-    if (r_px <= 0) {
-        if (auto* br = ctx.brushes->GetOrCreateSolidBrush(color)) {
-            const auto prev_aa = ctx.dc->GetAntialiasMode();
-            ctx.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            ctx.dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br);
-            ctx.dc->SetAntialiasMode(prev_aa);
-        }
-        return;
-    }
-
-    if (corner_sprite_dc_ != ctx.dc) {
-        corner_sprite_cache_.clear();
-        corner_sprite_dc_ = ctx.dc;
-    }
-
-    const float cr = std::clamp(color.r, 0.0f, 1.0f);
-    const float cg = std::clamp(color.g, 0.0f, 1.0f);
-    const float cb = std::clamp(color.b, 0.0f, 1.0f);
-    const float ca = std::clamp(color.a, 0.0f, 1.0f);
-    const uint32_t ab = static_cast<uint32_t>(std::lround(ca * 255.0f));
-    const uint32_t rb = static_cast<uint32_t>(std::lround(cr * ca * 255.0f));
-    const uint32_t gb = static_cast<uint32_t>(std::lround(cg * ca * 255.0f));
-    const uint32_t bb = static_cast<uint32_t>(std::lround(cb * ca * 255.0f));
-    const uint32_t premul_key = (ab << 24) | (rb << 16) | (gb << 8) | bb;
-
-    ID2D1Bitmap1* bmp = nullptr;
-    for (const auto& e : corner_sprite_cache_) {
-        if (e.r_px == static_cast<uint32_t>(r_px) && e.premul_bgra == premul_key) {
-            bmp = e.bitmap.Get();
-            break;
-        }
-    }
-    if (bmp == nullptr) {
-        const int dim = r_px * 2;
-        std::vector<uint32_t> pixels(static_cast<size_t>(dim) * static_cast<size_t>(dim), 0u);
-        const float rf = static_cast<float>(r_px);
-        const float r2 = rf * rf;
-        for (int py = 0; py < dim; ++py) {
-            for (int px = 0; px < dim; ++px) {
-                int hits = 0;
-                for (int sy = 0; sy < 4; ++sy) {
-                    const float dy =
-                        (static_cast<float>(py) + (static_cast<float>(sy) + 0.5f) * 0.25f) - rf;
-                    for (int sx = 0; sx < 4; ++sx) {
-                        const float dx =
-                            (static_cast<float>(px) + (static_cast<float>(sx) + 0.5f) * 0.25f) - rf;
-                        if (dx * dx + dy * dy <= r2) {
-                            ++hits;
-                        }
-                    }
-                }
-                if (hits > 0) {
-                    const float cov = static_cast<float>(hits) * (1.0f / 16.0f);
-                    const float a = std::clamp(ca * cov, 0.0f, 1.0f);
-                    const uint32_t pab = static_cast<uint32_t>(std::lround(a * 255.0f));
-                    const uint32_t prb = static_cast<uint32_t>(std::lround(cr * a * 255.0f));
-                    const uint32_t pgb = static_cast<uint32_t>(std::lround(cg * a * 255.0f));
-                    const uint32_t pbb = static_cast<uint32_t>(std::lround(cb * a * 255.0f));
-                    pixels[static_cast<size_t>(py) * static_cast<size_t>(dim) +
-                           static_cast<size_t>(px)] =
-                        (pab << 24) | (prb << 16) | (pgb << 8) | pbb;
-                }
-            }
-        }
-
-        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
-            D2D1_BITMAP_OPTIONS_NONE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f,
-            96.0f);
-        Microsoft::WRL::ComPtr<ID2D1Bitmap1> created;
-        if (SUCCEEDED(ctx.dc->CreateBitmap(
-                D2D1::SizeU(static_cast<UINT32>(dim), static_cast<UINT32>(dim)),
-                pixels.data(),
-                static_cast<UINT32>(dim * 4),
-                &props,
-                &created)) &&
-            created != nullptr) {
-            if (corner_sprite_cache_.size() >= 32u) {
-                corner_sprite_cache_.erase(corner_sprite_cache_.begin());
-            }
-            bmp = created.Get();
-            corner_sprite_cache_.push_back(
-                CornerDiskCacheEntry{static_cast<uint32_t>(r_px), premul_key, std::move(created)});
-        }
-    }
-
-    if (bmp == nullptr) {
-        if (auto* br = ctx.brushes->GetOrCreateSolidBrush(color)) {
-            ctx.dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), br);
-        }
-        return;
-    }
-
-    const float r_dip = static_cast<float>(r_px) * inv_s;
-    const float r_src = static_cast<float>(r_px);
-    const float d_src = static_cast<float>(r_px * 2);
-
-    const D2D1_RECT_F s_tl = D2D1::RectF(0.0f, 0.0f, r_src, r_src);
-    const D2D1_RECT_F s_tr = D2D1::RectF(r_src, 0.0f, d_src, r_src);
-    const D2D1_RECT_F s_bl = D2D1::RectF(0.0f, r_src, r_src, d_src);
-    const D2D1_RECT_F s_br = D2D1::RectF(r_src, r_src, d_src, d_src);
-
-    const D2D1_RECT_F d_tl = D2D1::RectF(x0, y0, x0 + r_dip, y0 + r_dip);
-    const D2D1_RECT_F d_tr = D2D1::RectF(x1 - r_dip, y0, x1, y0 + r_dip);
-    const D2D1_RECT_F d_bl = D2D1::RectF(x0, y1 - r_dip, x0 + r_dip, y1);
-    const D2D1_RECT_F d_br = D2D1::RectF(x1 - r_dip, y1 - r_dip, x1, y1);
-
-    ctx.dc->DrawBitmap(bmp, &d_tl, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_tl);
-    ctx.dc->DrawBitmap(bmp, &d_tr, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_tr);
-    ctx.dc->DrawBitmap(bmp, &d_bl, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_bl);
-    ctx.dc->DrawBitmap(bmp, &d_br, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &s_br);
-
-    if (auto* br = ctx.brushes->GetOrCreateSolidBrush(color)) {
-        const auto prev_aa = ctx.dc->GetAntialiasMode();
-        ctx.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-        if (px_w > r_px * 2) {
-            ctx.dc->FillRectangle(D2D1::RectF(x0 + r_dip, y0, x1 - r_dip, y0 + r_dip), br);
-            ctx.dc->FillRectangle(D2D1::RectF(x0 + r_dip, y1 - r_dip, x1 - r_dip, y1), br);
-        }
-        if (px_h > r_px * 2) {
-            ctx.dc->FillRectangle(D2D1::RectF(x0, y0 + r_dip, x1, y1 - r_dip), br);
-        }
-        ctx.dc->SetAntialiasMode(prev_aa);
-    }
+    ctx.brushes->FillRoundedRectZeroCurve(ctx.dc, ctx.scale_factor, rect_dip, radius_dip, color);
 }
 
 } // namespace liteshell::modules

@@ -69,11 +69,7 @@ constexpr uint64_t kCopiedFeedbackDurationMs = 1500ull;
 WifiSubView::WifiSubView() {
     SetFocusable(true);
 
-    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
-    back_btn_->SetCornerRadius(6.0f);
-    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    back_btn_ = qs_style::CreateSubViewBackButton([this]() {
         if (view_mode_ != ViewMode::NetworkList) {
             SwitchViewMode(ViewMode::NetworkList, true);
             return;
@@ -83,21 +79,18 @@ WifiSubView::WifiSubView() {
         }
     });
 
-    refresh_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    refresh_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    refresh_btn_->SetIconGlyph(FluentIconGlyph::Refresh, 14.0f);
-    refresh_btn_->SetCornerRadius(6.0f);
-    refresh_btn_->SetTooltipText(TrZhEnC(L"刷新可用网络", L"Refresh available networks"));
-    refresh_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
-        if (ctx_.radioService == nullptr) {
-            return;
-        }
-        if (view_mode_ == ViewMode::ConnectionDetails) {
-            ctx_.radioService->RefreshConnectionDetailsAsync();
-        } else if (view_mode_ == ViewMode::NetworkList) {
-            ctx_.radioService->ScanWifiNetworksAsync();
-        }
-    });
+    refresh_btn_ = qs_style::CreateSubViewRefreshButton(
+        TrZhEnC(L"刷新可用网络", L"Refresh available networks"),
+        [this]() {
+            if (ctx_.radioService == nullptr) {
+                return;
+            }
+            if (view_mode_ == ViewMode::ConnectionDetails) {
+                ctx_.radioService->RefreshConnectionDetailsAsync();
+            } else if (view_mode_ == ViewMode::NetworkList) {
+                ctx_.radioService->ScanWifiNetworksAsync();
+            }
+        });
 
     secondary_edit_ = std::make_shared<InlineEditBox>(
         L"",
@@ -2064,8 +2057,7 @@ void WifiSubView::OnPaint(const PaintContext& ctx) {
             ctx.dc, ctx.brushes, sw_rc, snapshot_.wlan_enabled, snapshot_.wlan_supported,
             is_dark_theme, switch_hovered_, switch_pressed_, op);
         if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::HeaderToggle && snapshot_.wlan_supported) {
-            qs_style::DrawKeyboardFocusRing(
-                ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+            qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, sw_rc, op);
         }
     }
 
@@ -2900,8 +2892,7 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
                     ctx.dc, ctx.brushes, sw_rc, d.is_metered, true,
                     is_dark_theme, detail_metered_hovered_, detail_metered_pressed_, op);
                 if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::DetailMetered) {
-                    qs_style::DrawKeyboardFocusRing(
-                        ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+                    qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, sw_rc, op);
                 }
             }
         }

@@ -1845,6 +1845,15 @@ void WidgetHost::NotifyWidgetDetaching(Widget* widget) noexcept {
 
 void WidgetHost::UpdateHoveredWidget(Widget* new_hovered, const MouseEvent& base_event) {
     if (hovered_widget_ == new_hovered) {
+        if (hovered_widget_ != nullptr &&
+            hovered_widget_->GetHost() == this &&
+            hovered_widget_->IsEffectivelyEnabled() &&
+            !hovered_widget_->IsHovered()) {
+            hovered_widget_->ModifyStateFlags(WidgetStateFlags::Hovered, WidgetStateFlags::None);
+            MouseEvent enter_ev = base_event;
+            enter_ev.local_pos_dip = hovered_widget_->WindowToLocal(base_event.window_pos_dip);
+            hovered_widget_->OnMouseEnter(enter_ev);
+        }
         return;
     }
 

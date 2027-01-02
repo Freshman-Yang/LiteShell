@@ -18,6 +18,8 @@ add_library(LiteShell.LiteUI STATIC
     controls/SplitTileControl.cpp
     controls/SliderControl.h
     controls/SliderControl.cpp
+    controls/ToggleSwitchControl.h
+    controls/ToggleSwitchControl.cpp
     controls/InlineEditBox.h
     controls/InlineEditBox.cpp
     controls/ScrollBarControl.h

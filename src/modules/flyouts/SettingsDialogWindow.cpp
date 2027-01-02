@@ -2027,7 +2027,7 @@ void SettingsDialogWindow::OnDeviceLostRecovered() {
         return;
     }
     if (root_widget_) {
-        root_widget_->ReleaseCornerSpriteCache();
+        root_widget_->ReleaseCenteredFormatCache();
     }
     ReleaseAboutWallpaperPreview(false);
     ReleasePersonalizationWallpaperPreviews(false);

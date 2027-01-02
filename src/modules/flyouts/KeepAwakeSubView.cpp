@@ -26,11 +26,7 @@ constexpr std::array<KeepAwakeModeSpec, 4> kKeepAwakeModes = {{
 KeepAwakeSubView::KeepAwakeSubView() {
     SetFocusable(true);
 
-    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
-    back_btn_->SetCornerRadius(qs_style::kButtonRadiusDip);
-    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    back_btn_ = qs_style::CreateSubViewBackButton([this]() {
         if (on_back_requested_) {
             on_back_requested_();
         }
@@ -299,14 +295,10 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
     qs_style::DrawToggleSwitch(
         ctx.dc, ctx.brushes, header_sw_rc, snapshot_.IsActive(), true, is_dark_theme, header_sw_hov, header_sw_prs, op);
     if (IsKbFocusRingVisible() && kb_focus_zone_ == HitZone::HeaderToggleSwitch) {
-        qs_style::DrawKeyboardFocusRing(
-            ctx.dc, ctx.brushes, header_sw_rc.Inflate(3.0f, 3.0f), header_sw_rc.Height() * 0.5f + 3.0f, op);
+        qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, header_sw_rc, op);
     }
 
-    if (divider_brush != nullptr) {
-        const float hdr_y = LayoutEngine::SnapDipToPixel(kHeaderHeightDip, ctx.dpi);
-        ctx.dc->DrawLine(D2D1::Point2F(0.0f, hdr_y), D2D1::Point2F(local.right, hdr_y), divider_brush, 1.0f);
-    }
+    qs_style::PaintSubViewHeaderDivider(ctx.dc, divider_brush, local.right, ctx.dpi, kHeaderHeightDip);
 
     // ------------------------------------------------------------------------
     // Body Viewport (clipped cleanly for overflow resilience; zero PushLayer)
@@ -443,8 +435,7 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
         qs_style::DrawToggleSwitch(
             ctx.dc, ctx.brushes, sw_rc, snapshot_.keep_screen_on, true, is_dark_theme, sw_hov, sw_prs, op);
         if (IsKbFocusRingVisible() && kb_focus_zone_ == HitZone::KeepScreenOnSwitch) {
-            qs_style::DrawKeyboardFocusRing(
-                ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+            qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, sw_rc, op);
         }
 
         const float text_x = icon_rc.right + 8.0f;

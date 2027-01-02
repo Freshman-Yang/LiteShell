@@ -452,22 +452,12 @@ void SliderControl::OnPaint(const PaintContext& ctx) {
 
         // 6. Keyboard focus ring (only when focused via keyboard navigation)
         if (IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard()) {
-            ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
-            focus_col.a *= (0.90f * op);
-            if (auto* fb = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
-                const float focus_r = (std::max)(0.0f, radius - 0.75f);
-                ctx.dc->DrawRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(
-                            track_rc.left + 0.75f,
-                            track_rc.top + 0.75f,
-                            track_rc.right - 0.75f,
-                            track_rc.bottom - 0.75f),
-                        focus_r,
-                        focus_r),
-                    fb,
-                    1.5f);
-            }
+            DrawKeyboardFocusRing(
+                ctx.dc,
+                ctx.brushes,
+                track_rc,
+                (std::max)(1.0f, radius - 0.75f),
+                0.90f * op);
         }
         return;
     }

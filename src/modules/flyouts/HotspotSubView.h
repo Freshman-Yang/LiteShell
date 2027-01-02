@@ -8,6 +8,7 @@
 #include "ui/controls/ButtonControl.h"
 #include "ui/controls/InlineEditBox.h"
 #include "ui/controls/ScrollBarControl.h"
+#include "ui/controls/ToggleSwitchControl.h"
 
 namespace liteshell::modules {
 
@@ -49,17 +50,10 @@ public:
     SizeF Measure(const SizeF& available_size_dip) override;
     void Arrange(const RectF& final_rect_dip) override;
     void OnPaint(const PaintContext& ctx) override;
-    [[nodiscard]] CursorType GetCursorAt(PointF local_pos_dip) const noexcept override;
     [[nodiscard]] std::wstring GetTooltipTextAt(PointF local_pos_dip) const override;
-    void OnMouseMove(MouseEvent& event) override;
-    void OnMouseLeave(MouseEvent& event) override;
-    void OnMouseDown(MouseEvent& event) override;
-    void OnMouseUp(MouseEvent& event) override;
-    void OnMouseCaptureLost() override;
     void OnMouseWheel(MouseEvent& event) override;
     void OnKeyDown(KeyEvent& event) override;
     void OnFocusGained() override;
-    void OnFocusLost() override;
 
 private:
     class BodyViewportWidget;
@@ -84,7 +78,6 @@ private:
     void SubmitEditSave();
     void ArrangeBodyControls();
     void ScrollBodyWidgetIntoView(Widget* w);
-    [[nodiscard]] bool IsKbFocusRingVisible() const noexcept;
     void PaintBodyContent(const PaintContext& ctx);
 
     ShellHostContext ctx_{};
@@ -92,12 +85,11 @@ private:
 
     bool is_editing_ = false;
     bool show_password_ = false;
+    bool restore_toggle_kb_focus_after_busy_ = false;
     HotspotBand editing_band_ = HotspotBand::Auto;
     std::vector<HotspotBand> active_band_options_;
     std::wstring validation_error_;
 
-    bool switch_hovered_ = false;
-    bool switch_pressed_ = false;
     float scroll_offset_y_ = 0.0f;
     ui::InlineVerticalScrollbar scrollbar_;
     ui::SmoothScrollController smooth_scroll_;
@@ -105,6 +97,7 @@ private:
 
     std::shared_ptr<ButtonControl> back_btn_;
     std::shared_ptr<ButtonControl> refresh_btn_;
+    std::shared_ptr<ToggleSwitchControl> toggle_switch_;
     std::shared_ptr<BodyViewportWidget> body_viewport_;
 
     // Child controls inside body_viewport_ (clipped to scrollable body area)

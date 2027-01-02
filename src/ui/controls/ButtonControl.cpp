@@ -263,20 +263,12 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
     const bool show_keyboard_focus =
         is_focused && (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
     if (show_keyboard_focus) {
-        ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus);
-        focus_col.a *= (0.90f * ctx.accumulated_opacity);
-        if (auto* focus_brush = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
-            const float focus_r = (std::max)(0.0f, rrect.radiusX - 0.75f);
-            const D2D1_ROUNDED_RECT focus_rr = D2D1::RoundedRect(
-                D2D1::RectF(
-                    rrect.rect.left + 0.75f,
-                    rrect.rect.top + 0.75f,
-                    rrect.rect.right - 0.75f,
-                    rrect.rect.bottom - 0.75f),
-                focus_r,
-                focus_r);
-            ctx.dc->DrawRoundedRectangle(focus_rr, focus_brush, 1.5f);
-        }
+        DrawKeyboardFocusRing(
+            ctx.dc,
+            ctx.brushes,
+            RectF{rrect.rect.left, rrect.rect.top, rrect.rect.right, rrect.rect.bottom},
+            (std::max)(1.0f, rrect.radiusX - 0.75f),
+            0.90f * ctx.accumulated_opacity);
     }
 
     // 2. Icon & Text Content

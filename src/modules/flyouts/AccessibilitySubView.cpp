@@ -80,11 +80,7 @@ AccessibilitySubView::AccessibilitySubView()
     : alive_token_(std::make_shared<std::atomic<bool>>(true)) {
     SetFocusable(true);
 
-    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
-    back_btn_->SetCornerRadius(6.0f);
-    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    back_btn_ = qs_style::CreateSubViewBackButton([this]() {
         if (on_back_requested_) {
             on_back_requested_();
         }
@@ -381,10 +377,7 @@ void AccessibilitySubView::OnPaint(const PaintContext& ctx) {
     }
 
     // 1px Header Divider
-    if (divider_brush != nullptr) {
-        const float hdr_y = LayoutEngine::SnapDipToPixel(kHeaderHeightDip, ctx.dpi);
-        ctx.dc->DrawLine(D2D1::Point2F(0.0f, hdr_y), D2D1::Point2F(local.right, hdr_y), divider_brush, 1.0f);
-    }
+    qs_style::PaintSubViewHeaderDivider(ctx.dc, divider_brush, local.right, ctx.dpi, kHeaderHeightDip);
 
     // 2. Scrollable Switch List
     const RectF vp = GetListViewportRectLocal();
@@ -414,8 +407,7 @@ void AccessibilitySubView::OnPaint(const PaintContext& ctx) {
         qs_style::DrawToggleSwitch(
             ctx.dc, ctx.brushes, sw_rc, is_on, true, is_dark_theme, is_hovered, is_pressed, op);
         if (IsKbFocusRingVisible() && kb_focus_index_ == i) {
-            qs_style::DrawKeyboardFocusRing(
-                ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+            qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, sw_rc, op);
         }
 
         // Feature Label

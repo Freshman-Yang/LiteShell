@@ -29,11 +29,7 @@ constexpr float kWheelItemHeightDip = 28.0f;
 NightLightSubView::NightLightSubView() {
     SetFocusable(true);
 
-    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
-    back_btn_->SetCornerRadius(qs_style::kButtonRadiusDip);
-    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    back_btn_ = qs_style::CreateSubViewBackButton([this]() {
         if (on_back_requested_) {
             on_back_requested_();
         }
@@ -485,14 +481,10 @@ void NightLightSubView::OnPaint(const PaintContext& ctx) {
     qs_style::DrawToggleSwitch(
         ctx.dc, ctx.brushes, header_sw_rc, snapshot_.enabled, true, is_dark_theme, header_sw_hov, header_sw_prs, op);
     if (!picker_open_ && IsKbFocusRingVisible() && kb_focus_zone_ == HitZone::HeaderToggleSwitch) {
-        qs_style::DrawKeyboardFocusRing(
-            ctx.dc, ctx.brushes, header_sw_rc.Inflate(3.0f, 3.0f), header_sw_rc.Height() * 0.5f + 3.0f, op);
+        qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, header_sw_rc, op);
     }
 
-    if (divider_brush != nullptr) {
-        const float hdr_y = LayoutEngine::SnapDipToPixel(kHeaderHeightDip, ctx.dpi);
-        ctx.dc->DrawLine(D2D1::Point2F(0.0f, hdr_y), D2D1::Point2F(local.right, hdr_y), divider_brush, 1.0f);
-    }
+    qs_style::PaintSubViewHeaderDivider(ctx.dc, divider_brush, local.right, ctx.dpi, kHeaderHeightDip);
 
     const int32_t display_kelvin = (snapshot_.temperature_kelvin > 0)
         ? snapshot_.temperature_kelvin
@@ -639,8 +631,7 @@ void NightLightSubView::OnPaint(const PaintContext& ctx) {
     qs_style::DrawToggleSwitch(
         ctx.dc, ctx.brushes, sched_sw_rc, snapshot_.schedule_enabled, true, is_dark_theme, sched_sw_hov, sched_sw_prs, op);
     if (!picker_open_ && IsKbFocusRingVisible() && kb_focus_zone_ == HitZone::ScheduleToggleSwitch) {
-        qs_style::DrawKeyboardFocusRing(
-            ctx.dc, ctx.brushes, sched_sw_rc.Inflate(3.0f, 3.0f), sched_sw_rc.Height() * 0.5f + 3.0f, op);
+        qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, sched_sw_rc, op);
     }
 
     const RectF time_btn_rc = GetScheduleTimeButtonRectLocal();

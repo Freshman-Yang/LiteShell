@@ -124,11 +124,7 @@ private:
 HotspotSubView::HotspotSubView() {
     SetFocusable(true);
 
-    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
-    back_btn_->SetCornerRadius(6.0f);
-    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    back_btn_ = qs_style::CreateSubViewBackButton([this]() {
         if (is_editing_) {
             ExitEditMode(false);
         }
@@ -137,14 +133,19 @@ HotspotSubView::HotspotSubView() {
         }
     });
 
-    refresh_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    refresh_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    refresh_btn_->SetIconGlyph(FluentIconGlyph::Refresh, 14.0f);
-    refresh_btn_->SetCornerRadius(6.0f);
-    refresh_btn_->SetTooltipText(TrZhEnC(L"刷新状态", L"Refresh"));
-    refresh_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
-        if (ctx_.radioService != nullptr) {
-            ctx_.radioService->RequestRefreshAsync();
+    refresh_btn_ = qs_style::CreateSubViewRefreshButton(
+        TrZhEnC(L"刷新状态", L"Refresh"),
+        [this]() {
+            if (ctx_.radioService != nullptr) {
+                ctx_.radioService->RequestRefreshAsync();
+            }
+        });
+
+    toggle_switch_ = std::make_shared<ToggleSwitchControl>(false);
+    toggle_switch_->SetAutoToggle(false);
+    toggle_switch_->SetOnToggled([this](ToggleSwitchControl*, bool) {
+        if (CanToggleHotspotSwitch() && ctx_.radioService != nullptr) {
+            ctx_.radioService->ToggleHotspotAsync();
         }
     });
 
@@ -274,6 +275,7 @@ HotspotSubView::HotspotSubView() {
 
     AddChild(back_btn_);
     AddChild(refresh_btn_);
+    AddChild(toggle_switch_);
     AddChild(body_viewport_);
 
     body_viewport_->AddChild(ssid_edit_);
@@ -298,8 +300,6 @@ void HotspotSubView::OnSubViewShown() {
     scroll_offset_y_ = 0.0f;
     smooth_scroll_.Cancel(GetHost(), 0.0f);
     scrollbar_.Reset();
-    switch_hovered_ = false;
-    switch_pressed_ = false;
     show_password_ = false;
     if (password_edit_) {
         password_edit_->SetPasswordMode(true);
@@ -316,9 +316,8 @@ void HotspotSubView::OnSubViewShown() {
 }
 
 void HotspotSubView::OnSubViewHidden() {
-    switch_hovered_ = false;
-    switch_pressed_ = false;
     show_password_ = false;
+    restore_toggle_kb_focus_after_busy_ = false;
     if (password_edit_) {
         password_edit_->SetPasswordMode(true);
     }
@@ -333,16 +332,44 @@ void HotspotSubView::OnSubViewHidden() {
 void HotspotSubView::UpdateSnapshot(const RadioNetworkSnapshot& snapshot) {
     snapshot_ = snapshot;
 
-    if (refresh_btn_) {
-        refresh_btn_->SetTooltipText(TrZhEnC(L"刷新状态", L"Refresh"));
-        refresh_btn_->SetEnabled(snapshot_.hotspot_supported && !snapshot_.hotspot_busy);
+    WidgetHost* host = GetHost();
+    const bool was_toggle_kb_focused =
+        (host != nullptr &&
+         toggle_switch_ &&
+         host->GetFocusedWidget() == toggle_switch_.get() &&
+         host->IsFocusFromKeyboard());
+    const bool was_self_kb_focused =
+        (host != nullptr &&
+         host->GetFocusedWidget() == this &&
+         host->IsFocusFromKeyboard());
+    const bool can_toggle = CanToggleHotspotSwitch();
+
+    if (!can_toggle && snapshot_.hotspot_supported && snapshot_.hotspot_busy &&
+        (was_toggle_kb_focused || was_self_kb_focused)) {
+        restore_toggle_kb_focus_after_busy_ = true;
+    } else if (!snapshot_.hotspot_supported) {
+        restore_toggle_kb_focus_after_busy_ = false;
     }
 
-    if (!CanToggleHotspotSwitch() && (switch_hovered_ || switch_pressed_)) {
-        switch_hovered_ = false;
-        if (switch_pressed_) {
-            switch_pressed_ = false;
-            ReleaseMouseCapture();
+    if (refresh_btn_) {
+        refresh_btn_->SetTooltipText(TrZhEnC(L"刷新状态", L"Refresh"));
+        refresh_btn_->SetEnabled(can_toggle);
+    }
+
+    if (toggle_switch_) {
+        toggle_switch_->SetChecked(snapshot_.hotspot_enabled);
+        toggle_switch_->SetEnabled(can_toggle);
+    }
+
+    if (restore_toggle_kb_focus_after_busy_ && IsEffectivelyVisible() && host != nullptr) {
+        if (can_toggle && toggle_switch_) {
+            Widget* cur_focus = host->GetFocusedWidget();
+            if (cur_focus == nullptr || cur_focus == this) {
+                toggle_switch_->RequestFocus(true);
+            }
+            restore_toggle_kb_focus_after_busy_ = false;
+        } else if (was_toggle_kb_focused) {
+            RequestFocus(true);
         }
     }
 
@@ -359,13 +386,11 @@ bool HotspotSubView::CanToggleHotspotSwitch() const noexcept {
 
 RectF HotspotSubView::GetToggleSwitchRectLocal() const noexcept {
     const RectF local = GetLocalBounds();
-    const float w = 40.0f;
-    const float h = 20.0f;
     return RectF::FromXYWH(
-        local.Width() - kHorizontalPaddingDip - w,
-        (kHeaderHeightDip - h) * 0.5f,
-        w,
-        h);
+        local.Width() - kHorizontalPaddingDip - qs_style::kSwitchWidthDip,
+        (kHeaderHeightDip - qs_style::kSwitchHeightDip) * 0.5f,
+        qs_style::kSwitchWidthDip,
+        qs_style::kSwitchHeightDip);
 }
 
 RectF HotspotSubView::GetBodyViewportRectLocal() const noexcept {
@@ -688,6 +713,9 @@ void HotspotSubView::Arrange(const RectF& final_rect_dip) {
             30.0f,
             30.0f));
     }
+    if (toggle_switch_) {
+        toggle_switch_->Arrange(ToggleSwitchControl::MakeBoundsForVisualRect(sw_rc));
+    }
 
     if (body_viewport_) {
         body_viewport_->SetBounds(GetBodyViewportRectLocal());
@@ -899,21 +927,8 @@ void HotspotSubView::OnPaint(const PaintContext& ctx) {
         }
     }
 
-    // 2. Unified Fill-only Pill Toggle Switch in Header
-    const bool is_dark_theme = (ctx.brushes->GetBrushColor(ThemeBrushRole::TextPrimary).r > 0.5f);
-    qs_style::DrawToggleSwitch(
-        ctx.dc, ctx.brushes, sw_rc, snapshot_.hotspot_enabled, CanToggleHotspotSwitch(),
-        is_dark_theme, switch_hovered_, switch_pressed_, op);
-    if (IsKbFocusRingVisible() && CanToggleHotspotSwitch()) {
-        qs_style::DrawKeyboardFocusRing(
-            ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
-    }
-
-    // 3. Header Bottom 1px Divider (No Footer Divider)
-    if (divider_brush != nullptr) {
-        const float hdr_y = LayoutEngine::SnapDipToPixel(kHeaderHeightDip, ctx.dpi);
-        ctx.dc->DrawLine(D2D1::Point2F(0.0f, hdr_y), D2D1::Point2F(local.right, hdr_y), divider_brush, 1.0f);
-    }
+    // 2. Header Bottom 1px Divider (No Footer Divider; header switch renders via ToggleSwitchControl)
+    qs_style::PaintSubViewHeaderDivider(ctx.dc, divider_brush, local.right, ctx.dpi, kHeaderHeightDip);
 
     (void)text_secondary;
 }
@@ -1185,72 +1200,11 @@ void HotspotSubView::PaintBodyContent(const PaintContext& ctx) {
     }
 }
 
-CursorType HotspotSubView::GetCursorAt(PointF local_pos_dip) const noexcept {
-    if (CanToggleHotspotSwitch() &&
-        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(local_pos_dip)) {
-        return CursorType::Hand;
-    }
-    return Widget::GetCursorAt(local_pos_dip);
-}
-
 std::wstring HotspotSubView::GetTooltipTextAt(PointF local_pos_dip) const {
     if (!snapshot_.hotspot_status_message.empty() && header_status_rect_.Contains(local_pos_dip)) {
         return snapshot_.hotspot_status_message;
     }
     return Widget::GetTooltipTextAt(local_pos_dip);
-}
-
-void HotspotSubView::OnMouseMove(MouseEvent& event) {
-    const bool sw_hov = CanToggleHotspotSwitch() &&
-        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip);
-    if (sw_hov != switch_hovered_) {
-        switch_hovered_ = sw_hov;
-        Invalidate();
-    }
-}
-
-void HotspotSubView::OnMouseLeave(MouseEvent& event) {
-    (void)event;
-    if (switch_hovered_) {
-        switch_hovered_ = false;
-        Invalidate();
-    }
-}
-
-void HotspotSubView::OnMouseDown(MouseEvent& event) {
-    if (event.button != MouseButton::Left) {
-        return;
-    }
-    if (CanToggleHotspotSwitch() &&
-        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip)) {
-        switch_pressed_ = true;
-        CaptureMouse();
-        Invalidate();
-        event.handled = true;
-    }
-}
-
-void HotspotSubView::OnMouseUp(MouseEvent& event) {
-    if (event.button != MouseButton::Left || !switch_pressed_) {
-        return;
-    }
-    switch_pressed_ = false;
-    ReleaseMouseCapture();
-    const bool hit_sw = CanToggleHotspotSwitch() &&
-        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip);
-    switch_hovered_ = hit_sw;
-    if (hit_sw && ctx_.radioService != nullptr) {
-        ctx_.radioService->ToggleHotspotAsync();
-    }
-    Invalidate();
-    event.handled = true;
-}
-
-void HotspotSubView::OnMouseCaptureLost() {
-    if (switch_pressed_) {
-        switch_pressed_ = false;
-        Invalidate();
-    }
 }
 
 void HotspotSubView::OnMouseWheel(MouseEvent& event) {
@@ -1277,15 +1231,16 @@ void HotspotSubView::OnMouseWheel(MouseEvent& event) {
 }
 
 void HotspotSubView::OnFocusGained() {
+    const bool from_kb = (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
+    if (toggle_switch_ && toggle_switch_->IsVisible() && toggle_switch_->IsEnabled()) {
+        restore_toggle_kb_focus_after_busy_ = false;
+        toggle_switch_->RequestFocus(from_kb);
+        return;
+    }
+    if (from_kb && snapshot_.hotspot_supported && snapshot_.hotspot_busy) {
+        restore_toggle_kb_focus_after_busy_ = true;
+    }
     Invalidate();
-}
-
-void HotspotSubView::OnFocusLost() {
-    Invalidate();
-}
-
-bool HotspotSubView::IsKbFocusRingVisible() const noexcept {
-    return IsFocused() && GetHost() != nullptr && GetHost()->IsFocusFromKeyboard();
 }
 
 void HotspotSubView::ScrollBodyWidgetIntoView(Widget* w) {
@@ -1324,7 +1279,7 @@ void HotspotSubView::OnKeyDown(KeyEvent& event) {
         std::vector<Widget*> stops;
         if (is_usable(back_btn_)) stops.push_back(back_btn_.get());
         if (is_usable(refresh_btn_)) stops.push_back(refresh_btn_.get());
-        if (CanToggleHotspotSwitch()) stops.push_back(this);
+        if (is_usable(toggle_switch_)) stops.push_back(toggle_switch_.get());
         if (is_usable(ssid_edit_)) stops.push_back(ssid_edit_.get());
         if (is_usable(password_edit_)) stops.push_back(password_edit_.get());
         if (is_usable(toggle_pwd_btn_)) stops.push_back(toggle_pwd_btn_.get());
@@ -1378,22 +1333,12 @@ void HotspotSubView::OnKeyDown(KeyEvent& event) {
         return;
     }
 
-    if ((event.virtual_key == VK_RETURN || event.virtual_key == VK_SPACE) && cur_focus == this) {
-        if (auto* host = GetHost()) host->SetFocusFromKeyboard(true);
-        if (CanToggleHotspotSwitch() && ctx_.radioService != nullptr) {
-            ctx_.radioService->ToggleHotspotAsync();
-        }
-        Invalidate();
-        event.handled = true;
-        return;
-    }
-
     if (event.virtual_key == VK_LEFT || event.virtual_key == VK_RIGHT ||
         event.virtual_key == VK_UP || event.virtual_key == VK_DOWN) {
         std::vector<Widget*> stops;
         if (is_usable(back_btn_)) stops.push_back(back_btn_.get());
         if (is_usable(refresh_btn_)) stops.push_back(refresh_btn_.get());
-        if (CanToggleHotspotSwitch()) stops.push_back(this);
+        if (is_usable(toggle_switch_)) stops.push_back(toggle_switch_.get());
         if (is_usable(ssid_edit_)) stops.push_back(ssid_edit_.get());
         if (is_usable(password_edit_)) stops.push_back(password_edit_.get());
         if (is_usable(toggle_pwd_btn_)) stops.push_back(toggle_pwd_btn_.get());

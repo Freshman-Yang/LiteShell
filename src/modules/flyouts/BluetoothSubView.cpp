@@ -251,11 +251,7 @@ BluetoothSubView::BluetoothSubView() {
     SetId("BluetoothSubView");
     SetFocusable(true);
 
-    back_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    back_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    back_btn_->SetIconGlyph(FluentIconGlyph::ArrowLeft, 15.0f);
-    back_btn_->SetCornerRadius(6.0f);
-    back_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
+    back_btn_ = qs_style::CreateSubViewBackButton([this]() {
         confirming_unpair_id_.clear();
         if (view_mode_ == ViewMode::DeviceDetails) {
             SwitchViewMode(ViewMode::DeviceList, true);
@@ -266,24 +262,21 @@ BluetoothSubView::BluetoothSubView() {
         }
     });
 
-    refresh_btn_ = std::make_shared<ButtonControl>(L"", ButtonVisualStyle::Subtle);
-    refresh_btn_->SetContentLayout(ButtonContentLayout::IconOnly);
-    refresh_btn_->SetIconGlyph(FluentIconGlyph::Refresh, 14.0f);
-    refresh_btn_->SetCornerRadius(6.0f);
-    refresh_btn_->SetTooltipText(TrZhEnC(L"刷新蓝牙设备", L"Refresh Bluetooth devices"));
-    refresh_btn_->SetOnClick([this](ButtonControl*, const MouseEvent&) {
-        confirming_unpair_id_.clear();
-        if (ctx_.bluetoothService != nullptr) {
-            snapshot_.status_message.clear();
-            snapshot_.scanning = true;
-            if (refresh_btn_) {
-                refresh_btn_->SetEnabled(false);
+    refresh_btn_ = qs_style::CreateSubViewRefreshButton(
+        TrZhEnC(L"刷新蓝牙设备", L"Refresh Bluetooth devices"),
+        [this]() {
+            confirming_unpair_id_.clear();
+            if (ctx_.bluetoothService != nullptr) {
+                snapshot_.status_message.clear();
+                snapshot_.scanning = true;
+                if (refresh_btn_) {
+                    refresh_btn_->SetEnabled(false);
+                }
+                SyncRefreshSpinAnimation();
+                Invalidate();
+                ctx_.bluetoothService->RestartDiscoveryScanAsync();
             }
-            SyncRefreshSpinAnimation();
-            Invalidate();
-            ctx_.bluetoothService->RestartDiscoveryScanAsync();
-        }
-    });
+        });
 
     file_transfer_btn_ = std::make_shared<ButtonControl>(
         TrZhEnC(L"蓝牙传文件", L"File transfer"),
@@ -1727,8 +1720,7 @@ void BluetoothSubView::OnPaint(const PaintContext& ctx) {
             ctx.dc, ctx.brushes, sw_rc, snapshot_.enabled, CanToggleRadioSwitch(),
             is_dark_theme, switch_hovered_, switch_pressed_, op);
         if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::HeaderToggle && CanToggleRadioSwitch()) {
-            qs_style::DrawKeyboardFocusRing(
-                ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
+            qs_style::DrawToggleSwitchFocusRing(ctx.dc, ctx.brushes, sw_rc, op);
         }
     }
 

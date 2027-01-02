@@ -1174,7 +1174,6 @@ private:
         const ColorRgba text_dis_raw = ctx.brushes->GetBrushColor(ThemeBrushRole::TextDisabled);
         const ColorRgba accent_raw = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
         const ColorRgba accent_txt_raw = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentText);
-        const ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus).WithAlpha(op);
         const bool is_dark = (text_pri_raw.r > 0.5f);
         const bool show_kb_focus =
             IsFocused() && (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
@@ -1290,16 +1289,8 @@ private:
             }
 
             if (show_kb_focus && kb_focus_index_ == focus_idx) {
-                if (auto* fb = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
-                    const float focus_r = (std::max)(0.0f, kBentoConnCardRadiusDip - 0.75f);
-                    ctx.dc->DrawRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(pill_rc.left + 0.75f, pill_rc.top + 0.75f, pill_rc.right - 0.75f, pill_rc.bottom - 0.75f),
-                            focus_r,
-                            focus_r),
-                        fb,
-                        1.5f);
-                }
+                ui::DrawKeyboardFocusRing(
+                    ctx.dc, ctx.brushes, pill_rc, kBentoConnCardRadiusDip - 0.75f, op);
             }
         };
 
@@ -1461,16 +1452,8 @@ private:
             }
 
             if (!floating_drag && show_kb_focus && kb_focus_index_ == focus_idx) {
-                if (auto* fb = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
-                    const float focus_r = (std::max)(0.0f, kBentoTileBodyRadiusDip - 0.75f);
-                    ctx.dc->DrawRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(body_rc.left + 0.75f, body_rc.top + 0.75f, body_rc.right - 0.75f, body_rc.bottom - 0.75f),
-                            focus_r,
-                            focus_r),
-                        fb,
-                        1.5f);
-                }
+                ui::DrawKeyboardFocusRing(
+                    ctx.dc, ctx.brushes, body_rc, kBentoTileBodyRadiusDip - 0.75f, op);
             }
         };
 
@@ -1515,7 +1498,6 @@ private:
         const ColorRgba text_dis_raw = ctx.brushes->GetBrushColor(ThemeBrushRole::TextDisabled);
         const ColorRgba accent_raw = ctx.brushes->GetBrushColor(ThemeBrushRole::Accent);
         const ColorRgba accent_txt_raw = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentText);
-        const ColorRgba focus_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderFocus).WithAlpha(op);
         const bool is_dark = (text_pri_raw.r > 0.5f);
         const bool show_kb_focus =
             IsFocused() && (GetHost() != nullptr && GetHost()->IsFocusFromKeyboard());
@@ -1626,15 +1608,8 @@ private:
             }
 
             if (!floating_drag && kb_focused) {
-                if (auto* fb = ctx.brushes->GetOrCreateSolidBrush(focus_col)) {
-                    ctx.dc->DrawRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(body.left + 0.75f, body.top + 0.75f, body.right - 0.75f, body.bottom - 0.75f),
-                            kWin11PillRadiusDip - 0.5f,
-                            kWin11PillRadiusDip - 0.5f),
-                        fb,
-                        1.5f);
-                }
+                ui::DrawKeyboardFocusRing(
+                    ctx.dc, ctx.brushes, body, kWin11PillRadiusDip - 0.5f, op);
             }
 
             // External centered label below 48 DIP pill
