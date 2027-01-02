@@ -29,6 +29,8 @@ add_library(LiteShell.Module.Taskbar STATIC
     WorkspaceThumbnailCompositor.cpp
     TaskbarContextMenus.h
     TaskbarContextMenus.cpp
+    JumpListReader.h
+    JumpListReader.cpp
     PinnedTrayStateStore.h
     PinnedTrayStateStore.cpp
     TaskbarTooltipPopup.h

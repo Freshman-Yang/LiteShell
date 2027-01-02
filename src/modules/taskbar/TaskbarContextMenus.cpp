@@ -8,9 +8,14 @@
 #include "os/system/PowerAndSession.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/system/UiAccessClient.h"
+#include "shell_view/AppCatalogBridge.h"
+#include "shell_view/IconExtractionPipeline.h"
 #include "shell_view/PinnedItemsManager.h"
+#include "ui/LayoutEngine.h"
 #include "ui/SmoothScrollController.h"
 #include "ui/controls/PopupMenuWindow.h"
+
+#include <propkey.h>
 
 namespace liteshell::modules::taskbar {
 
@@ -216,9 +221,28 @@ public:
             ctx.dc->DrawRoundedRectangle(outer_rr, border_br, 1.0f);
         }
 
+        const float scroll_y = owner_->scroll_y_dip_;
+        const bool scrollable = (owner_->max_scroll_y_dip_ > 0.5f);
+        if (scrollable) {
+            ctx.dc->PushAxisAlignedClip(
+                D2D1::RectF(
+                    kOuterPaddingDip,
+                    kOuterPaddingDip,
+                    local.Width() - kOuterPaddingDip,
+                    local.Height() - kOuterPaddingDip),
+                D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+
         for (size_t i = 0; i < owner_->items_.size(); ++i) {
             const auto& item = owner_->items_[i];
-            const RectF& rc = item.item_rect_dip;
+            const RectF rc = RectF::FromXYWH(
+                item.item_rect_dip.left,
+                item.item_rect_dip.top - scroll_y,
+                item.item_rect_dip.Width() - (scrollable ? 6.0f : 0.0f),
+                item.item_rect_dip.Height());
+            if (rc.bottom < 0.0f || rc.top > local.Height()) {
+                continue;
+            }
 
             if (item.is_separator) {
                 if (auto* sep_br = ctx.brushes->GetBrush(core::ThemeBrushRole::BorderSubtle)) {
@@ -228,6 +252,28 @@ public:
                         D2D1::Point2F(rc.right - 8.0f, y),
                         sep_br,
                         1.0f);
+                }
+                continue;
+            }
+
+            if (item.is_header) {
+                const float text_left = rc.left + 10.0f;
+                const float text_right = rc.right - 10.0f;
+                if (text_right > text_left) {
+                    if (auto layout = ctx.brushes->CreateTextLayout(
+                            item.label,
+                            core::TextFormatRole::Caption,
+                            text_right - text_left,
+                            rc.Height(),
+                            true)) {
+                        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        if (auto* sec_br = ctx.brushes->GetBrush(core::ThemeBrushRole::TextSecondary)) {
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(text_left, rc.top),
+                                layout.Get(),
+                                sec_br);
+                        }
+                    }
                 }
                 continue;
             }
@@ -268,6 +314,37 @@ public:
                     icon_col_rc,
                     core::ThemeBrushRole::AccentTextFill,
                     14.0f);
+            } else if (item.bitmap_icon != nullptr) {
+                constexpr float kTargetIconDip = 16.0f;
+                const RectF icon_box_rc = ui::LayoutEngine::SnapRectSizePreservingToPixels(
+                    RectF::FromXYWH(
+                        icon_col_rc.Center().x - kTargetIconDip * 0.5f,
+                        icon_col_rc.Center().y - kTargetIconDip * 0.5f,
+                        kTargetIconDip,
+                        kTargetIconDip),
+                    ctx.dpi);
+                const D2D1_SIZE_U bmp_px = item.bitmap_icon->GetPixelSize();
+                const D2D1_SIZE_F bmp_sz = item.bitmap_icon->GetSize();
+                const bool is_square_bmp = (bmp_px.width == bmp_px.height);
+                const RectF draw_rc = is_square_bmp
+                                          ? icon_box_rc
+                                          : ui::LayoutEngine::FitBitmapRectInSlot(
+                                                icon_box_rc,
+                                                bmp_sz.width,
+                                                bmp_sz.height,
+                                                ui::AspectFitVerticalAlign::Center,
+                                                ctx.dpi);
+                const uint32_t dest_w_px =
+                    static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Width(), ctx.dpi)));
+                const uint32_t dest_h_px =
+                    static_cast<uint32_t>((std::max)(1, DipToPhysical(draw_rc.Height(), ctx.dpi)));
+                const bool exact_1to1 = (bmp_px.width == dest_w_px && bmp_px.height == dest_h_px);
+                ctx.dc->DrawBitmap(
+                    item.bitmap_icon.Get(),
+                    D2D1::RectF(draw_rc.left, draw_rc.top, draw_rc.right, draw_rc.bottom),
+                    op,
+                    exact_1to1 ? D2D1_INTERPOLATION_MODE_LINEAR
+                               : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else if (item.has_icon) {
                 ctx.brushes->DrawIconGlyph(
                     ctx.dc,
@@ -328,16 +405,43 @@ public:
                 }
             }
         }
+
+        if (scrollable) {
+            ctx.dc->PopAxisAlignedClip();
+
+            const float track_top = kOuterPaddingDip + 2.0f;
+            const float track_h =
+                (std::max)(20.0f, local.Height() - (kOuterPaddingDip + 2.0f) * 2.0f);
+            const float total_content_h = local.Height() + owner_->max_scroll_y_dip_;
+            const float thumb_h =
+                (std::max)(22.0f, track_h * (local.Height() / total_content_h));
+            const float ratio = owner_->scroll_y_dip_ / owner_->max_scroll_y_dip_;
+            const float thumb_y = track_top + (track_h - thumb_h) * ratio;
+            if (auto* sb_br = ctx.brushes->GetOrCreateSolidBrush(
+                    ctx.brushes->GetBrushColor(core::ThemeBrushRole::TextSecondary)
+                        .WithAlpha(0.45f))) {
+                const D2D1_ROUNDED_RECT sb_rr = D2D1::RoundedRect(
+                    D2D1::RectF(
+                        local.Width() - 6.0f, thumb_y, local.Width() - 2.5f, thumb_y + thumb_h),
+                    1.75f,
+                    1.75f);
+                ctx.dc->FillRoundedRectangle(sb_rr, sb_br);
+            }
+        }
     }
 
     void OnMouseMove(ui::MouseEvent& event) override {
         if (!owner_) {
             return;
         }
+        const PointF content_pt{
+            event.local_pos_dip.x,
+            event.local_pos_dip.y + owner_->scroll_y_dip_,
+        };
         std::optional<size_t> hit;
         for (size_t i = 0; i < owner_->items_.size(); ++i) {
-            if (!owner_->items_[i].is_separator &&
-                owner_->items_[i].item_rect_dip.Contains(event.local_pos_dip)) {
+            if (!owner_->items_[i].IsNonInteractive() &&
+                owner_->items_[i].item_rect_dip.Contains(content_pt)) {
                 hit = i;
                 break;
             }
@@ -427,7 +531,7 @@ public:
             owner_->hovered_index_.has_value() &&
             owner_->hovered_index_ == down_idx) {
             const size_t idx = *owner_->hovered_index_;
-            if (idx < owner_->items_.size() && !owner_->items_[idx].is_separator) {
+            if (idx < owner_->items_.size() && !owner_->items_[idx].IsNonInteractive()) {
                 if (!owner_->items_[idx].submenu_items.empty()) {
                     owner_->OpenSubmenuForIndex(idx);
                 } else {
@@ -1566,14 +1670,102 @@ void TaskbarContextMenus::ShowAppGroupMenu(
         items_.push_back(std::move(sep));
     };
 
+    auto add_header = [&](std::wstring title) {
+        MenuItemEntry hdr{};
+        hdr.is_header = true;
+        hdr.label = std::move(title);
+        items_.push_back(std::move(hdr));
+    };
+
+    const HMONITOR resolved_mon =
+        (monitor != nullptr)
+            ? monitor
+            : ::MonitorFromPoint(POINT{screen_pt.x, screen_pt.y}, MONITOR_DEFAULTTOPRIMARY);
+    const uint32_t dpi = os::Win32Window::GetDpiForMonitorSafe(resolved_mon);
+    const uint32_t icon_px =
+        static_cast<uint32_t>((std::max)(16, DipToPhysical(16.0f, dpi)));
+
+    auto add_app_launch_item = [&](core::FluentIconGlyph fallback_glyph) {
+        MenuItemEntry entry{};
+        entry.label = ResolveGroupAppDisplayName(group);
+        entry.bitmap_icon = ResolveGroupAppIconBitmap(group, icon_px);
+        if (entry.bitmap_icon == nullptr) {
+            entry.has_icon = true;
+            entry.icon = fallback_glyph;
+        }
+        entry.on_invoke = [this, group]() { LaunchGroupInstance(group, false); };
+        items_.push_back(std::move(entry));
+    };
+
+    // ------------------------------------------------------------------------
+    // Top Group: Application-Registered Jump List (CustomDestinations Protocol)
+    // ------------------------------------------------------------------------
+    {
+        bool prefer_dark = true;
+        if (ctx_.themeManager != nullptr) {
+            prefer_dark = ctx_.themeManager->GetResolvedTheme().is_dark_mode;
+        }
+
+        const AppJumpList jump_list =
+            JumpListReader::QueryForAppGroup(group, ctx_.appCatalog, icon_px, prefer_dark);
+        if (!jump_list.Empty()) {
+            bool has_custom_category = false;
+            for (const auto& cat : jump_list.categories) {
+                if (!cat.is_tasks) {
+                    has_custom_category = true;
+                    break;
+                }
+            }
+
+            for (const auto& cat : jump_list.categories) {
+                if (cat.items.empty()) {
+                    continue;
+                }
+                if (!items_.empty() && !items_.back().is_separator) {
+                    add_separator();
+                }
+                if (!cat.is_tasks && !cat.title.empty()) {
+                    add_header(cat.title);
+                } else if (cat.is_tasks && has_custom_category) {
+                    add_header(SelectZhEn(L"任务", L"Tasks"));
+                }
+
+                for (const auto& jl_item : cat.items) {
+                    if (jl_item.is_separator) {
+                        if (!items_.empty() && !items_.back().IsNonInteractive()) {
+                            add_separator();
+                        }
+                        continue;
+                    }
+
+                    MenuItemEntry entry{};
+                    entry.label = jl_item.label;
+                    entry.bitmap_icon = ResolveJumpListIconBitmap(jl_item, icon_px);
+                    if (entry.bitmap_icon == nullptr) {
+                        entry.has_icon = true;
+                        entry.icon = cat.is_tasks ? core::FluentIconGlyph::ArrowRight
+                                                  : core::FluentIconGlyph::Document;
+                    }
+                    entry.on_invoke = [jl_item, resolved_mon]() {
+                        InvokeJumpListEntry(jl_item, resolved_mon);
+                    };
+                    items_.push_back(std::move(entry));
+                }
+            }
+
+            if (!items_.empty() && !items_.back().is_separator) {
+                add_separator();
+            }
+        }
+    }
+
     if (!group.IsRunning()) {
         // --------------------------------------------------------------------
         // Case A: No running instances (Pinned, unlaunched app)
         // --------------------------------------------------------------------
-        add_item(
-            SelectZhEn(L"打开", L"Open"),
-            core::FluentIconGlyph::ArrowRight,
-            [this, group]() { LaunchGroupInstance(group, false); });
+        add_app_launch_item(
+            group.pinned_item.type == "folder" ? core::FluentIconGlyph::Folder
+                                               : core::FluentIconGlyph::ArrowRight);
 
         if (!group.is_uwp && !is_inproc_file_manager && !is_inproc_settings &&
             group.pinned_item.type != "folder") {
@@ -1718,10 +1910,7 @@ void TaskbarContextMenus::ShowAppGroupMenu(
                 core::FluentIconGlyph::Cancel,
                 [group]() { CloseAllGroupWindowsGracefully(group); });
         } else {
-            add_item(
-                SelectZhEn(L"打开新窗口", L"Open new window"),
-                core::FluentIconGlyph::Add,
-                [this, group]() { LaunchGroupInstance(group, false); });
+            add_app_launch_item(core::FluentIconGlyph::Add);
 
             if (!group.is_uwp && !is_inproc_file_manager) {
                 add_item(
@@ -2134,8 +2323,10 @@ void TaskbarContextMenus::OpenSubmenuForIndex(size_t parent_index, bool select_f
     if (EnsureSubmenuWindow() && submenu_window_) {
         const RectI parent_bounds =
             !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
-        const RectI item_px = DipToPxRect(items_[parent_index].item_rect_dip)
-                                  .Offset(parent_bounds.left, parent_bounds.top);
+        const RectF visual_item_dip =
+            items_[parent_index].item_rect_dip.Offset(0.0f, -scroll_y_dip_);
+        const RectI item_px =
+            DipToPxRect(visual_item_dip).Offset(parent_bounds.left, parent_bounds.top);
         submenu_window_->ShowSubmenu(
             items_[parent_index].submenu_items,
             parent_bounds,
@@ -2169,8 +2360,10 @@ bool TaskbarContextMenus::IsScreenPointInOpenSubmenuKeepAliveRegion(PointI scree
     }
     const RectI parent_bounds =
         !target_bounds_px_.IsEmpty() ? target_bounds_px_ : GetWindowBounds();
-    const RectI item_px = DipToPxRect(items_[*open_submenu_parent_index_].item_rect_dip)
-                              .Offset(parent_bounds.left, parent_bounds.top);
+    const RectF visual_item_dip =
+        items_[*open_submenu_parent_index_].item_rect_dip.Offset(0.0f, -scroll_y_dip_);
+    const RectI item_px =
+        DipToPxRect(visual_item_dip).Offset(parent_bounds.left, parent_bounds.top);
     const RectI sub_bounds = submenu_window_->GetTargetOrWindowBounds();
     if (ui::PopupMenuWindow::IsScreenPointInSubmenuConnectedRegion(
             parent_bounds, item_px, sub_bounds, screen_pt)) {
@@ -2191,10 +2384,10 @@ void TaskbarContextMenus::ReconcileSubmenuWithCursorScreenPoint(PointI screen_pt
             const uint32_t dpi = GetDpi() > 0 ? GetDpi() : kDefaultSystemDpi;
             const PointF local_dip{
                 PhysicalToDip(screen_pt.x - bounds.left, dpi),
-                PhysicalToDip(screen_pt.y - bounds.top, dpi),
+                PhysicalToDip(screen_pt.y - bounds.top, dpi) + scroll_y_dip_,
             };
             for (size_t i = 0; i < items_.size(); ++i) {
-                if (!items_[i].is_separator && items_[i].item_rect_dip.Contains(local_dip)) {
+                if (!items_[i].IsNonInteractive() && items_[i].item_rect_dip.Contains(local_dip)) {
                     hit = i;
                     break;
                 }
@@ -2292,6 +2485,9 @@ void TaskbarContextMenus::OpenMenuInternal(
 
 void TaskbarContextMenus::DismissMenu() noexcept {
     CloseSubmenu();
+    smooth_scroll_.Cancel(&widget_host_, 0.0f);
+    scroll_y_dip_ = 0.0f;
+    max_scroll_y_dip_ = 0.0f;
     widget_host_.GetAnimations().CancelAll(false);
     if (list_widget_) {
         list_widget_->SetOpacity(1.0f);
@@ -2352,8 +2548,17 @@ void TaskbarContextMenus::LayoutItemsAndPositionWindow(
     widget_host_.SetDpi(dpi);
 
     float effective_width_dip = menu_width_dip;
+    const float max_width_dip =
+        (active_kind_ == ActiveMenuKind::AppGroupMenu) ? 320.0f : 300.0f;
     for (const auto& item : items_) {
         if (item.is_separator) {
+            continue;
+        }
+        if (item.is_header) {
+            const float hdr_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
+                ctx_.brushFontCache, item.label, core::TextFormatRole::Caption, 600.0f));
+            const float row_needed = kOuterPaddingDip * 2.0f + 22.0f + hdr_w;
+            effective_width_dip = (std::max)(effective_width_dip, row_needed);
             continue;
         }
         const float label_w = std::ceil(core::BrushAndFontCache::MeasureSingleLineWidthDip(
@@ -2365,11 +2570,13 @@ void TaskbarContextMenus::LayoutItemsAndPositionWindow(
             kOuterPaddingDip * 2.0f + 34.0f + label_w + right_reserve + 2.0f;
         effective_width_dip = (std::max)(effective_width_dip, row_needed);
     }
-    effective_width_dip = std::clamp(effective_width_dip, menu_width_dip, 300.0f);
+    effective_width_dip = std::clamp(effective_width_dip, menu_width_dip, max_width_dip);
 
     float y_cursor_dip = kOuterPaddingDip;
     for (auto& item : items_) {
-        const float h_dip = item.is_separator ? kSeparatorHeightDip : kItemHeightDip;
+        const float h_dip = item.is_separator
+                                ? kSeparatorHeightDip
+                                : (item.is_header ? kHeaderHeightDip : kItemHeightDip);
         item.item_rect_dip = RectF::FromXYWH(
             kOuterPaddingDip,
             y_cursor_dip,
@@ -2378,9 +2585,35 @@ void TaskbarContextMenus::LayoutItemsAndPositionWindow(
         y_cursor_dip += h_dip;
     }
     const float total_h_dip = y_cursor_dip + kOuterPaddingDip;
+    float visible_h_dip = total_h_dip;
+    scroll_y_dip_ = 0.0f;
+    max_scroll_y_dip_ = 0.0f;
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    const bool has_mon_info = (::GetMonitorInfoW(target_mon, &mi) != FALSE);
+    const int32_t margin_px = DipToPhysical(6.0f, dpi);
+    if (has_mon_info) {
+        const float scale = (dpi > 0) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+        const RECT work_or_mon =
+            (mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top)
+                ? mi.rcWork
+                : mi.rcMonitor;
+        const int32_t work_h_px = static_cast<int32_t>(work_or_mon.bottom - work_or_mon.top);
+        const int32_t max_h_px = (std::max)(
+            DipToPhysical(200.0f, dpi),
+            static_cast<int32_t>(std::floor(static_cast<float>(work_h_px) * 0.80f)) - margin_px * 2);
+        const float max_h_dip = static_cast<float>(max_h_px) / scale;
+        if (total_h_dip > max_h_dip) {
+            visible_h_dip = max_h_dip;
+            max_scroll_y_dip_ = (std::max)(0.0f, total_h_dip - visible_h_dip);
+        }
+    }
+    smooth_scroll_.Cancel(&widget_host_, 0.0f);
+    smooth_scroll_.UpdateBounds(&widget_host_, 0.0f, max_scroll_y_dip_);
 
     const int32_t w_px = (std::max)(DipToPhysical(84.0f, dpi), DipToPhysical(effective_width_dip, dpi));
-    const int32_t h_px = (std::max)(48, DipToPhysical(total_h_dip, dpi));
+    const int32_t h_px = (std::max)(48, DipToPhysical(visible_h_dip, dpi));
     const int32_t gap_px = DipToPhysical(kFlyoutGapFromTaskbarDip, dpi);
 
     int32_t x_px = anchor_pt.x;
@@ -2392,10 +2625,7 @@ void TaskbarContextMenus::LayoutItemsAndPositionWindow(
         y_px = anchor_rect.top - h_px - gap_px;
     }
 
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (::GetMonitorInfoW(target_mon, &mi)) {
-        const int32_t margin_px = DipToPhysical(6.0f, dpi);
+    if (has_mon_info) {
         const RECT work_or_mon =
             (mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top)
                 ? mi.rcWork
@@ -2456,6 +2686,9 @@ void TaskbarContextMenus::ApplyThemeAndMaterial() {
 }
 
 void TaskbarContextMenus::OnDeviceLostRecovered() {
+    for (auto& item : items_) {
+        item.bitmap_icon.Reset();
+    }
     if (submenu_window_) {
         submenu_window_->OnDeviceLostRecovered();
     }
@@ -2463,6 +2696,668 @@ void TaskbarContextMenus::OnDeviceLostRecovered() {
         widget_host_.InvalidateAll();
         PaintMenuFrame();
     }
+}
+
+void TaskbarContextMenus::HandleRootWheelInput(int16_t raw_delta) {
+    if (max_scroll_y_dip_ <= 0.5f || !list_widget_) {
+        return;
+    }
+    const float wheel_delta = static_cast<float>(raw_delta) / static_cast<float>(WHEEL_DELTA);
+    const float step = kItemHeightDip * 2.0f;
+    smooth_scroll_.HandleWheel(
+        list_widget_.get(),
+        scroll_y_dip_,
+        max_scroll_y_dip_,
+        wheel_delta,
+        step,
+        [this](float new_y) {
+            const float clamped = std::clamp(new_y, 0.0f, max_scroll_y_dip_);
+            if (std::abs(clamped - scroll_y_dip_) > 0.05f) {
+                scroll_y_dip_ = clamped;
+                if (list_widget_) {
+                    list_widget_->Invalidate();
+                }
+            }
+        },
+        raw_delta);
+    if (is_open_ && surface_.HasDirtyRegion()) {
+        PaintMenuFrame();
+    }
+}
+
+void TaskbarContextMenus::EnsureRootItemVisible(size_t index) noexcept {
+    if (max_scroll_y_dip_ <= 0.5f || index >= items_.size()) {
+        return;
+    }
+    const RectF& rc = items_[index].item_rect_dip;
+    const float view_h = surface_.GetSizeDip().height;
+    float target_y = scroll_y_dip_;
+    if (rc.top - kOuterPaddingDip < target_y) {
+        target_y = (std::max)(0.0f, rc.top - kOuterPaddingDip);
+    } else if (rc.bottom + kOuterPaddingDip > target_y + view_h) {
+        target_y = std::clamp(rc.bottom + kOuterPaddingDip - view_h, 0.0f, max_scroll_y_dip_);
+    }
+    if (std::abs(target_y - scroll_y_dip_) > 0.05f) {
+        scroll_y_dip_ = target_y;
+        smooth_scroll_.Cancel(&widget_host_, scroll_y_dip_);
+    }
+}
+
+namespace {
+
+#pragma pack(push, 2)
+struct PeGrpIconDir {
+    uint16_t reserved;
+    uint16_t type;
+    uint16_t count;
+};
+
+struct PeGrpIconDirEntry {
+    uint8_t width;
+    uint8_t height;
+    uint8_t color_count;
+    uint8_t reserved;
+    uint16_t planes;
+    uint16_t bit_count;
+    uint32_t bytes_in_res;
+    uint16_t id;
+};
+#pragma pack(pop)
+
+// Extracts a PE module icon at exact target_px without GDI upscaling a smaller frame (e.g. 16->20px
+// at 125% DPI). Selects the smallest embedded frame >= target_px (SIIGBF_BIGGERSIZEOK semantics),
+// decodes PNG frames directly via WIC, or instantiates DIB frames at their native size before
+// WIC HighQualityCubic downscaling to target_px.
+[[nodiscard]] std::optional<core::CpuBitmapData> TryExtractCrispModuleIconPixels(
+    const std::wstring& module_path,
+    int icon_index,
+    uint32_t target_px) {
+    if (module_path.empty() || target_px == 0) {
+        return std::nullopt;
+    }
+
+    HMODULE hmod = ::LoadLibraryExW(
+        module_path.c_str(),
+        nullptr,
+        LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if (hmod == nullptr) {
+        return std::nullopt;
+    }
+    struct ModuleGuard {
+        HMODULE mod = nullptr;
+        ~ModuleGuard() noexcept {
+            if (mod != nullptr) {
+                ::FreeLibrary(mod);
+            }
+        }
+    } guard{hmod};
+
+    HRSRC grp_res = nullptr;
+    if (icon_index < 0) {
+        const uint32_t res_id = static_cast<uint32_t>(-static_cast<int64_t>(icon_index));
+        if (res_id > 0 && res_id <= 0xFFFFu) {
+            grp_res = ::FindResourceW(
+                hmod,
+                MAKEINTRESOURCEW(static_cast<WORD>(res_id)),
+                RT_GROUP_ICON);
+        }
+    } else {
+        struct EnumCtx {
+            int target_ordinal = 0;
+            int current_ordinal = 0;
+            bool found = false;
+            bool is_int_res = false;
+            WORD int_id = 0;
+            std::wstring str_name;
+        } ectx{icon_index, 0, false, false, 0, {}};
+
+        auto enum_proc = [](HMODULE, LPCWSTR, LPWSTR lp_name, LONG_PTR lparam) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lparam);
+            if (c->current_ordinal == c->target_ordinal) {
+                c->found = true;
+                if (IS_INTRESOURCE(lp_name)) {
+                    c->is_int_res = true;
+                    c->int_id = static_cast<WORD>(reinterpret_cast<ULONG_PTR>(lp_name));
+                } else {
+                    c->is_int_res = false;
+                    c->str_name.assign(lp_name);
+                }
+                return FALSE;
+            }
+            ++c->current_ordinal;
+            return TRUE;
+        };
+
+        (void)::EnumResourceNamesW(
+            hmod, RT_GROUP_ICON, enum_proc, reinterpret_cast<LONG_PTR>(&ectx));
+        if (ectx.found) {
+            grp_res = ::FindResourceW(
+                hmod,
+                ectx.is_int_res ? MAKEINTRESOURCEW(ectx.int_id) : ectx.str_name.c_str(),
+                RT_GROUP_ICON);
+        }
+    }
+
+    if (grp_res == nullptr) {
+        return std::nullopt;
+    }
+
+    const DWORD grp_size = ::SizeofResource(hmod, grp_res);
+    HGLOBAL grp_loaded = ::LoadResource(hmod, grp_res);
+    const auto* grp_bytes =
+        (grp_loaded != nullptr) ? static_cast<const uint8_t*>(::LockResource(grp_loaded)) : nullptr;
+    if (grp_bytes == nullptr || grp_size < sizeof(PeGrpIconDir)) {
+        return std::nullopt;
+    }
+
+    PeGrpIconDir dir{};
+    std::memcpy(&dir, grp_bytes, sizeof(dir));
+    if (dir.type != 1 || dir.count == 0) {
+        return std::nullopt;
+    }
+    const size_t max_entries = (grp_size - sizeof(PeGrpIconDir)) / sizeof(PeGrpIconDirEntry);
+    const size_t count = (std::min)(static_cast<size_t>(dir.count), max_entries);
+    if (count == 0) {
+        return std::nullopt;
+    }
+
+    bool have_best = false;
+    bool best_is_ge = false;
+    uint32_t best_diff = (std::numeric_limits<uint32_t>::max)();
+    uint32_t best_dim = 0;
+    uint16_t best_bpp = 0;
+    uint32_t best_bytes = 0;
+    uint16_t best_id = 0;
+    uint32_t best_w = 0;
+    uint32_t best_h = 0;
+
+    for (size_t i = 0; i < count; ++i) {
+        PeGrpIconDirEntry e{};
+        std::memcpy(
+            &e,
+            grp_bytes + sizeof(PeGrpIconDir) + i * sizeof(PeGrpIconDirEntry),
+            sizeof(e));
+        const uint32_t w = (e.width == 0) ? 256u : static_cast<uint32_t>(e.width);
+        const uint32_t h = (e.height == 0) ? 256u : static_cast<uint32_t>(e.height);
+        const uint32_t dim = (std::max)(w, h);
+        const bool is_ge = (dim >= target_px);
+        const uint32_t diff = is_ge ? (dim - target_px) : (target_px - dim);
+
+        bool better = false;
+        if (!have_best) {
+            better = true;
+        } else if (is_ge != best_is_ge) {
+            better = is_ge;
+        } else if (is_ge) {
+            if (diff != best_diff) {
+                better = (diff < best_diff);
+            } else if (e.bit_count != best_bpp) {
+                better = (e.bit_count > best_bpp);
+            } else {
+                better = (e.bytes_in_res > best_bytes);
+            }
+        } else {
+            if (dim != best_dim) {
+                better = (dim > best_dim);
+            } else if (e.bit_count != best_bpp) {
+                better = (e.bit_count > best_bpp);
+            } else {
+                better = (e.bytes_in_res > best_bytes);
+            }
+        }
+
+        if (better) {
+            have_best = true;
+            best_is_ge = is_ge;
+            best_diff = diff;
+            best_dim = dim;
+            best_bpp = e.bit_count;
+            best_bytes = e.bytes_in_res;
+            best_id = e.id;
+            best_w = w;
+            best_h = h;
+        }
+    }
+
+    if (!have_best || best_w == 0 || best_h == 0) {
+        return std::nullopt;
+    }
+
+    HRSRC icon_res = ::FindResourceW(hmod, MAKEINTRESOURCEW(best_id), RT_ICON);
+    if (icon_res == nullptr) {
+        return std::nullopt;
+    }
+    const DWORD icon_size = ::SizeofResource(hmod, icon_res);
+    HGLOBAL icon_loaded = ::LoadResource(hmod, icon_res);
+    const auto* icon_bytes =
+        (icon_loaded != nullptr) ? static_cast<const uint8_t*>(::LockResource(icon_loaded)) : nullptr;
+    if (icon_bytes == nullptr || icon_size < 16) {
+        return std::nullopt;
+    }
+
+    // PNG-compressed icon resource (standard for 256px Vista+ icons)
+    static constexpr uint8_t kPngMagic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (icon_size >= sizeof(kPngMagic) &&
+        std::memcmp(icon_bytes, kPngMagic, sizeof(kPngMagic)) == 0) {
+        auto decoded = core::TextureResourcePool::DecodeWicMemoryToCpuPixels(
+            icon_bytes, icon_size, target_px, target_px);
+        if (decoded.IsOk() && decoded.Value().IsValid()) {
+            return std::move(decoded.Value());
+        }
+        return std::nullopt;
+    }
+
+    // Uncompressed DIB icon resource: instantiate at its native dimensions (zero GDI scaling),
+    // then downscale cleanly to exact target_px via WIC HighQualityCubic.
+    HICON hicon = ::CreateIconFromResourceEx(
+        const_cast<PBYTE>(icon_bytes),
+        icon_size,
+        TRUE,
+        0x00030000,
+        static_cast<int>(best_w),
+        static_cast<int>(best_h),
+        LR_DEFAULTCOLOR);
+    if (hicon == nullptr) {
+        return std::nullopt;
+    }
+    auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, target_px);
+    ::DestroyIcon(hicon);
+    if (conv.IsOk() && conv.Value().IsValid()) {
+        return std::move(conv.Value());
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::wstring TrimMenuWhitespace(std::wstring_view sv) {
+    size_t start = 0;
+    while (start < sv.size() && (sv[start] == L' ' || sv[start] == L'\t' ||
+                                 sv[start] == L'\r' || sv[start] == L'\n')) {
+        ++start;
+    }
+    size_t end = sv.size();
+    while (end > start && (sv[end - 1] == L' ' || sv[end - 1] == L'\t' ||
+                           sv[end - 1] == L'\r' || sv[end - 1] == L'\n')) {
+        --end;
+    }
+    return std::wstring(sv.substr(start, end - start));
+}
+
+} // namespace
+
+std::wstring TaskbarContextMenus::ResolveGroupAppDisplayName(const TaskbarAppGroup& group) const {
+    const bool is_inproc_file_manager =
+        (group.aumid == kFileManagerAumid) ||
+        (group.pinned_item.aumid == kFileManagerAumid) ||
+        (group.pinned_item.id == "builtin-filemgr");
+    const bool is_inproc_settings = IsSettingsGroupMenu(group);
+    const bool is_control_panel_group = IsControlPanelGroupMenu(group);
+
+    if (group.is_pinned && !group.pinned_item.name.empty()) {
+        return group.pinned_item.name;
+    }
+    if (is_inproc_file_manager) {
+        return SelectZhEn(L"文件资源管理器", L"File Explorer");
+    }
+    if (is_control_panel_group) {
+        return SelectZhEn(L"控制面板", L"Control Panel");
+    }
+    if (is_inproc_settings) {
+        return SelectZhEn(L"设置", L"Settings");
+    }
+
+    // For unpinned running apps, resolve the canonical app name rather than the active window title.
+    if (ctx_.appCatalog != nullptr) {
+        std::vector<shell_view::CatalogAppEntry> entries;
+        bool indexing = false;
+        if (ctx_.appCatalog->QueryInstalledApps(entries, indexing)) {
+            for (const auto& entry : entries) {
+                if (entry.name.empty()) {
+                    continue;
+                }
+                if (!group.aumid.empty() &&
+                    EqualsCaseInsensitiveAsciiW(entry.action_path, group.aumid)) {
+                    return entry.name;
+                }
+                if (!group.exe_or_target_path.empty() &&
+                    (EqualsCaseInsensitiveAsciiW(entry.target_exe_path, group.exe_or_target_path) ||
+                     EqualsCaseInsensitiveAsciiW(entry.action_path, group.exe_or_target_path))) {
+                    return entry.name;
+                }
+            }
+        }
+    }
+
+    if (group.is_uwp && !group.aumid.empty()) {
+        const std::wstring apps_path = L"shell:AppsFolder\\" + group.aumid;
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        if (SUCCEEDED(::SHCreateItemFromParsingName(
+                apps_path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+            item) {
+            PWSTR raw_name = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &raw_name)) &&
+                raw_name != nullptr) {
+                std::wstring resolved = TrimMenuWhitespace(raw_name);
+                ::CoTaskMemFree(raw_name);
+                if (!resolved.empty()) {
+                    return resolved;
+                }
+            }
+        }
+    }
+
+    if (!group.exe_or_target_path.empty()) {
+        const auto remote =
+            shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(
+                group.exe_or_target_path);
+        if (!remote.is_remote) {
+            Microsoft::WRL::ComPtr<IShellItem2> item2;
+            if (SUCCEEDED(::SHCreateItemFromParsingName(
+                    group.exe_or_target_path.c_str(), nullptr, IID_PPV_ARGS(&item2))) &&
+                item2) {
+                PWSTR desc = nullptr;
+                if (SUCCEEDED(item2->GetString(PKEY_FileDescription, &desc)) && desc != nullptr) {
+                    std::wstring resolved = TrimMenuWhitespace(desc);
+                    ::CoTaskMemFree(desc);
+                    if (!resolved.empty()) {
+                        return resolved;
+                    }
+                }
+            }
+        }
+        std::wstring stem = std::filesystem::path(group.exe_or_target_path).stem().wstring();
+        if (!stem.empty()) {
+            return stem;
+        }
+    }
+
+    if (!group.display_name.empty()) {
+        return group.display_name;
+    }
+    return SelectZhEn(L"打开", L"Open");
+}
+
+Microsoft::WRL::ComPtr<ID2D1Bitmap1> TaskbarContextMenus::ResolveGroupAppIconBitmap(
+    const TaskbarAppGroup& group,
+    uint32_t icon_px) {
+    if (ctx_.texturePool == nullptr) {
+        return nullptr;
+    }
+
+    auto make_comptr = [](ID2D1Bitmap1* raw) -> Microsoft::WRL::ComPtr<ID2D1Bitmap1> {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> ptr;
+        if (raw != nullptr) {
+            ptr = raw;
+        }
+        return ptr;
+    };
+
+    auto resolve_runtime_fallback = [&]() -> Microsoft::WRL::ComPtr<ID2D1Bitmap1> {
+        if (const auto* primary = group.GetPrimaryInstance();
+            primary != nullptr && primary->runtime_icon_bitmap.IsValid()) {
+            const uint64_t key = primary->runtime_icon_bitmap.pixel_hash ^ 0x544249434F4EULL;
+            if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(key)) {
+                return make_comptr(existing);
+            }
+            core::CpuBitmapData cpu{};
+            cpu.width = static_cast<uint32_t>(primary->runtime_icon_bitmap.width);
+            cpu.height = static_cast<uint32_t>(primary->runtime_icon_bitmap.height);
+            cpu.stride = cpu.width * 4u;
+            cpu.shared_pixels_pbgra = primary->runtime_icon_bitmap.premultiplied_bgra.SharedPtr();
+            return make_comptr(ctx_.texturePool->PutTextureFromPixels(
+                key, cpu, core::TextureCacheTier::DynamicLru, false));
+        }
+        return nullptr;
+    };
+
+    if (group.has_dynamic_runtime_icon) {
+        if (auto dyn_bmp = resolve_runtime_fallback()) {
+            return dyn_bmp;
+        }
+    }
+
+    const bool is_file_manager_group =
+        (group.aumid == kFileManagerAumid) ||
+        (group.pinned_item.aumid == kFileManagerAumid) ||
+        (group.pinned_item.id == "builtin-filemgr");
+    const bool is_control_panel_group = IsControlPanelGroupMenu(group);
+    const bool is_settings_group = IsSettingsGroupMenu(group);
+    const bool skip_stale_control_panel_cache =
+        is_control_panel_group && IsExplorerBinaryTargetMenu(group.pinned_item.target);
+
+    // 1. Pinned 256px PNG cache decoded directly to exact icon_px
+    if (!is_file_manager_group && !skip_stale_control_panel_cache &&
+        group.is_pinned && ctx_.pinnedMgr != nullptr && !group.pinned_item.icon_cache.empty()) {
+        const std::filesystem::path cached_png =
+            ctx_.pinnedMgr->ResolveCachedIconFullPath(group.pinned_item);
+        if (!cached_png.empty()) {
+            const uint64_t key =
+                core::TextureResourcePool::ComputeTextureKey(cached_png.wstring(), icon_px);
+            if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(key)) {
+                return make_comptr(existing);
+            }
+            auto decoded = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                cached_png, icon_px, icon_px);
+            if (decoded.IsOk() && decoded.Value().IsValid()) {
+                return make_comptr(ctx_.texturePool->PutTextureFromPixels(
+                    key, decoded.Value(), core::TextureCacheTier::DynamicLru));
+            }
+        }
+    }
+
+    // 2. High-DPI IconExtractionPipeline (exact icon_px, SIIGBF_BIGGERSIZEOK, unplated UWP MRT)
+    if (ctx_.iconPipeline != nullptr) {
+        shell_view::IconExtractionRequest req{};
+        if (is_file_manager_group) {
+            wchar_t win_dir[MAX_PATH]{};
+            const UINT len = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
+            req.path_or_aumid = (len > 0 && len < MAX_PATH)
+                                    ? (std::wstring(win_dir, len) + L"\\explorer.exe")
+                                    : L"C:\\Windows\\explorer.exe";
+            req.is_uwp_aumid = false;
+        } else if (is_control_panel_group) {
+            req.path_or_aumid = std::wstring(shell_view::kVirtualPathControlPanel);
+            req.is_uwp_aumid = false;
+        } else if (is_settings_group) {
+            req.path_or_aumid = kSettingsAumid;
+            req.is_uwp_aumid = false;
+        } else {
+            req.path_or_aumid =
+                (!group.aumid.empty() && group.is_uwp)
+                    ? group.aumid
+                    : (!group.exe_or_target_path.empty() ? group.exe_or_target_path
+                                                         : group.pinned_item.target);
+            req.is_uwp_aumid = group.is_uwp && !group.aumid.empty();
+            if (group.pinned_item.type == "folder") {
+                req.item_kind = shell_view::ShellItemKind::Directory;
+            }
+        }
+        req.target_size_px = icon_px;
+        req.allow_content_thumbnail = false;
+        req.suppress_auto_overlays = true;
+
+        if (!req.path_or_aumid.empty()) {
+            const bool is_remote =
+                !req.is_uwp_aumid &&
+                shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(
+                    req.path_or_aumid)
+                    .is_remote;
+            if (!is_remote) {
+                const uint64_t pipe_key = ctx_.iconPipeline->ComputeRequestKey(req);
+                if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(pipe_key)) {
+                    return make_comptr(existing);
+                }
+                auto cpu_res = shell_view::IconExtractionPipeline::ExtractIconCpuBitmapSync(req);
+                if (cpu_res.IsOk() && cpu_res.Value().IsValid()) {
+                    return make_comptr(ctx_.texturePool->PutTextureFromPixels(
+                        pipe_key, cpu_res.Value(), core::TextureCacheTier::DynamicLru));
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to runtime window HICON bitmap
+    return resolve_runtime_fallback();
+}
+
+Microsoft::WRL::ComPtr<ID2D1Bitmap1> TaskbarContextMenus::ResolveJumpListIconBitmap(
+    const JumpListEntry& entry,
+    uint32_t icon_px) {
+    if (ctx_.texturePool == nullptr) {
+        return nullptr;
+    }
+
+    auto make_comptr = [](ID2D1Bitmap1* raw) -> Microsoft::WRL::ComPtr<ID2D1Bitmap1> {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> ptr;
+        if (raw != nullptr) {
+            ptr = raw;
+        }
+        return ptr;
+    };
+
+    if (!entry.icon_location.empty()) {
+        const auto remote =
+            shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(entry.icon_location);
+        if (remote.is_remote) {
+            return nullptr;
+        }
+
+        const std::wstring key_str =
+            L"jl|" + entry.icon_location + L"|" + std::to_wstring(entry.icon_index);
+        const uint64_t key = core::TextureResourcePool::ComputeTextureKey(key_str, icon_px);
+        if (auto* cached = ctx_.texturePool->FindTexture(key)) {
+            return make_comptr(cached);
+        }
+
+        const std::wstring ext = std::filesystem::path(entry.icon_location).extension().wstring();
+        const bool is_raster_image =
+            EqualsCaseInsensitiveAsciiW(ext, L".png") ||
+            EqualsCaseInsensitiveAsciiW(ext, L".jpg") ||
+            EqualsCaseInsensitiveAsciiW(ext, L".jpeg") ||
+            EqualsCaseInsensitiveAsciiW(ext, L".bmp") ||
+            EqualsCaseInsensitiveAsciiW(ext, L".webp");
+        const bool is_ico_file =
+            EqualsCaseInsensitiveAsciiW(ext, L".ico") && entry.icon_index == 0;
+
+        if (is_raster_image || is_ico_file) {
+            auto decoded = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+                std::filesystem::path(entry.icon_location), icon_px, icon_px);
+            if (decoded.IsOk() && decoded.Value().IsValid()) {
+                return make_comptr(ctx_.texturePool->PutTextureFromPixels(
+                    key, decoded.Value(), core::TextureCacheTier::DynamicLru));
+            }
+            if (is_raster_image) {
+                return nullptr;
+            }
+        }
+
+        std::wstring resolved_module = entry.icon_location;
+        if (resolved_module.find(L'\\') == std::wstring::npos &&
+            resolved_module.find(L'/') == std::wstring::npos) {
+            wchar_t found_buf[MAX_PATH * 2]{};
+            if (::SearchPathW(
+                    nullptr,
+                    resolved_module.c_str(),
+                    nullptr,
+                    static_cast<DWORD>(std::size(found_buf)),
+                    found_buf,
+                    nullptr) > 0) {
+                resolved_module.assign(found_buf);
+            }
+        }
+
+        if (auto crisp = TryExtractCrispModuleIconPixels(resolved_module, entry.icon_index, icon_px);
+            crisp.has_value() && crisp->IsValid()) {
+            return make_comptr(ctx_.texturePool->PutTextureFromPixels(
+                key, *crisp, core::TextureCacheTier::DynamicLru));
+        }
+
+        HICON hicon = nullptr;
+        if (FAILED(::SHDefExtractIconW(
+                resolved_module.c_str(),
+                entry.icon_index,
+                0,
+                &hicon,
+                nullptr,
+                icon_px)) ||
+            hicon == nullptr) {
+            hicon = nullptr;
+            const UINT extracted = ::PrivateExtractIconsW(
+                resolved_module.c_str(),
+                entry.icon_index,
+                static_cast<int>(icon_px),
+                static_cast<int>(icon_px),
+                &hicon,
+                nullptr,
+                1,
+                LR_DEFAULTCOLOR);
+            if ((extracted == 0 || extracted == static_cast<UINT>(-1) || hicon == nullptr) &&
+                entry.icon_index >= 0) {
+                hicon = nullptr;
+                (void)::ExtractIconExW(resolved_module.c_str(), entry.icon_index, nullptr, &hicon, 1);
+            }
+        }
+        if (hicon != nullptr) {
+            auto* bmp = ctx_.texturePool->PutTextureFromHIcon(
+                key, hicon, icon_px, core::TextureCacheTier::DynamicLru);
+            ::DestroyIcon(hicon);
+            return make_comptr(bmp);
+        }
+        return nullptr;
+    }
+
+    if (!entry.target_path.empty() && entry.uwp_aumid.empty()) {
+        const auto remote =
+            shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(entry.target_path);
+        if (remote.is_remote) {
+            return nullptr;
+        }
+        shell_view::IconExtractionRequest req{};
+        req.path_or_aumid = entry.target_path;
+        req.target_size_px = icon_px;
+        req.allow_content_thumbnail = false;
+        req.suppress_auto_overlays = true;
+
+        const uint64_t key =
+            (ctx_.iconPipeline != nullptr)
+                ? ctx_.iconPipeline->ComputeRequestKey(req)
+                : core::TextureResourcePool::ComputeTextureKey(L"jlt|" + entry.target_path, icon_px);
+        if (auto* cached = ctx_.texturePool->FindTexture(key)) {
+            return make_comptr(cached);
+        }
+        auto cpu_res = shell_view::IconExtractionPipeline::ExtractIconCpuBitmapSync(req);
+        if (cpu_res.IsOk() && cpu_res.Value().IsValid()) {
+            return make_comptr(ctx_.texturePool->PutTextureFromPixels(
+                key, cpu_res.Value(), core::TextureCacheTier::DynamicLru));
+        }
+    }
+
+    return nullptr;
+}
+
+void TaskbarContextMenus::InvokeJumpListEntry(
+    const JumpListEntry& entry,
+    HMONITOR target_monitor) {
+    if (!entry.uwp_aumid.empty()) {
+        os::ProcessLauncher::LaunchUwpByAumidAsync(
+            entry.uwp_aumid,
+            entry.arguments,
+            nullptr,
+            target_monitor);
+        return;
+    }
+    if (entry.target_path.empty()) {
+        return;
+    }
+
+    os::LaunchRequest req{};
+    req.target = entry.target_path;
+    req.arguments = entry.arguments;
+    req.working_dir = entry.working_dir;
+    req.kind = os::LaunchTargetKind::AutoDetect;
+    req.run_as_admin = entry.run_as_admin;
+    req.show_cmd = (entry.show_cmd > 0) ? entry.show_cmd : SW_SHOWNORMAL;
+    req.target_monitor = target_monitor;
+    os::ProcessLauncher::LaunchAsync(std::move(req));
 }
 
 // ============================================================================
@@ -2850,7 +3745,7 @@ bool TaskbarContextMenus::HandleKeyDown(WPARAM vk) {
         std::vector<size_t> selectable;
         selectable.reserve(items_.size());
         for (size_t i = 0; i < items_.size(); ++i) {
-            if (!items_[i].is_separator) {
+            if (!items_[i].IsNonInteractive()) {
                 selectable.push_back(i);
             }
         }
@@ -2872,6 +3767,9 @@ bool TaskbarContextMenus::HandleKeyDown(WPARAM vk) {
             const size_t n = selectable.size();
             const size_t next_pos = (delta < 0) ? ((pos + n - 1) % n) : ((pos + 1) % n);
             hovered_index_ = selectable[next_pos];
+        }
+        if (hovered_index_.has_value()) {
+            EnsureRootItemVisible(*hovered_index_);
         }
         if (list_widget_) {
             list_widget_->Invalidate();
@@ -2919,7 +3817,7 @@ bool TaskbarContextMenus::HandleKeyDown(WPARAM vk) {
         const wchar_t target_ch = static_cast<wchar_t>(vk);
         for (size_t i = 0; i < items_.size(); ++i) {
             const auto& item = items_[i];
-            if (item.is_separator || item.mnemonic_key != target_ch) {
+            if (item.IsNonInteractive() || item.mnemonic_key != target_ch) {
                 continue;
             }
             if (!item.submenu_items.empty()) {
@@ -2955,7 +3853,12 @@ std::optional<LRESULT> TaskbarContextMenus::HandleMessage(
             is_mouse_inside_ = false;
             NotifyCombinedHoverState();
         }
-    } else if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+    } else if (msg == WM_MOUSEWHEEL) {
+        if (IsRootScrollable()) {
+            HandleRootWheelInput(GET_WHEEL_DELTA_WPARAM(wparam));
+        }
+        return 0;
+    } else if (msg == WM_MOUSEHWHEEL) {
         return 0;
     } else if (msg == WM_KEYDOWN) {
         (void)HandleKeyDown(wparam);
@@ -3079,19 +3982,29 @@ LRESULT CALLBACK TaskbarContextMenus::ThreadMouseHookProc(
     if (code == HC_ACTION && lparam != 0 &&
         g_hooked_taskbar_menu != nullptr && g_hooked_taskbar_menu->IsMenuOpen() &&
         (wparam == WM_MOUSEWHEEL || wparam == WM_MOUSEHWHEEL)) {
-        if (wparam == WM_MOUSEWHEEL &&
-            g_hooked_taskbar_menu->submenu_window_ &&
-            g_hooked_taskbar_menu->submenu_window_->IsOpen() &&
-            g_hooked_taskbar_menu->submenu_window_->IsScrollable()) {
+        if (wparam == WM_MOUSEWHEEL) {
             const auto* mhs = reinterpret_cast<const MOUSEHOOKSTRUCT*>(lparam);
             const PointI pt{mhs->pt.x, mhs->pt.y};
-            if (g_hooked_taskbar_menu->submenu_window_->GetWindowBounds().Contains(pt)) {
+            if (g_hooked_taskbar_menu->submenu_window_ &&
+                g_hooked_taskbar_menu->submenu_window_->IsOpen() &&
+                g_hooked_taskbar_menu->submenu_window_->IsScrollable() &&
+                g_hooked_taskbar_menu->submenu_window_->GetWindowBounds().Contains(pt)) {
                 if (mhs->hwnd == g_hooked_taskbar_menu->submenu_window_->GetHwnd()) {
                     return ::CallNextHookEx(cur_hook, code, wparam, lparam);
                 }
                 const auto* mhs_ex = reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lparam);
                 const int16_t wheel_raw = static_cast<int16_t>(HIWORD(mhs_ex->mouseData));
                 g_hooked_taskbar_menu->submenu_window_->HandleWheelInput(wheel_raw);
+                return 1;
+            }
+            if (g_hooked_taskbar_menu->IsRootScrollable() &&
+                g_hooked_taskbar_menu->GetWindowBounds().Contains(pt)) {
+                if (mhs->hwnd == g_hooked_taskbar_menu->GetHwnd()) {
+                    return ::CallNextHookEx(cur_hook, code, wparam, lparam);
+                }
+                const auto* mhs_ex = reinterpret_cast<const MOUSEHOOKSTRUCTEX*>(lparam);
+                const int16_t wheel_raw = static_cast<int16_t>(HIWORD(mhs_ex->mouseData));
+                g_hooked_taskbar_menu->HandleRootWheelInput(wheel_raw);
                 return 1;
             }
         }

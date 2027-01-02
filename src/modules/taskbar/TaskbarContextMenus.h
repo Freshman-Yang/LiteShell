@@ -5,7 +5,9 @@
 #include "core/bus/EventBus.h"
 #include "core/bus/IShellModule.h"
 #include "core/render/SwapChainSurface.h"
+#include "ui/SmoothScrollController.h"
 #include "ui/Widget.h"
+#include "JumpListReader.h"
 #include "WindowTracker.h"
 
 namespace liteshell::modules::taskbar {
@@ -32,6 +34,7 @@ public:
     inline static constexpr float kMenuWidthAppDip = 160.0f;
     inline static constexpr float kMenuWidthBlankDip = 96.0f;
     inline static constexpr float kItemHeightDip = 32.0f;
+    inline static constexpr float kHeaderHeightDip = 24.0f;
     inline static constexpr float kSeparatorHeightDip = 9.0f;
     inline static constexpr float kOuterPaddingDip = 6.0f;
     inline static constexpr float kItemCornerRadiusDip = 5.0f;
@@ -141,16 +144,22 @@ private:
 
     struct MenuItemEntry {
         bool is_separator = false;
+        bool is_header = false;
         std::wstring label;
         std::wstring shortcut_hint;
         wchar_t mnemonic_key = 0; // Uppercase ASCII 'A'..'Z' mnemonic for Win+X keyboard dispatch
         core::FluentIconGlyph icon = core::FluentIconGlyph::Document;
         bool has_icon = false;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap_icon;
         bool is_checked = false;
         bool is_danger = false;
         RectF item_rect_dip{};
         std::function<void()> on_invoke;
         std::vector<MenuItemEntry> submenu_items;
+
+        [[nodiscard]] bool IsNonInteractive() const noexcept {
+            return is_separator || is_header;
+        }
     };
 
     class MenuListWidget;
@@ -181,6 +190,20 @@ private:
         const RectI& anchor_rect,
         HMONITOR monitor);
     void PaintMenuFrame();
+    [[nodiscard]] bool IsRootScrollable() const noexcept {
+        return max_scroll_y_dip_ > 0.5f && list_widget_ != nullptr;
+    }
+    void HandleRootWheelInput(int16_t raw_delta);
+    void EnsureRootItemVisible(size_t index) noexcept;
+
+    [[nodiscard]] std::wstring ResolveGroupAppDisplayName(const TaskbarAppGroup& group) const;
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID2D1Bitmap1> ResolveGroupAppIconBitmap(
+        const TaskbarAppGroup& group,
+        uint32_t icon_px);
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID2D1Bitmap1> ResolveJumpListIconBitmap(
+        const JumpListEntry& entry,
+        uint32_t icon_px);
+    static void InvokeJumpListEntry(const JumpListEntry& entry, HMONITOR target_monitor);
 
     // Action executors
     void LaunchPreferredTerminal(bool as_admin, HMONITOR target_monitor = nullptr);
@@ -209,6 +232,9 @@ private:
     std::optional<size_t> hovered_index_;
     std::optional<size_t> pressed_index_;
     std::optional<size_t> open_submenu_parent_index_;
+    float scroll_y_dip_ = 0.0f;
+    float max_scroll_y_dip_ = 0.0f;
+    ui::SmoothScrollController smooth_scroll_;
     PointI last_observed_cursor_pt_{-32000, -32000};
     std::unique_ptr<SubmenuPopupWindow> submenu_window_;
 
