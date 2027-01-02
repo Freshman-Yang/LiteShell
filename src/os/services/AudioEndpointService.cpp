@@ -215,12 +215,12 @@ public:
         init_attempted_ = false;
     }
 
-    void SetPersistedDefaultEndpoint(
+    bool SetPersistedDefaultEndpoint(
         DWORD process_id,
         EDataFlow flow,
         std::wstring_view mm_device_id) noexcept {
         if (process_id == 0 || !EnsureInitialized()) {
-            return;
+            return false;
         }
         HSTRING device_hstr = nullptr;
         if (!mm_device_id.empty()) {
@@ -229,22 +229,28 @@ public:
                     formatted.c_str(),
                     static_cast<UINT32>(formatted.size()),
                     &device_hstr))) {
-                return;
+                return false;
             }
         }
 
+        bool any_succeeded = false;
         constexpr std::array<ERole, 3> kRoles = {eConsole, eMultimedia, eCommunications};
         for (ERole role : kRoles) {
+            HRESULT hr = E_FAIL;
             if (v21h2_) {
-                (void)v21h2_->SetPersistedDefaultAudioEndpoint(process_id, flow, role, device_hstr);
+                hr = v21h2_->SetPersistedDefaultAudioEndpoint(process_id, flow, role, device_hstr);
             } else if (vwin10_) {
-                (void)vwin10_->SetPersistedDefaultAudioEndpoint(process_id, flow, role, device_hstr);
+                hr = vwin10_->SetPersistedDefaultAudioEndpoint(process_id, flow, role, device_hstr);
+            }
+            if (SUCCEEDED(hr)) {
+                any_succeeded = true;
             }
         }
 
         if (device_hstr != nullptr) {
             ::WindowsDeleteString(device_hstr);
         }
+        return any_succeeded;
     }
 
     [[nodiscard]] std::wstring GetPersistedDefaultEndpoint(
@@ -543,6 +549,7 @@ private:
         return {};
     }
 
+    const DWORD self_pid = ::GetCurrentProcessId();
     std::vector<AudioAppSessionInfo> sessions;
     std::unordered_map<std::wstring, size_t> key_to_index;
     std::unordered_map<std::wstring, std::vector<DWORD>> key_to_pids;
@@ -605,6 +612,9 @@ private:
 
             DWORD pid = 0;
             (void)ctrl2->GetProcessId(&pid);
+            if (!is_system_sounds && pid != 0 && pid == self_pid) {
+                continue;
+            }
             const bool is_active = (state == AudioSessionStateActive);
 
             float scalar_vol = 1.0f;
@@ -770,9 +780,6 @@ private:
         [](const AudioAppSessionInfo& a, const AudioAppSessionInfo& b) {
             if (a.is_system_sounds != b.is_system_sounds) {
                 return !a.is_system_sounds;
-            }
-            if (a.is_active != b.is_active) {
-                return a.is_active;
             }
             const int cmp = ::CompareStringOrdinal(
                 a.display_name.c_str(),
@@ -1827,12 +1834,18 @@ struct AudioEndpointService::Impl final : public IMMNotificationClient,
             std::lock_guard grp_lock(session_group_mutex_);
             need_build = tracked_session_groups_.empty();
         }
-        if (need_build) {
+        auto rebuild_groups = [&]() {
             std::unordered_map<std::wstring, TrackedSessionGroup> rebuilt;
             (void)EnumerateAppSessionsWithEnumerator(
                 enumerator, &policy_config_client_, &rebuilt);
             std::lock_guard grp_lock(session_group_mutex_);
             tracked_session_groups_ = std::move(rebuilt);
+        };
+
+        bool rebuilt_once = false;
+        if (need_build) {
+            rebuild_groups();
+            rebuilt_once = true;
         }
 
         auto resolve_pids = [&](const std::wstring& session_key) -> std::vector<DWORD> {
@@ -1856,15 +1869,28 @@ struct AudioEndpointService::Impl final : public IMMNotificationClient,
             return pids;
         };
 
-        for (const auto& [session_key, mm_device_id] : output_devices) {
-            for (DWORD pid : resolve_pids(session_key)) {
-                policy_config_client_.SetPersistedDefaultEndpoint(pid, eRender, mm_device_id);
+        auto apply_route = [&](const std::wstring& session_key, EDataFlow flow, const std::wstring& mm_device_id) {
+            auto try_apply = [&]() -> bool {
+                bool any_ok = false;
+                for (DWORD pid : resolve_pids(session_key)) {
+                    if (policy_config_client_.SetPersistedDefaultEndpoint(pid, flow, mm_device_id)) {
+                        any_ok = true;
+                    }
+                }
+                return any_ok;
+            };
+            if (!try_apply() && !rebuilt_once) {
+                rebuild_groups();
+                rebuilt_once = true;
+                (void)try_apply();
             }
+        };
+
+        for (const auto& [session_key, mm_device_id] : output_devices) {
+            apply_route(session_key, eRender, mm_device_id);
         }
         for (const auto& [session_key, mm_device_id] : input_devices) {
-            for (DWORD pid : resolve_pids(session_key)) {
-                policy_config_client_.SetPersistedDefaultEndpoint(pid, eCapture, mm_device_id);
-            }
+            apply_route(session_key, eCapture, mm_device_id);
         }
     }
 

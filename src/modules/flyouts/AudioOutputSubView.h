@@ -33,7 +33,11 @@ public:
     inline static constexpr float kSectionCaptionGapDip = 4.0f;
     inline static constexpr float kSectionGapDip = 12.0f;
     inline static constexpr float kAppCardHeightDip = 54.0f;
-    inline static constexpr float kAppRoutingPanelHeightDip = 72.0f;
+    inline static constexpr float kAppRoutingRowHeightDip = 28.0f;
+    inline static constexpr float kAppRoutingRowGapDip = 2.0f;
+    inline static constexpr float kAppOptionRowHeightDip = 30.0f;
+    inline static constexpr float kAppOptionRowGapDip = 2.0f;
+    inline static constexpr float kAppRoutingHintHeightDip = 18.0f;
     inline static constexpr float kAppCardGapDip = 6.0f;
     inline static constexpr float kAppTopLineHeightDip = 20.0f;
     inline static constexpr float kAppSliderHeightDip = 26.0f;
@@ -96,13 +100,32 @@ private:
         AppExpandToggle = 2,
         AppOutputDevicePill = 3,
         AppInputDevicePill = 4,
+        AppOutputOptionRow = 5,
+        AppInputOptionRow = 6,
+    };
+
+    enum class ExpandedRoutingPicker : uint8_t {
+        None = 0,
+        Output = 1,
+        Input = 2,
     };
 
     struct ViewportHit {
         ViewportHitKind kind = ViewportHitKind::OutputDeviceRow;
         size_t index = 0;
+        size_t sub_index = 0; // For App*OptionRow: 0 = Default, 1..N = device index + 1
 
         bool operator==(const ViewportHit&) const noexcept = default;
+    };
+
+    struct AppRoutingLayout {
+        RectF output_pill_rc{};
+        RectF input_pill_rc{};
+        float options_top_y = 0.0f;
+        size_t option_count = 0;
+        bool options_are_output = true;
+        RectF hint_rc{};
+        float total_panel_h = 0.0f;
     };
 
     struct SectionMetrics {
@@ -136,11 +159,10 @@ private:
                !expanded_session_key_.empty() &&
                session.session_id == expanded_session_key_;
     }
-    [[nodiscard]] float GetAppCardHeight(const AudioAppSessionInfo& session) const noexcept {
-        return IsSessionExpanded(session)
-            ? (kAppCardHeightDip + kAppRoutingPanelHeightDip)
-            : kAppCardHeightDip;
-    }
+    [[nodiscard]] AppRoutingLayout ComputeAppRoutingLayout(
+        const RectF& card_rc,
+        const AudioAppSessionInfo& session) const noexcept;
+    [[nodiscard]] float GetAppCardHeight(const AudioAppSessionInfo& session) const noexcept;
     [[nodiscard]] static FluentIconGlyph SelectOutputVolumeGlyph(
         int32_t volume_percent,
         bool is_muted,
@@ -150,7 +172,14 @@ private:
     [[nodiscard]] float GetMaxScrollY() const noexcept;
     [[nodiscard]] RectF GetScrollbarTrackRectLocal() const noexcept;
     [[nodiscard]] RectF GetAppExpandButtonRect(const RectF& card_rc) const noexcept;
-    [[nodiscard]] RectF GetAppRoutingPillRect(const RectF& card_rc, bool is_output) const noexcept;
+    [[nodiscard]] RectF GetAppRoutingPillRect(
+        const RectF& card_rc,
+        const AudioAppSessionInfo& session,
+        bool is_output) const noexcept;
+    [[nodiscard]] RectF GetAppRoutingOptionRect(
+        const RectF& card_rc,
+        const AudioAppSessionInfo& session,
+        size_t option_index) const noexcept;
     [[nodiscard]] std::optional<ViewportHit> HitTestViewport(PointF viewport_local_pt) const noexcept;
     [[nodiscard]] RectF GetViewportHitRectLocal(ViewportHit hit) const noexcept;
     [[nodiscard]] std::wstring GetViewportTooltipAt(PointF viewport_local_pt) const;
@@ -167,7 +196,7 @@ private:
     void HandleMicMuteToggled();
     void HandleSessionVolumeChanged(const std::wstring& session_id, SliderControl* slider, float value);
     void HandleSessionMuteToggled(const std::wstring& session_id, SliderControl* slider);
-    void ShowAppDevicePickerMenu(size_t session_index, bool is_output);
+    void ApplyAppRoutingSelection(size_t session_index, bool is_output, size_t option_index);
     void ScrollByWheelDelta(float wheel_delta, int16_t raw_wheel_delta, std::optional<PointF> viewport_cursor_pt);
     void EnsureDeviceRowVisible(ViewportHit hit);
     void EnsureAppCardVisible(size_t session_index);
@@ -196,6 +225,7 @@ private:
     int32_t mic_volume_percent_ = 100;
     std::vector<AudioAppSessionInfo> app_sessions_;
     std::wstring expanded_session_key_;
+    ExpandedRoutingPicker expanded_routing_picker_ = ExpandedRoutingPicker::None;
 
     std::shared_ptr<ButtonControl> back_btn_;
     std::shared_ptr<ButtonControl> refresh_btn_;

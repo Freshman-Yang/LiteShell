@@ -2,7 +2,6 @@
 #include "AudioOutputSubView.h"
 #include "QuickSettingsStyle.h"
 #include "ui/LayoutEngine.h"
-#include "ui/controls/PopupMenuWindow.h"
 
 namespace liteshell::modules {
 
@@ -353,14 +352,10 @@ void AudioOutputSubView::SetSliderStyle(ui::SliderVisualStyle style) {
 
 void AudioOutputSubView::SetDevices(const std::vector<AudioDeviceInfo>& devices) {
     devices_ = devices;
-    if (hovered_hit_.has_value() &&
-        hovered_hit_->kind == ViewportHitKind::OutputDeviceRow &&
-        hovered_hit_->index >= devices_.size()) {
+    if (hovered_hit_.has_value() && !IsViewportHitValid(*hovered_hit_)) {
         hovered_hit_.reset();
     }
-    if (pressed_hit_.has_value() &&
-        pressed_hit_->kind == ViewportHitKind::OutputDeviceRow &&
-        pressed_hit_->index >= devices_.size()) {
+    if (pressed_hit_.has_value() && !IsViewportHitValid(*pressed_hit_)) {
         pressed_hit_.reset();
     }
     SyncOutputSliderVisuals();
@@ -385,14 +380,10 @@ void AudioOutputSubView::SetOutputState(
         output_volume_percent_ = std::clamp(output_volume_percent, 0, 100);
     }
 
-    if (hovered_hit_.has_value() &&
-        hovered_hit_->kind == ViewportHitKind::OutputDeviceRow &&
-        hovered_hit_->index >= devices_.size()) {
+    if (hovered_hit_.has_value() && !IsViewportHitValid(*hovered_hit_)) {
         hovered_hit_.reset();
     }
-    if (pressed_hit_.has_value() &&
-        pressed_hit_->kind == ViewportHitKind::OutputDeviceRow &&
-        pressed_hit_->index >= devices_.size()) {
+    if (pressed_hit_.has_value() && !IsViewportHitValid(*pressed_hit_)) {
         pressed_hit_.reset();
     }
 
@@ -418,14 +409,10 @@ void AudioOutputSubView::SetCaptureState(
         mic_volume_percent_ = std::clamp(mic_volume_percent, 0, 100);
     }
 
-    if (hovered_hit_.has_value() &&
-        hovered_hit_->kind == ViewportHitKind::CaptureDeviceRow &&
-        hovered_hit_->index >= capture_devices_.size()) {
+    if (hovered_hit_.has_value() && !IsViewportHitValid(*hovered_hit_)) {
         hovered_hit_.reset();
     }
-    if (pressed_hit_.has_value() &&
-        pressed_hit_->kind == ViewportHitKind::CaptureDeviceRow &&
-        pressed_hit_->index >= capture_devices_.size()) {
+    if (pressed_hit_.has_value() && !IsViewportHitValid(*pressed_hit_)) {
         pressed_hit_.reset();
     }
 
@@ -461,12 +448,15 @@ void AudioOutputSubView::SetAppSessions(const std::vector<AudioAppSessionInfo>& 
 
     if (!expanded_still_exists) {
         expanded_session_key_.clear();
+        expanded_routing_picker_ = ExpandedRoutingPicker::None;
     }
 
     auto is_app_hit = [](ViewportHitKind k) noexcept {
         return k == ViewportHitKind::AppExpandToggle ||
                k == ViewportHitKind::AppOutputDevicePill ||
-               k == ViewportHitKind::AppInputDevicePill;
+               k == ViewportHitKind::AppInputDevicePill ||
+               k == ViewportHitKind::AppOutputOptionRow ||
+               k == ViewportHitKind::AppInputOptionRow;
     };
     if (hovered_hit_.has_value() &&
         is_app_hit(hovered_hit_->kind) &&
@@ -491,7 +481,10 @@ void AudioOutputSubView::SetAppSessions(const std::vector<AudioAppSessionInfo>& 
 void AudioOutputSubView::UpdatePeakMeters(const os::AudioPeakMeterSnapshot& peaks) {
     auto smooth_peak = [](float raw, float prev) noexcept -> float {
         const float clamped = std::isfinite(raw) ? std::clamp(raw, 0.0f, 1.0f) : 0.0f;
-        float smoothed = (clamped >= prev) ? clamped : (prev * 0.78f);
+        const float target = (clamped > 0.005f) ? std::pow(clamped, 0.72f) : 0.0f;
+        float smoothed = (target >= prev)
+            ? (prev + (target - prev) * 0.45f)
+            : (prev * 0.89f);
         if (smoothed < 0.005f) {
             smoothed = 0.0f;
         }
@@ -572,6 +565,7 @@ void AudioOutputSubView::OnSubViewShown() {
     pressed_hit_.reset();
     scrollbar_.Reset();
     expanded_session_key_.clear();
+    expanded_routing_picker_ = ExpandedRoutingPicker::None;
     if (refresh_btn_) {
         refresh_btn_->SetTooltipText(TrZhEnC(L"刷新", L"Refresh"));
     }
@@ -604,9 +598,7 @@ void AudioOutputSubView::OnSubViewHidden() {
     }
     hovered_hit_.reset();
     pressed_hit_.reset();
-    if (WidgetHost* host = GetHost(); host != nullptr && host->GetHwnd() != nullptr) {
-        ui::PopupMenuWindow::Shared().DismissIfOwnedBy(host->GetHwnd());
-    }
+    expanded_routing_picker_ = ExpandedRoutingPicker::None;
 }
 
 AudioOutputSubView::SectionMetrics AudioOutputSubView::ComputeSectionMetrics() const noexcept {
@@ -725,6 +717,59 @@ void AudioOutputSubView::NotifyContentHeightChangedIfNeeded() {
     }
 }
 
+AudioOutputSubView::AppRoutingLayout AudioOutputSubView::ComputeAppRoutingLayout(
+    const RectF& card_rc,
+    const AudioAppSessionInfo& session) const noexcept {
+    AppRoutingLayout l{};
+    if (!IsSessionExpanded(session)) {
+        return l;
+    }
+
+    float y = card_rc.top + kAppCardHeightDip + 10.0f;
+    l.output_pill_rc = RectF::FromXYWH(card_rc.left, y, card_rc.Width(), kAppRoutingRowHeightDip);
+    y += kAppRoutingRowHeightDip;
+
+    if (expanded_routing_picker_ == ExpandedRoutingPicker::Output) {
+        l.options_top_y = y + 4.0f;
+        l.option_count = 1 + devices_.size();
+        l.options_are_output = true;
+        const float opts_h =
+            static_cast<float>(l.option_count) * kAppOptionRowHeightDip +
+            static_cast<float>(l.option_count - 1) * kAppOptionRowGapDip;
+        y = l.options_top_y + opts_h + 8.0f;
+    } else {
+        y += kAppRoutingRowGapDip;
+    }
+
+    l.input_pill_rc = RectF::FromXYWH(card_rc.left, y, card_rc.Width(), kAppRoutingRowHeightDip);
+    y += kAppRoutingRowHeightDip;
+
+    if (expanded_routing_picker_ == ExpandedRoutingPicker::Input) {
+        l.options_top_y = y + 4.0f;
+        l.option_count = 1 + capture_devices_.size();
+        l.options_are_output = false;
+        const float opts_h =
+            static_cast<float>(l.option_count) * kAppOptionRowHeightDip +
+            static_cast<float>(l.option_count - 1) * kAppOptionRowGapDip;
+        y = l.options_top_y + opts_h + 8.0f;
+    } else {
+        y += 4.0f;
+    }
+
+    l.hint_rc = RectF::FromXYWH(card_rc.left + 4.0f, y, (std::max)(20.0f, card_rc.Width() - 8.0f), kAppRoutingHintHeightDip);
+    y += kAppRoutingHintHeightDip + 6.0f;
+    l.total_panel_h = y - (card_rc.top + kAppCardHeightDip);
+    return l;
+}
+
+float AudioOutputSubView::GetAppCardHeight(const AudioAppSessionInfo& session) const noexcept {
+    if (!IsSessionExpanded(session)) {
+        return kAppCardHeightDip;
+    }
+    const AppRoutingLayout l = ComputeAppRoutingLayout(RectF::FromXYWH(0.0f, 0.0f, 320.0f, 0.0f), session);
+    return kAppCardHeightDip + l.total_panel_h;
+}
+
 RectF AudioOutputSubView::GetAppExpandButtonRect(const RectF& card_rc) const noexcept {
     const float top_line_y = card_rc.top + 3.0f;
     const float btn_sz = 22.0f;
@@ -735,14 +780,28 @@ RectF AudioOutputSubView::GetAppExpandButtonRect(const RectF& card_rc) const noe
         btn_sz);
 }
 
-RectF AudioOutputSubView::GetAppRoutingPillRect(const RectF& card_rc, bool is_output) const noexcept {
-    const float panel_top = card_rc.top + kAppCardHeightDip + 10.0f;
-    const float row_y = is_output ? panel_top : (panel_top + 28.0f);
+RectF AudioOutputSubView::GetAppRoutingPillRect(
+    const RectF& card_rc,
+    const AudioAppSessionInfo& session,
+    bool is_output) const noexcept {
+    const AppRoutingLayout l = ComputeAppRoutingLayout(card_rc, session);
+    return is_output ? l.output_pill_rc : l.input_pill_rc;
+}
+
+RectF AudioOutputSubView::GetAppRoutingOptionRect(
+    const RectF& card_rc,
+    const AudioAppSessionInfo& session,
+    size_t option_index) const noexcept {
+    const AppRoutingLayout l = ComputeAppRoutingLayout(card_rc, session);
+    if (option_index >= l.option_count) {
+        return {};
+    }
+    const float step = kAppOptionRowHeightDip + kAppOptionRowGapDip;
     return RectF::FromXYWH(
-        card_rc.left,
-        row_y,
-        card_rc.Width(),
-        26.0f);
+        card_rc.left + 4.0f,
+        l.options_top_y + static_cast<float>(option_index) * step,
+        (std::max)(40.0f, card_rc.Width() - 8.0f),
+        kAppOptionRowHeightDip);
 }
 
 std::optional<AudioOutputSubView::ViewportHit> AudioOutputSubView::HitTestViewport(
@@ -807,11 +866,22 @@ std::optional<AudioOutputSubView::ViewportHit> AudioOutputSubView::HitTestViewpo
                     return ViewportHit{ViewportHitKind::AppExpandToggle, i};
                 }
                 if (IsSessionExpanded(session)) {
-                    if (GetAppRoutingPillRect(card_rc, true).Contains(viewport_local_pt)) {
+                    const AppRoutingLayout rl = ComputeAppRoutingLayout(card_rc, session);
+                    if (rl.output_pill_rc.Contains(viewport_local_pt)) {
                         return ViewportHit{ViewportHitKind::AppOutputDevicePill, i};
                     }
-                    if (GetAppRoutingPillRect(card_rc, false).Contains(viewport_local_pt)) {
+                    if (rl.input_pill_rc.Contains(viewport_local_pt)) {
                         return ViewportHit{ViewportHitKind::AppInputDevicePill, i};
+                    }
+                    if (rl.option_count > 0) {
+                        const ViewportHitKind opt_kind = rl.options_are_output
+                            ? ViewportHitKind::AppOutputOptionRow
+                            : ViewportHitKind::AppInputOptionRow;
+                        for (size_t k = 0; k < rl.option_count; ++k) {
+                            if (GetAppRoutingOptionRect(card_rc, session, k).Contains(viewport_local_pt)) {
+                                return ViewportHit{opt_kind, i, k};
+                            }
+                        }
                     }
                 }
             }
@@ -859,10 +929,14 @@ RectF AudioOutputSubView::GetViewportHitRectLocal(ViewportHit hit) const noexcep
             return GetAppExpandButtonRect(card_rc);
         }
         if (hit.kind == ViewportHitKind::AppOutputDevicePill) {
-            return GetAppRoutingPillRect(card_rc, true);
+            return GetAppRoutingPillRect(card_rc, app_sessions_[hit.index], true);
         }
         if (hit.kind == ViewportHitKind::AppInputDevicePill) {
-            return GetAppRoutingPillRect(card_rc, false);
+            return GetAppRoutingPillRect(card_rc, app_sessions_[hit.index], false);
+        }
+        if (hit.kind == ViewportHitKind::AppOutputOptionRow ||
+            hit.kind == ViewportHitKind::AppInputOptionRow) {
+            return GetAppRoutingOptionRect(card_rc, app_sessions_[hit.index], hit.sub_index);
         }
     }
     return {};
@@ -877,10 +951,32 @@ std::wstring AudioOutputSubView::GetViewportTooltipAt(PointF viewport_local_pt) 
         return std::wstring(TrZhEn(L"展开/收起设备绑定", L"Expand/collapse device routing"));
     }
     if (hit->kind == ViewportHitKind::AppOutputDevicePill && hit->index < app_sessions_.size()) {
+        if (expanded_routing_picker_ == ExpandedRoutingPicker::Output) {
+            return {};
+        }
         return ResolveAssignedDeviceDisplayName(app_sessions_[hit->index].assigned_output_device_id, true);
     }
     if (hit->kind == ViewportHitKind::AppInputDevicePill && hit->index < app_sessions_.size()) {
+        if (expanded_routing_picker_ == ExpandedRoutingPicker::Input) {
+            return {};
+        }
         return ResolveAssignedDeviceDisplayName(app_sessions_[hit->index].assigned_input_device_id, false);
+    }
+    if (hit->kind == ViewportHitKind::AppOutputOptionRow) {
+        if (hit->sub_index == 0) {
+            return std::wstring(TrZhEn(L"默认", L"Default"));
+        }
+        if (hit->sub_index - 1 < devices_.size()) {
+            return devices_[hit->sub_index - 1].friendly_name;
+        }
+    }
+    if (hit->kind == ViewportHitKind::AppInputOptionRow) {
+        if (hit->sub_index == 0) {
+            return std::wstring(TrZhEn(L"默认", L"Default"));
+        }
+        if (hit->sub_index - 1 < capture_devices_.size()) {
+            return capture_devices_[hit->sub_index - 1].friendly_name;
+        }
     }
     return {};
 }
@@ -1250,6 +1346,50 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
     ID2D1SolidColorBrush* accent_brush = mod_brush(ThemeBrushRole::AccentTextFill);
     ID2D1SolidColorBrush* success_brush = mod_brush(ThemeBrushRole::Success, 0.95f);
 
+    // Zero-curve helpers so AudioOutputSubView emits 0 D2D curve primitives (immune to Qualcomm Adreno VB cliff)
+    auto paint_row_bg_zc = [&](
+        const RectF& row_rc,
+        bool is_active_or_selected,
+        bool is_hovered,
+        bool is_pressed,
+        float radius = 6.0f,
+        float active_surface_alpha = 0.65f) noexcept {
+        if ((!is_active_or_selected && !is_hovered && !is_pressed) || row_rc.IsEmpty()) {
+            return;
+        }
+        const D2D1_RECT_F d2d_rc = D2D1::RectF(row_rc.left, row_rc.top, row_rc.right, row_rc.bottom);
+        if (is_active_or_selected) {
+            ColorRgba c = ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
+            c.a *= (op * active_surface_alpha);
+            ctx.brushes->FillRoundedRectZeroCurve(ctx.dc, ctx.scale_factor, d2d_rc, radius, c);
+        }
+        if (is_pressed) {
+            ColorRgba c = ctx.brushes->GetBrushColor(ThemeBrushRole::PressedOverlay);
+            c.a *= op;
+            ctx.brushes->FillRoundedRectZeroCurve(ctx.dc, ctx.scale_factor, d2d_rc, radius, c);
+        } else if (is_hovered) {
+            ColorRgba c = ctx.brushes->GetBrushColor(ThemeBrushRole::HoverOverlay);
+            c.a *= op;
+            ctx.brushes->FillRoundedRectZeroCurve(ctx.dc, ctx.scale_factor, d2d_rc, radius, c);
+        }
+    };
+
+    auto paint_accent_pill_zc = [&](const RectF& row_rc) noexcept {
+        if (row_rc.IsEmpty()) {
+            return;
+        }
+        ColorRgba c = ctx.brushes->GetBrushColor(ThemeBrushRole::AccentTextFill);
+        c.a *= op;
+        const float pill_h = std::clamp(row_rc.Height() - 20.0f, 14.0f, 18.0f);
+        const float top = row_rc.Center().y - pill_h * 0.5f;
+        ctx.brushes->FillRoundedRectZeroCurve(
+            ctx.dc,
+            ctx.scale_factor,
+            D2D1::RectF(row_rc.left + 3.5f, top, row_rc.left + 6.5f, top + pill_h),
+            1.5f,
+            c);
+    };
+
     auto* caption_fmt = ctx.brushes->GetOrCreateTextFormat(
         L"Segoe UI Variable Text",
         11.5f,
@@ -1338,26 +1478,17 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                                      pressed_hit_->kind == ViewportHitKind::OutputDeviceRow &&
                                      pressed_hit_->index == i);
 
-            qs_style::PaintFramelessRowBackground(
-                ctx.dc, ctx.brushes, row_rc, dev.is_default, is_hovered, is_pressed, op, 6.0f);
+            paint_row_bg_zc(row_rc, dev.is_default, is_hovered, is_pressed, 6.0f);
             if (dev.is_default) {
-                qs_style::PaintRowAccentIndicator(ctx.dc, ctx.brushes, row_rc, op);
+                paint_accent_pill_zc(row_rc);
             }
             if (IsKbFocusRingVisible() && kb_focus_hit_.has_value() &&
                 kb_focus_hit_->kind == ViewportHitKind::OutputDeviceRow && kb_focus_hit_->index == i) {
                 qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
             }
 
-            const RectF icon_rc = RectF::FromXYWH(row_rc.left + 10.0f, row_rc.top, 22.0f, row_rc.Height());
-            ID2D1SolidColorBrush* icon_br = (dev.is_default && accent_brush != nullptr)
-                ? accent_brush
-                : text_primary;
-            if (icon_br != nullptr) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::AudioOutput, icon_rc, icon_br, 15.0f);
-            }
-
-            const float text_left = icon_rc.right + 8.0f;
-            const float text_right = row_rc.right - (dev.is_default ? 32.0f : 10.0f);
+            const float text_left = row_rc.left + 14.0f;
+            const float text_right = row_rc.right - 10.0f;
             if (text_primary != nullptr && text_right > text_left) {
                 if (auto name_layout = ctx.brushes->GetOrCreateTextLayout(
                         dev.friendly_name,
@@ -1370,11 +1501,6 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                         name_layout.Get(),
                         text_primary);
                 }
-            }
-
-            if (dev.is_default && accent_brush != nullptr) {
-                const RectF check_rc = RectF::FromXYWH(row_rc.right - 28.0f, row_rc.top, 20.0f, row_rc.Height());
-                ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::CheckMark, check_rc, accent_brush, 13.5f);
             }
         }
     }
@@ -1417,26 +1543,17 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                                      pressed_hit_->kind == ViewportHitKind::CaptureDeviceRow &&
                                      pressed_hit_->index == i);
 
-            qs_style::PaintFramelessRowBackground(
-                ctx.dc, ctx.brushes, row_rc, dev.is_default, is_hovered, is_pressed, op, 6.0f);
+            paint_row_bg_zc(row_rc, dev.is_default, is_hovered, is_pressed, 6.0f);
             if (dev.is_default) {
-                qs_style::PaintRowAccentIndicator(ctx.dc, ctx.brushes, row_rc, op);
+                paint_accent_pill_zc(row_rc);
             }
             if (IsKbFocusRingVisible() && kb_focus_hit_.has_value() &&
                 kb_focus_hit_->kind == ViewportHitKind::CaptureDeviceRow && kb_focus_hit_->index == i) {
                 qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
             }
 
-            const RectF icon_rc = RectF::FromXYWH(row_rc.left + 10.0f, row_rc.top, 22.0f, row_rc.Height());
-            ID2D1SolidColorBrush* icon_br = (dev.is_default && accent_brush != nullptr)
-                ? accent_brush
-                : text_primary;
-            if (icon_br != nullptr) {
-                ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::Microphone, icon_rc, icon_br, 15.0f);
-            }
-
-            const float text_left = icon_rc.right + 8.0f;
-            const float text_right = row_rc.right - (dev.is_default ? 32.0f : 10.0f);
+            const float text_left = row_rc.left + 14.0f;
+            const float text_right = row_rc.right - 10.0f;
             if (text_primary != nullptr && text_right > text_left) {
                 if (auto name_layout = ctx.brushes->GetOrCreateTextLayout(
                         dev.friendly_name,
@@ -1449,11 +1566,6 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                         name_layout.Get(),
                         text_primary);
                 }
-            }
-
-            if (dev.is_default && accent_brush != nullptr) {
-                const RectF check_rc = RectF::FromXYWH(row_rc.right - 28.0f, row_rc.top, 20.0f, row_rc.Height());
-                ctx.brushes->DrawIconGlyph(ctx.dc, FluentIconGlyph::CheckMark, check_rc, accent_brush, 13.5f);
             }
         }
     }
@@ -1511,36 +1623,22 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
         if (is_expanded) {
             ColorRgba bg = ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
             bg.a *= (is_dark_theme ? 0.52f : 0.62f) * op;
-            if (auto* card_br = ctx.brushes->GetOrCreateSolidBrush(bg)) {
-                ctx.dc->FillRoundedRectangle(
-                    D2D1::RoundedRect(
-                        D2D1::RectF(
-                            card_rc.left - 6.0f,
-                            card_rc.top - 2.0f,
-                            card_rc.right + 6.0f,
-                            card_rc.bottom),
-                        8.0f,
-                        8.0f),
-                    card_br);
-            }
+            ctx.brushes->FillRoundedRectZeroCurve(
+                ctx.dc,
+                ctx.scale_factor,
+                D2D1::RectF(
+                    card_rc.left - 6.0f,
+                    card_rc.top - 2.0f,
+                    card_rc.right + 6.0f,
+                    card_rc.bottom),
+                8.0f,
+                bg);
         }
 
-        // Top line (20 DIP): Icon + single-line ellipsized display_name + active dot + chevron toggle
+        // Top line (20 DIP): Clean app name (zero redundant icon; slider carries the functional mute button) + active dot + chevron toggle
         const float top_line_y = card_rc.top + 3.0f;
-        const float left_inset = 2.0f;
-        const RectF icon_rc = RectF::FromXYWH(card_rc.left + left_inset, top_line_y, 18.0f, kAppTopLineHeightDip);
-        const FluentIconGlyph app_glyph = session.is_system_sounds
-            ? FluentIconGlyph::AudioOutput
-            : FluentIconGlyph::MusicNote;
-        ID2D1SolidColorBrush* icon_br = session.is_active && accent_brush != nullptr
-            ? accent_brush
-            : text_secondary;
-        if (icon_br != nullptr) {
-            ctx.brushes->DrawIconGlyph(ctx.dc, app_glyph, icon_rc, icon_br, 12.5f);
-        }
-
         const bool has_expand_btn = !session.is_system_sounds;
-        const float name_x = icon_rc.right + 6.0f;
+        const float name_x = card_rc.left + 4.0f;
         const float right_reserve = has_expand_btn
             ? (session.is_active ? 38.0f : 26.0f)
             : (session.is_active ? 22.0f : 10.0f);
@@ -1582,14 +1680,12 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
             const ColorRgba chev_bg = qs_style::ResolveSubtleHoverFill(
                 is_dark_theme, chev_hovered, chev_pressed, op);
             if (chev_bg.a > 0.001f) {
-                if (auto* bg_br = ctx.brushes->GetOrCreateSolidBrush(chev_bg)) {
-                    ctx.dc->FillRoundedRectangle(
-                        D2D1::RoundedRect(
-                            D2D1::RectF(chev_rc.left, chev_rc.top, chev_rc.right, chev_rc.bottom),
-                            5.0f,
-                            5.0f),
-                        bg_br);
-                }
+                ctx.brushes->FillRoundedRectZeroCurve(
+                    ctx.dc,
+                    ctx.scale_factor,
+                    D2D1::RectF(chev_rc.left, chev_rc.top, chev_rc.right, chev_rc.bottom),
+                    5.0f,
+                    chev_bg);
             }
             ID2D1SolidColorBrush* chev_fg = (is_expanded || chev_hovered) && text_primary != nullptr
                 ? text_primary
@@ -1608,8 +1704,9 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
             }
         }
 
-        // Expanded per-app Output & Input frameless device routing rows
+        // Expanded per-app Output & Input inline accordion routing rows
         if (is_expanded) {
+            const AppRoutingLayout rl = ComputeAppRoutingLayout(card_rc, session);
             const float sep_y = LayoutEngine::SnapDipToPixel(card_rc.top + kAppCardHeightDip + 5.0f, ctx.dpi);
             if (ID2D1SolidColorBrush* sep_br = mod_brush(ThemeBrushRole::BorderSubtle, 0.48f)) {
                 ctx.dc->DrawLine(
@@ -1619,15 +1716,26 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                     1.0f);
             }
 
-            auto paint_routing_row = [&](
+            auto* hint_fmt = ctx.brushes->GetOrCreateTextFormat(
+                L"Segoe UI Variable Text",
+                10.5f,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_WORD_WRAPPING_NO_WRAP);
+
+            auto paint_routing_expander = [&](
                 bool is_output,
-                FluentIconGlyph row_glyph,
+                const RectF& row_rc,
                 std::wstring_view row_label,
                 const std::wstring& dev_id) {
-                const RectF row_rc = GetAppRoutingPillRect(card_rc, is_output);
                 const ViewportHitKind row_kind = is_output
                     ? ViewportHitKind::AppOutputDevicePill
                     : ViewportHitKind::AppInputDevicePill;
+                const bool picker_open = is_output
+                    ? (expanded_routing_picker_ == ExpandedRoutingPicker::Output)
+                    : (expanded_routing_picker_ == ExpandedRoutingPicker::Input);
                 const bool row_hovered = hovered_hit_.has_value() &&
                                          hovered_hit_->kind == row_kind &&
                                          hovered_hit_->index == i;
@@ -1635,25 +1743,43 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                                          pressed_hit_->kind == row_kind &&
                                          pressed_hit_->index == i;
 
-                qs_style::PaintFramelessRowBackground(
-                    ctx.dc, ctx.brushes, row_rc, false, row_hovered, row_pressed, op, 6.0f);
+                const auto& dev_list = is_output ? devices_ : capture_devices_;
+                const size_t total = 1 + dev_list.size();
+
+                // Unified Expander surface wrapping BOTH header row and expanded options seamlessly
+                if (picker_open && total > 0) {
+                    const float opts_h =
+                        static_cast<float>(total) * kAppOptionRowHeightDip +
+                        static_cast<float>(total - 1) * kAppOptionRowGapDip;
+                    const D2D1_RECT_F expander_rc = D2D1::RectF(
+                        row_rc.left,
+                        row_rc.top,
+                        row_rc.right,
+                        rl.options_top_y + opts_h + 4.0f);
+                    if (expander_rc.bottom >= clip_top && expander_rc.top <= clip_bottom) {
+                        const ColorRgba recess_col{
+                            0.0f, 0.0f, 0.0f, (is_dark_theme ? 0.18f : 0.045f) * op};
+                        ctx.brushes->FillRoundedRectZeroCurve(
+                            ctx.dc, ctx.scale_factor, expander_rc, 6.0f, recess_col);
+                    }
+                    // Hover/press feedback on header strip without creating a separate bright pill
+                    paint_row_bg_zc(row_rc, false, row_hovered, row_pressed, 6.0f);
+                } else {
+                    paint_row_bg_zc(row_rc, false, row_hovered, row_pressed, 6.0f);
+                }
+
                 if (IsKbFocusRingVisible() && kb_focus_hit_.has_value() &&
                     kb_focus_hit_->kind == row_kind && kb_focus_hit_->index == i) {
                     qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
                 }
 
                 const bool has_custom_binding = !dev_id.empty();
-                const RectF glyph_rc = RectF::FromXYWH(row_rc.left + 4.0f, row_rc.top, 16.0f, row_rc.Height());
-                ID2D1SolidColorBrush* glyph_br = (has_custom_binding && accent_brush != nullptr)
-                    ? accent_brush
-                    : text_secondary;
-                if (glyph_br != nullptr) {
-                    ctx.brushes->DrawIconGlyph(ctx.dc, row_glyph, glyph_rc, glyph_br, 11.5f);
-                }
-
-                const float lbl_x = glyph_rc.right + 5.0f;
+                const float lbl_x = row_rc.left + 8.0f;
                 const float lbl_w = 48.0f;
-                if (text_secondary != nullptr) {
+                ID2D1SolidColorBrush* lbl_br = (picker_open && text_primary != nullptr)
+                    ? text_primary
+                    : text_secondary;
+                if (lbl_br != nullptr) {
                     if (auto lbl_layout = ctx.brushes->GetOrCreateTextLayout(
                             row_label,
                             caption_fmt,
@@ -1663,28 +1789,30 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                         ctx.dc->DrawTextLayout(
                             D2D1::Point2F(lbl_x, row_rc.top),
                             lbl_layout.Get(),
-                            text_secondary);
+                            lbl_br);
                     }
                 }
 
-                const std::wstring dev_name = ResolveAssignedDeviceDisplayName(dev_id, is_output);
-                const float val_left = lbl_x + lbl_w + 6.0f;
-                const float val_right = row_rc.right - 20.0f;
-                const float val_w = (std::max)(24.0f, val_right - val_left);
-                ID2D1SolidColorBrush* val_br = (has_custom_binding && accent_brush != nullptr)
-                    ? accent_brush
-                    : text_primary;
-                if (val_br != nullptr && pill_fmt != nullptr) {
-                    if (auto val_layout = ctx.brushes->GetOrCreateTextLayout(
-                            dev_name,
-                            pill_fmt,
-                            val_w,
-                            row_rc.Height(),
-                            true)) {
-                        ctx.dc->DrawTextLayout(
-                            D2D1::Point2F(val_left, row_rc.top),
-                            val_layout.Get(),
-                            val_br);
+                if (!picker_open) {
+                    const std::wstring dev_name = ResolveAssignedDeviceDisplayName(dev_id, is_output);
+                    const float val_left = lbl_x + lbl_w + 6.0f;
+                    const float val_right = row_rc.right - 22.0f;
+                    const float val_w = (std::max)(24.0f, val_right - val_left);
+                    ID2D1SolidColorBrush* val_br = (has_custom_binding && accent_brush != nullptr)
+                        ? accent_brush
+                        : text_primary;
+                    if (val_br != nullptr && pill_fmt != nullptr) {
+                        if (auto val_layout = ctx.brushes->GetOrCreateTextLayout(
+                                dev_name,
+                                pill_fmt,
+                                val_w,
+                                row_rc.Height(),
+                                true)) {
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(val_left, row_rc.top),
+                                val_layout.Get(),
+                                val_br);
+                        }
                     }
                 }
 
@@ -1696,23 +1824,114 @@ void AudioOutputSubView::PaintScrollableContent(const PaintContext& ctx) {
                         row_rc.Height());
                     ctx.brushes->DrawIconGlyph(
                         ctx.dc,
-                        FluentIconGlyph::ChevronDown,
+                        picker_open ? FluentIconGlyph::ChevronUp : FluentIconGlyph::ChevronDown,
                         drop_rc,
-                        text_secondary,
+                        picker_open && text_primary != nullptr ? text_primary : text_secondary,
                         8.5f);
+                }
+
+                if (!picker_open || total == 0) {
+                    return;
+                }
+
+                // Subtle hairline divider welding the header row and option list inside the same container
+                const float hdr_sep_y = LayoutEngine::SnapDipToPixel(row_rc.bottom, ctx.dpi);
+                if (hdr_sep_y >= clip_top && hdr_sep_y <= clip_bottom) {
+                    if (ID2D1SolidColorBrush* hdr_sep_br = mod_brush(ThemeBrushRole::BorderSubtle, 0.36f)) {
+                        ctx.dc->DrawLine(
+                            D2D1::Point2F(row_rc.left + 8.0f, hdr_sep_y),
+                            D2D1::Point2F(row_rc.right - 8.0f, hdr_sep_y),
+                            hdr_sep_br,
+                            1.0f);
+                    }
+                }
+
+                const ViewportHitKind opt_kind = is_output
+                    ? ViewportHitKind::AppOutputOptionRow
+                    : ViewportHitKind::AppInputOptionRow;
+
+                for (size_t k = 0; k < total; ++k) {
+                    const RectF opt_rc = GetAppRoutingOptionRect(card_rc, session, k);
+                    if (opt_rc.IsEmpty() || opt_rc.bottom < clip_top || opt_rc.top > clip_bottom) {
+                        continue;
+                    }
+                    const bool is_selected = (k == 0)
+                        ? dev_id.empty()
+                        : (!dev_id.empty() && dev_id == dev_list[k - 1].id);
+                    const bool opt_hovered = hovered_hit_.has_value() &&
+                                             hovered_hit_->kind == opt_kind &&
+                                             hovered_hit_->index == i &&
+                                             hovered_hit_->sub_index == k;
+                    const bool opt_pressed = pressed_hit_.has_value() &&
+                                             pressed_hit_->kind == opt_kind &&
+                                             pressed_hit_->index == i &&
+                                             pressed_hit_->sub_index == k;
+
+                    paint_row_bg_zc(
+                        opt_rc, is_selected, opt_hovered, opt_pressed, 5.0f, is_dark_theme ? 0.62f : 0.85f);
+                    if (IsKbFocusRingVisible() && kb_focus_hit_.has_value() &&
+                        kb_focus_hit_->kind == opt_kind &&
+                        kb_focus_hit_->index == i &&
+                        kb_focus_hit_->sub_index == k) {
+                        qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, opt_rc, 5.0f, op);
+                    }
+
+                    const std::wstring_view opt_label = (k == 0)
+                        ? TrZhEn(L"默认", L"Default")
+                        : std::wstring_view(dev_list[k - 1].friendly_name);
+                    const float opt_text_left = opt_rc.left + 8.0f;
+                    const float opt_text_right = opt_rc.right - (is_selected ? 26.0f : 8.0f);
+                    if (text_primary != nullptr && opt_text_right > opt_text_left) {
+                        if (auto opt_layout = ctx.brushes->GetOrCreateTextLayout(
+                                opt_label,
+                                caption_fmt,
+                                opt_text_right - opt_text_left,
+                                opt_rc.Height(),
+                                true)) {
+                            ctx.dc->DrawTextLayout(
+                                D2D1::Point2F(opt_text_left, opt_rc.top),
+                                opt_layout.Get(),
+                                text_primary);
+                        }
+                    }
+
+                    if (is_selected && accent_brush != nullptr) {
+                        const RectF check_rc = RectF::FromXYWH(
+                            opt_rc.right - 22.0f, opt_rc.top, 16.0f, opt_rc.Height());
+                        ctx.brushes->DrawIconGlyph(
+                            ctx.dc, FluentIconGlyph::CheckMark, check_rc, accent_brush, 12.0f);
+                    }
                 }
             };
 
-            paint_routing_row(
+            paint_routing_expander(
                 true,
-                FluentIconGlyph::AudioOutput,
+                rl.output_pill_rc,
                 TrZhEn(L"输出", L"Output"),
                 session.assigned_output_device_id);
-            paint_routing_row(
+
+            paint_routing_expander(
                 false,
-                FluentIconGlyph::Microphone,
+                rl.input_pill_rc,
                 TrZhEn(L"输入", L"Input"),
                 session.assigned_input_device_id);
+
+            if (text_secondary != nullptr && hint_fmt != nullptr &&
+                rl.hint_rc.bottom >= clip_top && rl.hint_rc.top <= clip_bottom) {
+                if (ID2D1SolidColorBrush* hint_br = mod_brush(ThemeBrushRole::TextSecondary, 0.75f)) {
+                    if (auto hint_layout = ctx.brushes->GetOrCreateTextLayout(
+                            TrZhEn(L"部分应用需暂停重播或重启后生效", L"Some apps apply after pause or restart"),
+                            hint_fmt,
+                            rl.hint_rc.Width(),
+                            rl.hint_rc.Height(),
+                            true)) {
+                        ctx.dc->DrawTextLayout(
+                            D2D1::Point2F(rl.hint_rc.left, rl.hint_rc.top),
+                            hint_layout.Get(),
+                            hint_br);
+                    }
+                }
+            }
         }
     }
 }
@@ -1762,9 +1981,11 @@ void AudioOutputSubView::HandleViewportHitClicked(ViewportHit hit) {
         }
         if (expanded_session_key_ == session.session_id) {
             expanded_session_key_.clear();
+            expanded_routing_picker_ = ExpandedRoutingPicker::None;
             NotifyContentHeightChangedIfNeeded();
         } else {
             expanded_session_key_ = session.session_id;
+            expanded_routing_picker_ = ExpandedRoutingPicker::None;
             NotifyContentHeightChangedIfNeeded();
             EnsureAppCardVisible(hit.index);
         }
@@ -1778,7 +1999,33 @@ void AudioOutputSubView::HandleViewportHitClicked(ViewportHit hit) {
 
     if (hit.kind == ViewportHitKind::AppOutputDevicePill ||
         hit.kind == ViewportHitKind::AppInputDevicePill) {
-        ShowAppDevicePickerMenu(hit.index, hit.kind == ViewportHitKind::AppOutputDevicePill);
+        if (hit.index >= app_sessions_.size() || !IsSessionExpanded(app_sessions_[hit.index])) {
+            return;
+        }
+        const ExpandedRoutingPicker target = (hit.kind == ViewportHitKind::AppOutputDevicePill)
+            ? ExpandedRoutingPicker::Output
+            : ExpandedRoutingPicker::Input;
+        expanded_routing_picker_ = (expanded_routing_picker_ == target)
+            ? ExpandedRoutingPicker::None
+            : target;
+        NotifyContentHeightChangedIfNeeded();
+        if (expanded_routing_picker_ != ExpandedRoutingPicker::None) {
+            EnsureAppCardVisible(hit.index);
+        }
+        const float max_scroll = GetMaxScrollY();
+        scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+        smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
+        LayoutSessionSliders();
+        Invalidate();
+        return;
+    }
+
+    if (hit.kind == ViewportHitKind::AppOutputOptionRow ||
+        hit.kind == ViewportHitKind::AppInputOptionRow) {
+        ApplyAppRoutingSelection(
+            hit.index,
+            hit.kind == ViewportHitKind::AppOutputOptionRow,
+            hit.sub_index);
         return;
     }
 
@@ -1825,109 +2072,58 @@ void AudioOutputSubView::HandleViewportHitClicked(ViewportHit hit) {
     }
 }
 
-void AudioOutputSubView::ShowAppDevicePickerMenu(size_t session_index, bool is_output) {
-    if (!scroll_viewport_ || session_index >= app_sessions_.size() || ctx_.audioService == nullptr) {
+void AudioOutputSubView::ApplyAppRoutingSelection(
+    size_t session_index,
+    bool is_output,
+    size_t option_index) {
+    if (session_index >= app_sessions_.size()) {
         return;
     }
-    const AudioAppSessionInfo& session = app_sessions_[session_index];
+    AudioAppSessionInfo& session = app_sessions_[session_index];
     if (session.is_system_sounds) {
         return;
     }
 
-    WidgetHost* host = GetHost();
-    const HWND owner_hwnd = (host != nullptr) ? host->GetHwnd() : nullptr;
-    auto& popup = ui::PopupMenuWindow::Shared();
-    popup.BindServicesFromHostIfUnset(host);
-
-    const RectF vp_local = scroll_viewport_->GetLocalBounds();
-    const float content_x = kHorizontalPaddingDip;
-    const float content_w = (std::max)(80.0f, vp_local.Width() - kHorizontalPaddingDip * 2.0f);
-    const SectionMetrics m = ComputeSectionMetrics();
-    float cursor_y = m.apps_list_y - scroll_offset_y_;
-    for (size_t i = 0; i < session_index; ++i) {
-        cursor_y += GetAppCardHeight(app_sessions_[i]) + kAppCardGapDip;
-    }
-    const RectF card_rc = RectF::FromXYWH(content_x, cursor_y, content_w, GetAppCardHeight(session));
-    const RectF pill_rc = GetAppRoutingPillRect(card_rc, is_output);
-
-    const uint32_t dpi = (host != nullptr) ? host->GetDpi() : kDefaultSystemDpi;
-    const float menu_anchor_x = pill_rc.left + 72.0f;
-    const PointF win_anchor_dip = scroll_viewport_->LocalToWindow(PointF{menu_anchor_x, pill_rc.bottom + 2.0f});
-    POINT screen_pt{
-        DipToPhysical(win_anchor_dip.x, dpi),
-        DipToPhysical(win_anchor_dip.y, dpi),
-    };
-    if (owner_hwnd != nullptr) {
-        ::ClientToScreen(owner_hwnd, &screen_pt);
-    } else {
-        ::GetCursorPos(&screen_pt);
+    const auto& dev_list = is_output ? devices_ : capture_devices_;
+    std::wstring target_dev_id;
+    if (option_index > 0) {
+        const size_t dev_idx = option_index - 1;
+        if (dev_idx >= dev_list.size()) {
+            return;
+        }
+        target_dev_id = dev_list[dev_idx].id;
     }
 
     const std::wstring session_key = session.session_id;
-    const std::wstring current_assigned =
-        is_output ? session.assigned_output_device_id : session.assigned_input_device_id;
-    const std::weak_ptr<bool> alive_weak = lifetime_token_;
-    AudioEndpointService* audio_svc = ctx_.audioService;
-
-    auto make_select_handler = [this, alive_weak, audio_svc, session_key, is_output](std::wstring target_dev_id) {
-        return [this, alive_weak, audio_svc, session_key, is_output, target_dev_id]() {
-            if (audio_svc != nullptr) {
-                if (is_output) {
-                    audio_svc->SetAppOutputDevice(session_key, target_dev_id);
-                } else {
-                    audio_svc->SetAppInputDevice(session_key, target_dev_id);
-                }
-            }
-            if (alive_weak.expired()) {
-                return;
-            }
-            for (auto& s : app_sessions_) {
-                if (s.session_id == session_key) {
-                    if (is_output) {
-                        s.assigned_output_device_id = target_dev_id;
-                    } else {
-                        s.assigned_input_device_id = target_dev_id;
-                    }
-                    break;
-                }
-            }
-            Invalidate();
-        };
-    };
-
-    std::vector<ui::PopupMenuItem> items;
-    const auto& dev_list = is_output ? devices_ : capture_devices_;
-    items.reserve(dev_list.size() + 2);
-
-    ui::PopupMenuItem def_item{};
-    def_item.label = std::wstring(TrZhEn(L"默认", L"Default"));
-    def_item.is_radio_check = true;
-    def_item.is_checked = current_assigned.empty();
-    def_item.on_invoke = make_select_handler(L"");
-    items.push_back(std::move(def_item));
-
-    if (!dev_list.empty()) {
-        items.push_back(ui::PopupMenuItem::Separator());
-        for (const auto& dev : dev_list) {
-            ui::PopupMenuItem item{};
-            item.label = dev.friendly_name;
-            item.is_radio_check = true;
-            item.is_checked = (!current_assigned.empty() && current_assigned == dev.id);
-            item.on_invoke = make_select_handler(dev.id);
-            items.push_back(std::move(item));
+    if (ctx_.audioService != nullptr) {
+        if (is_output) {
+            ctx_.audioService->SetAppOutputDevice(session_key, target_dev_id);
+        } else {
+            ctx_.audioService->SetAppInputDevice(session_key, target_dev_id);
         }
     }
 
-    ui::PopupMenuPlacement placement{};
-    placement.anchor_pt = PointI{screen_pt.x, screen_pt.y};
-    placement.min_width_dip = (std::max)(180.0f, pill_rc.Width() - 72.0f);
-    placement.max_width_dip = 300.0f;
-    placement.dismiss_other_flyouts = false;
-    if (owner_hwnd != nullptr) {
-        placement.monitor = ::MonitorFromWindow(owner_hwnd, MONITOR_DEFAULTTONEAREST);
+    if (is_output) {
+        session.assigned_output_device_id = target_dev_id;
+    } else {
+        session.assigned_input_device_id = target_dev_id;
     }
 
-    (void)popup.ShowWithPlacement(owner_hwnd, placement, std::move(items));
+    expanded_routing_picker_ = ExpandedRoutingPicker::None;
+    if (kb_focus_hit_.has_value() &&
+        (kb_focus_hit_->kind == ViewportHitKind::AppOutputOptionRow ||
+         kb_focus_hit_->kind == ViewportHitKind::AppInputOptionRow)) {
+        kb_focus_hit_ = ViewportHit{
+            is_output ? ViewportHitKind::AppOutputDevicePill : ViewportHitKind::AppInputDevicePill,
+            session_index,
+            0};
+    }
+    NotifyContentHeightChangedIfNeeded();
+    const float max_scroll = GetMaxScrollY();
+    scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+    smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
+    LayoutSessionSliders();
+    Invalidate();
 }
 
 void AudioOutputSubView::HandleOutputVolumeChanged(float value) {
@@ -2191,6 +2387,16 @@ bool AudioOutputSubView::IsViewportHitValid(ViewportHit hit) const noexcept {
         case ViewportHitKind::AppOutputDevicePill:
         case ViewportHitKind::AppInputDevicePill:
             return hit.index < app_sessions_.size() && IsSessionExpanded(app_sessions_[hit.index]);
+        case ViewportHitKind::AppOutputOptionRow:
+            return hit.index < app_sessions_.size() &&
+                   IsSessionExpanded(app_sessions_[hit.index]) &&
+                   expanded_routing_picker_ == ExpandedRoutingPicker::Output &&
+                   hit.sub_index < (1 + devices_.size());
+        case ViewportHitKind::AppInputOptionRow:
+            return hit.index < app_sessions_.size() &&
+                   IsSessionExpanded(app_sessions_[hit.index]) &&
+                   expanded_routing_picker_ == ExpandedRoutingPicker::Input &&
+                   hit.sub_index < (1 + capture_devices_.size());
         default:
             return false;
     }
@@ -2262,6 +2468,17 @@ void AudioOutputSubView::FocusViewportHit(ViewportHit hit, bool from_kb) {
 
 void AudioOutputSubView::OnKeyDown(KeyEvent& event) {
     if (event.virtual_key == VK_ESCAPE || event.virtual_key == VK_BACK) {
+        if (event.virtual_key == VK_ESCAPE && expanded_routing_picker_ != ExpandedRoutingPicker::None) {
+            expanded_routing_picker_ = ExpandedRoutingPicker::None;
+            NotifyContentHeightChangedIfNeeded();
+            const float max_scroll = GetMaxScrollY();
+            scroll_offset_y_ = std::clamp(scroll_offset_y_, 0.0f, max_scroll);
+            smooth_scroll_.UpdateBounds(GetHost(), scroll_offset_y_, max_scroll);
+            LayoutSessionSliders();
+            Invalidate();
+            event.handled = true;
+            return;
+        }
         if (on_back_requested_) {
             on_back_requested_();
         }
@@ -2337,7 +2554,19 @@ void AudioOutputSubView::OnKeyDown(KeyEvent& event) {
             }
             if (IsSessionExpanded(sess)) {
                 stops.push_back({nullptr, ViewportHit{ViewportHitKind::AppOutputDevicePill, i}});
+                if (expanded_routing_picker_ == ExpandedRoutingPicker::Output) {
+                    const size_t opt_n = 1 + devices_.size();
+                    for (size_t k = 0; k < opt_n; ++k) {
+                        stops.push_back({nullptr, ViewportHit{ViewportHitKind::AppOutputOptionRow, i, k}});
+                    }
+                }
                 stops.push_back({nullptr, ViewportHit{ViewportHitKind::AppInputDevicePill, i}});
+                if (expanded_routing_picker_ == ExpandedRoutingPicker::Input) {
+                    const size_t opt_n = 1 + capture_devices_.size();
+                    for (size_t k = 0; k < opt_n; ++k) {
+                        stops.push_back({nullptr, ViewportHit{ViewportHitKind::AppInputOptionRow, i, k}});
+                    }
+                }
             }
             app_y += card_h + kAppCardGapDip;
         }
@@ -2352,7 +2581,8 @@ void AudioOutputSubView::OnKeyDown(KeyEvent& event) {
                        kb_focus_hit_->kind == stops[i].hit->kind &&
                        (kb_focus_hit_->kind == ViewportHitKind::OutputDeviceRow ||
                         kb_focus_hit_->kind == ViewportHitKind::CaptureDeviceRow ||
-                        kb_focus_hit_->index == stops[i].hit->index));
+                        (kb_focus_hit_->index == stops[i].hit->index &&
+                         kb_focus_hit_->sub_index == stops[i].hit->sub_index)));
                 if (match) {
                     next_pos = forward ? ((i + 1) % stops.size()) : ((i + stops.size() - 1) % stops.size());
                     break;
@@ -2438,7 +2668,19 @@ void AudioOutputSubView::OnKeyDown(KeyEvent& event) {
         }
         if (IsSessionExpanded(app_sessions_[i])) {
             nav_hits.push_back({ViewportHitKind::AppOutputDevicePill, i});
+            if (expanded_routing_picker_ == ExpandedRoutingPicker::Output) {
+                const size_t opt_n = 1 + devices_.size();
+                for (size_t k = 0; k < opt_n; ++k) {
+                    nav_hits.push_back({ViewportHitKind::AppOutputOptionRow, i, k});
+                }
+            }
             nav_hits.push_back({ViewportHitKind::AppInputDevicePill, i});
+            if (expanded_routing_picker_ == ExpandedRoutingPicker::Input) {
+                const size_t opt_n = 1 + capture_devices_.size();
+                for (size_t k = 0; k < opt_n; ++k) {
+                    nav_hits.push_back({ViewportHitKind::AppInputOptionRow, i, k});
+                }
+            }
         }
     }
     if (nav_hits.empty()) {

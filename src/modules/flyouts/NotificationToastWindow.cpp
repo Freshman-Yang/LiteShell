@@ -210,13 +210,13 @@ void PlaySystemNotificationSoundWorker(std::wstring app_id, std::wstring audio_s
     }
 
     if (lookup == RegSoundLookup::HasPath && !wav_path.empty()) {
-        if (::PlaySoundW(wav_path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT) != FALSE) {
+        if (::PlaySoundW(wav_path.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM) != FALSE) {
             return;
         }
     }
 
     // Final fallback if custom path failed to load
-    (void)::PlaySoundW(L"SystemNotification", nullptr, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+    (void)::PlaySoundW(L"SystemNotification", nullptr, SND_ALIAS | SND_ASYNC | SND_NODEFAULT | SND_SYSTEM);
 }
 
 } // namespace
