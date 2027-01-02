@@ -1,14 +1,17 @@
 #include "shell_view/DesktopNamespaceModel.h"
+#include "shell_view/FileOperationEngine.h"
 #include "shell_view/IconExtractionPipeline.h"
 #include "common/Hash.h"
 #include "common/I18n.h"
 #include "os/system/FileSystemUtils.h"
 #include "os/system/ProcessLauncher.h"
 #include "os/window/ShellHooks.h"
+#include "ui/controls/MessageDialogWindow.h"
 
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shellapi.h>
+#include <wrl/client.h>
 
 namespace liteshell::shell_view {
 
@@ -59,6 +62,108 @@ namespace {
 [[nodiscard]] bool IsExecutableExtension(std::wstring_view lower_ext) noexcept {
     return lower_ext == L".exe" || lower_ext == L".bat" || lower_ext == L".cmd" ||
            lower_ext == L".msi" || lower_ext == L".com" || lower_ext == L".msc";
+}
+
+[[nodiscard]] bool IsMissingFileWin32Error(DWORD err) noexcept {
+    return err == ERROR_FILE_NOT_FOUND ||
+           err == ERROR_PATH_NOT_FOUND;
+}
+
+[[nodiscard]] bool IsLocalDriveRootReady(std::wstring_view path) noexcept {
+    if (path.size() < 3 || std::iswalpha(path[0]) == 0 ||
+        path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) {
+        return false;
+    }
+    const wchar_t drive_root[4] = {path[0], L':', L'\\', L'\0'};
+    const UINT drive_type = ::GetDriveTypeW(drive_root);
+    if (drive_type == DRIVE_UNKNOWN ||
+        drive_type == DRIVE_NO_ROOT_DIR ||
+        drive_type == DRIVE_REMOTE) {
+        return false;
+    }
+    return ::GetFileAttributesW(drive_root) != INVALID_FILE_ATTRIBUTES;
+}
+
+[[nodiscard]] bool IsPathInsideRecycleBin(std::wstring_view path) noexcept {
+    for (size_t i = 0; i + 13 <= path.size(); ++i) {
+        if ((path[i] == L'\\' || path[i] == L'/') &&
+            EqualsIgnoreCase(path.substr(i + 1, 12), L"$RECYCLE.BIN") &&
+            (i + 13 == path.size() || path[i + 13] == L'\\' || path[i + 13] == L'/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Secondary verification via IShellLinkW (SLR_NO_UI | SLR_NOSEARCH | SLR_NOTRACK | SLR_NOUPDATE)
+// to handle shortcuts whose LinkInfo is stale but whose RelativePath / IDList still resolves to
+// a valid existing target (e.g. when both shortcut and target were moved together into a subfolder).
+[[nodiscard]] bool TryResolveWorkingShortcutTarget(
+    const std::wstring& lnk_path,
+    std::wstring& out_expanded,
+    DWORD& out_attrs) noexcept {
+    out_expanded.clear();
+    out_attrs = INVALID_FILE_ATTRIBUTES;
+
+    const HRESULT hr_co = ::CoInitializeEx(
+        nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+    struct ScopedCoUninit {
+        bool active = false;
+        ~ScopedCoUninit() noexcept {
+            if (active) {
+                ::CoUninitialize();
+            }
+        }
+    } co_guard{need_uninit};
+
+    Microsoft::WRL::ComPtr<IShellLinkW> shell_link;
+    if (FAILED(::CoCreateInstance(
+            CLSID_ShellLink,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&shell_link))) ||
+        !shell_link) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IPersistFile> persist_file;
+    if (FAILED(shell_link.As(&persist_file)) || !persist_file) {
+        return false;
+    }
+
+    if (FAILED(persist_file->Load(lnk_path.c_str(), STGM_READ))) {
+        return false;
+    }
+
+    (void)shell_link->Resolve(
+        nullptr,
+        SLR_NO_UI | SLR_NOUPDATE | SLR_NOSEARCH | SLR_NOTRACK);
+
+    wchar_t resolved_buf[MAX_PATH * 4]{};
+    if (shell_link->GetPath(
+            resolved_buf,
+            static_cast<int>(std::size(resolved_buf)),
+            nullptr,
+            0) != S_OK ||
+        resolved_buf[0] == L'\0') {
+        return false;
+    }
+
+    const std::wstring expanded = ProcessLauncher::ExpandEnvStrings(resolved_buf);
+    if (expanded.empty() || IsPathInsideRecycleBin(expanded)) {
+        return false;
+    }
+
+    const std::wstring ext_resolved = FileSystemUtils::ToExtendedLengthPath(expanded);
+    const DWORD attrs = ::GetFileAttributesW(ext_resolved.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        out_expanded = expanded;
+        out_attrs = attrs;
+        return true;
+    }
+    const DWORD err = ::GetLastError();
+    return !IsMissingFileWin32Error(err);
 }
 
 constexpr wchar_t kNewStartPanelRegSubKey[] =
@@ -306,6 +411,7 @@ void DesktopNamespaceModel::Shutdown() noexcept {
         async_lifetime_->alive.store(false, std::memory_order_release);
         async_lifetime_.reset();
     }
+    file_op_engine_ = nullptr;
     StopWatchers();
 
     view_options_sub_.Reset();
@@ -718,6 +824,68 @@ bool DesktopNamespaceModel::RefreshVirtualIconConfig() {
     return any_changed;
 }
 
+void DesktopNamespaceModel::ShowBrokenShortcutDialog(
+    const std::wstring& lnk_path,
+    const std::wstring& target_path) {
+    if (broken_shortcut_dialog_open_) {
+        return;
+    }
+
+    const std::wstring ext_lnk = FileSystemUtils::ToExtendedLengthPath(lnk_path);
+    if (::GetFileAttributesW(ext_lnk.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+
+    broken_shortcut_dialog_open_ = true;
+    struct ScopedDialogFlagReset {
+        bool& flag;
+        ~ScopedDialogFlagReset() { flag = false; }
+    } dialog_guard{broken_shortcut_dialog_open_};
+
+    const bool is_en = (I18n::GetLanguage() == Language::EnUS);
+
+    ui::MessageDialogRequest dlg{};
+    dlg.owner_hwnd = nullptr;
+    dlg.tone = ui::MessageDialogTone::Warning;
+    dlg.title = is_en
+        ? L"Target Not Found"
+        : std::wstring(ZhUiC(L"找不到目标项目"));
+    dlg.message = is_en
+        ? L"The target item for this shortcut has been moved or deleted."
+        : std::wstring(ZhUiC(L"该快捷方式指向的项目已移动或删除。"));
+    dlg.detail_box = target_path;
+    dlg.detail_monospace = true;
+    dlg.buttons = {
+        {IDYES, is_en ? L"Delete Shortcut" : std::wstring(ZhUiC(L"删除快捷方式")), ui::MessageDialogButtonStyle::Primary},
+        {IDCANCEL, is_en ? L"Cancel" : std::wstring(ZhUiC(L"取消")), ui::MessageDialogButtonStyle::Secondary},
+    };
+    dlg.default_button_id = IDYES;
+    dlg.cancel_button_id = IDCANCEL;
+
+    const int choice = ui::MessageDialogWindow::ShowModal(dlg).button_id;
+    if (choice != IDYES) {
+        return;
+    }
+
+    if (file_op_engine_ != nullptr) {
+        file_op_engine_->DeleteItemsAsync(
+            {lnk_path},
+            false,
+            nullptr,
+            nullptr,
+            true);
+    } else {
+        std::wstring double_null = FileSystemUtils::StripExtendedLengthPrefix(lnk_path);
+        double_null.push_back(L'\0');
+        double_null.push_back(L'\0');
+        SHFILEOPSTRUCTW fo{};
+        fo.wFunc = FO_DELETE;
+        fo.pFrom = double_null.c_str();
+        fo.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        (void)::SHFileOperationW(&fo);
+    }
+}
+
 bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_new_window) {
     if (item.kind == ShellItemKind::VirtualControlPanel ||
         IsControlPanelVirtualPath(item.full_path)) {
@@ -777,12 +945,16 @@ bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_
         auto lifetime = async_lifetime_;
         core::EventBus* bus = event_bus_;
         std::wstring lnk_path = item.full_path;
-        auto work = [lifetime, bus, launch_token, lnk_path = std::move(lnk_path), parsed = std::move(parsed), parsed_ok, force_new_window]() {
-            if (parsed_ok && parsed.arguments.empty() && !parsed.run_as_admin &&
-                !parsed.target_path.empty()) {
-                const std::wstring expanded =
+        auto work = [this, lifetime, bus, launch_token, lnk_path = std::move(lnk_path), parsed = std::move(parsed), parsed_ok, force_new_window]() {
+            static constexpr uint32_t kLnkFlagHasDarwinId = 0x00001000u;
+
+            if (parsed_ok && !parsed.target_path.empty()) {
+                std::wstring expanded =
                     ProcessLauncher::ExpandEnvStrings(parsed.target_path);
-                if (IsVirtualFolderNavigationPath(expanded)) {
+                const bool can_navigate_in_fm =
+                    parsed.arguments.empty() && !parsed.run_as_admin;
+                const bool is_virtual_target = IsVirtualFolderNavigationPath(expanded);
+                if (can_navigate_in_fm && is_virtual_target) {
                     os::ShellHooks::CancelUserLaunch(launch_token);
                     if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
                         std::wstring nav_dest = IsUncHostRootPath(expanded)
@@ -792,63 +964,123 @@ bool DesktopNamespaceModel::OpenItem(const ShellNamespaceItem& item, bool force_
                     }
                     return;
                 }
-                const std::wstring ext_target =
-                    FileSystemUtils::ToExtendedLengthPath(expanded);
-                const DWORD attrs = ::GetFileAttributesW(ext_target.c_str());
-                const bool target_is_dir =
-                    (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
-                auto is_browsable_zip_target = [&](const std::wstring& p, DWORD a) noexcept -> bool {
-                    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY) != 0 || p.size() < 4) {
-                        return false;
-                    }
-                    const size_t n = p.size();
-                    if (!(p[n - 4] == L'.' && ::towlower(p[n - 3]) == L'z' &&
-                          ::towlower(p[n - 2]) == L'i' && ::towlower(p[n - 1]) == L'p')) {
-                        return false;
-                    }
-                    auto read_hkcu = [](const wchar_t* subkey, const wchar_t* val) -> std::wstring {
-                        HKEY k = nullptr;
-                        if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &k) != ERROR_SUCCESS || !k) {
-                            return {};
+
+                const bool is_local_drive_path =
+                    expanded.size() >= 3 && std::iswalpha(expanded[0]) != 0 &&
+                    expanded[1] == L':' && (expanded[2] == L'\\' || expanded[2] == L'/');
+                const bool is_msi_advertised = (parsed.link_flags & kLnkFlagHasDarwinId) != 0;
+                const bool is_remote_target =
+                    parsed.target_is_remote ||
+                    IconExtractionPipeline::AnalyzePathRemoteCharacteristics(expanded).is_remote;
+                const bool can_check_broken_local =
+                    parsed.aumid.empty() &&
+                    is_local_drive_path &&
+                    !is_msi_advertised &&
+                    !is_remote_target &&
+                    !is_virtual_target;
+
+                DWORD attrs = INVALID_FILE_ATTRIBUTES;
+                DWORD attr_err = ERROR_SUCCESS;
+                if (can_navigate_in_fm || can_check_broken_local) {
+                    const std::wstring ext_target =
+                        FileSystemUtils::ToExtendedLengthPath(expanded);
+                    attrs = ::GetFileAttributesW(ext_target.c_str());
+                    attr_err = (attrs == INVALID_FILE_ATTRIBUTES) ? ::GetLastError() : ERROR_SUCCESS;
+                }
+
+                if (can_check_broken_local &&
+                    attrs == INVALID_FILE_ATTRIBUTES &&
+                    IsMissingFileWin32Error(attr_err) &&
+                    IsLocalDriveRootReady(expanded)) {
+                    std::wstring resolved_expanded;
+                    DWORD resolved_attrs = INVALID_FILE_ATTRIBUTES;
+                    if (TryResolveWorkingShortcutTarget(
+                            lnk_path, resolved_expanded, resolved_attrs)) {
+                        if (resolved_attrs != INVALID_FILE_ATTRIBUTES &&
+                            !resolved_expanded.empty()) {
+                            expanded = std::move(resolved_expanded);
+                            attrs = resolved_attrs;
                         }
-                        DWORD t = 0, cb = 0;
-                        std::wstring out;
-                        if (::RegQueryValueExW(k, val, nullptr, &t, nullptr, &cb) == ERROR_SUCCESS &&
-                            (t == REG_SZ || t == REG_EXPAND_SZ) && cb >= sizeof(wchar_t) && cb <= 1024) {
-                            out.resize(cb / sizeof(wchar_t));
-                            if (::RegQueryValueExW(k, val, nullptr, &t, reinterpret_cast<LPBYTE>(out.data()), &cb) == ERROR_SUCCESS) {
-                                while (!out.empty() && out.back() == L'\0') out.pop_back();
-                            } else {
-                                out.clear();
+                    } else {
+                        os::ShellHooks::CancelUserLaunch(launch_token);
+                        const std::wstring display_target =
+                            FileSystemUtils::StripExtendedLengthPrefix(expanded);
+                        if (lifetime &&
+                            lifetime->alive.load(std::memory_order_acquire) &&
+                            bus != nullptr) {
+                            if (!bus->IsMainThread()) {
+                                bus->PostCallbackToMainThread(
+                                    [this, lifetime, lnk_path, display_target]() {
+                                        if (lifetime &&
+                                            lifetime->alive.load(std::memory_order_acquire) &&
+                                            initialized_.load(std::memory_order_acquire)) {
+                                            ShowBrokenShortcutDialog(lnk_path, display_target);
+                                        }
+                                    });
+                            } else if (initialized_.load(std::memory_order_acquire)) {
+                                ShowBrokenShortcutDialog(lnk_path, display_target);
                             }
                         }
-                        ::RegCloseKey(k);
-                        return out;
+                        return;
+                    }
+                }
+
+                if (can_navigate_in_fm) {
+                    const bool target_is_dir =
+                        (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                    auto is_browsable_zip_target = [&](const std::wstring& p, DWORD a) noexcept -> bool {
+                        if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY) != 0 || p.size() < 4) {
+                            return false;
+                        }
+                        const size_t n = p.size();
+                        if (!(p[n - 4] == L'.' && ::towlower(p[n - 3]) == L'z' &&
+                              ::towlower(p[n - 2]) == L'i' && ::towlower(p[n - 1]) == L'p')) {
+                            return false;
+                        }
+                        auto read_hkcu = [](const wchar_t* subkey, const wchar_t* val) -> std::wstring {
+                            HKEY k = nullptr;
+                            if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &k) != ERROR_SUCCESS || !k) {
+                                return {};
+                            }
+                            DWORD t = 0, cb = 0;
+                            std::wstring out;
+                            if (::RegQueryValueExW(k, val, nullptr, &t, nullptr, &cb) == ERROR_SUCCESS &&
+                                (t == REG_SZ || t == REG_EXPAND_SZ) && cb >= sizeof(wchar_t) && cb <= 1024) {
+                                out.resize(cb / sizeof(wchar_t));
+                                if (::RegQueryValueExW(k, val, nullptr, &t, reinterpret_cast<LPBYTE>(out.data()), &cb) == ERROR_SUCCESS) {
+                                    while (!out.empty() && out.back() == L'\0') out.pop_back();
+                                } else {
+                                    out.clear();
+                                }
+                            }
+                            ::RegCloseKey(k);
+                            return out;
+                        };
+                        if (!read_hkcu(L"Software\\LiteShell\\FileAssociations\\.zip", L"Program").empty() ||
+                            !read_hkcu(L"Software\\LiteShell\\FileAssociations\\.zip", L"AppUserModelId").empty()) {
+                            return false;
+                        }
+                        std::wstring pid = read_hkcu(
+                            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.zip\\UserChoiceLatest\\ProgId", L"ProgId");
+                        if (pid.empty()) {
+                            pid = read_hkcu(
+                                L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.zip\\UserChoice", L"ProgId");
+                        }
+                        return pid.empty() ||
+                               ::_wcsicmp(pid.c_str(), L"CompressedFolder") == 0 ||
+                               ::_wcsicmp(pid.c_str(), L"ArchiveFolder") == 0 ||
+                               pid.starts_with(L"LiteShell.");
                     };
-                    if (!read_hkcu(L"Software\\LiteShell\\FileAssociations\\.zip", L"Program").empty() ||
-                        !read_hkcu(L"Software\\LiteShell\\FileAssociations\\.zip", L"AppUserModelId").empty()) {
-                        return false;
+                    if (target_is_dir || is_browsable_zip_target(expanded, attrs)) {
+                        os::ShellHooks::CancelUserLaunch(launch_token);
+                        if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
+                            PublishNavigateEvent(
+                                bus,
+                                FileSystemUtils::StripExtendedLengthPrefix(expanded),
+                                force_new_window);
+                        }
+                        return;
                     }
-                    std::wstring pid = read_hkcu(
-                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.zip\\UserChoiceLatest\\ProgId", L"ProgId");
-                    if (pid.empty()) {
-                        pid = read_hkcu(
-                            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.zip\\UserChoice", L"ProgId");
-                    }
-                    return pid.empty() ||
-                           ::_wcsicmp(pid.c_str(), L"CompressedFolder") == 0 ||
-                           ::_wcsicmp(pid.c_str(), L"ArchiveFolder") == 0 ||
-                           pid.starts_with(L"LiteShell.");
-                };
-                if (target_is_dir || is_browsable_zip_target(expanded, attrs)) {
-                    os::ShellHooks::CancelUserLaunch(launch_token);
-                    if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
-                        PublishNavigateEvent(
-                            bus,
-                            FileSystemUtils::StripExtendedLengthPrefix(expanded),
-                            force_new_window);
-                    }
-                    return;
                 }
             }
 

@@ -586,6 +586,7 @@ bool ShellHostApp::Initialize(std::wstring_view initial_command_line) {
         &texture_pool_,
         &icon_pipeline_);
     file_op_engine_.Initialize(&thread_pool_, &event_bus_, &desktop_model_);
+    desktop_model_.SetFileOperationEngine(&file_op_engine_);
     context_menu_host_.Initialize(
         &config_center_,
         &event_bus_,
@@ -1035,6 +1036,7 @@ void ShellHostApp::Shutdown() noexcept {
     // 4. Shutdown L3.5 Shared ShellView Services in reverse order
     shell_view::PortableDeviceManager::Shutdown();
     context_menu_host_.Shutdown();
+    desktop_model_.SetFileOperationEngine(nullptr);
     file_op_engine_.Shutdown();
     pinned_mgr_.Shutdown();
     icon_pipeline_.Shutdown();

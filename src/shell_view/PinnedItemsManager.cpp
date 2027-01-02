@@ -2347,13 +2347,9 @@ void PinnedItemsManager::ShowMissingPinnedTargetSelfHealingDialog(
     dlg.owner_hwnd = nullptr;
     dlg.tone = ui::MessageDialogTone::Warning;
     dlg.title = is_en ? L"Target Not Found" : std::wstring(ZhUiC(L"找不到目标项目"));
-    dlg.message = is_folder
-        ? (is_en
-               ? L"The target folder for this pinned shortcut could not be found. It may have been moved, renamed, or deleted."
-               : std::wstring(ZhUiC(L"无法找到该固定快捷方式指向的目标文件夹，该文件夹可能已被移动、重命名或删除。")))
-        : (is_en
-               ? L"The target file for this pinned shortcut could not be found. It may have been moved, renamed, or uninstalled."
-               : std::wstring(ZhUiC(L"无法找到该固定快捷方式指向的目标文件，该项目可能已被移动、重命名或卸载。")));
+    dlg.message = is_en
+        ? L"The target item for this pinned item has been moved or deleted."
+        : std::wstring(ZhUiC(L"该固定项指向的项目已移动或删除。"));
     dlg.detail_box = item.target;
     dlg.detail_monospace = true;
     dlg.buttons = {

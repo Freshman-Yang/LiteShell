@@ -8,6 +8,8 @@
 
 namespace liteshell::shell_view {
 
+class FileOperationEngine;
+
 // ============================================================================
 // 3.1.2 Shared Desktop Root Namespace Model & Virtual Nodes
 // Aggregates User\Desktop + Public\Desktop + System Virtual Nodes (This PC,
@@ -677,6 +679,10 @@ public:
 
     void Shutdown() noexcept;
 
+    void SetFileOperationEngine(FileOperationEngine* engine) noexcept {
+        file_op_engine_ = engine;
+    }
+
     [[nodiscard]] bool IsInitialized() const noexcept {
         return initialized_.load(std::memory_order_acquire);
     }
@@ -789,6 +795,7 @@ public:
         bool ascending);
 
 private:
+    void ShowBrokenShortcutDialog(const std::wstring& lnk_path, const std::wstring& target_path);
     void ResolveDesktopDirectories();
     std::vector<ShellNamespaceItem> ScanAllItemsSnapshot() const;
     void ScanPhysicalDesktopDirectory(
@@ -808,6 +815,8 @@ private:
     core::ConfigCenter* config_center_{nullptr};
     core::EventBus* event_bus_{nullptr};
     core::ThreadPool* thread_pool_{nullptr};
+    FileOperationEngine* file_op_engine_{nullptr};
+    bool broken_shortcut_dialog_open_{false};
 
     EventBus::ScopedSubscription view_options_sub_;
     EventBus::ScopedSubscription config_reload_sub_;
