@@ -1983,9 +1983,14 @@ private:
 
         const bool has_properties =
             has_filesystem_path || is_uwp_app || is_virtual_properties_folder || is_this_pc;
+        const os::Win32UninstallInfo win32_uninstall =
+            is_exe_target
+                ? os::ProcessLauncher::ResolveWin32AppUninstall(
+                      expanded_target, item.target, item.args)
+                : os::Win32UninstallInfo{};
         const bool can_uninstall =
             (is_uwp_app && os::ProcessLauncher::IsUwpAppUninstallable(item.aumid)) ||
-            (is_exe_target && os::ProcessLauncher::IsWin32AppUninstallable(expanded_target));
+            (win32_uninstall.action != os::Win32UninstallAction::None);
 
         const auto lifetime = async_lifetime_;
         const core::PinnedAppItem item_copy = item;
@@ -2103,7 +2108,7 @@ private:
                 ui::PopupMenuItem uninstall_it{};
                 uninstall_it.label = is_en ? L"Uninstall" : ZhUiC(L"卸载");
                 uninstall_it.icon = core::FluentIconGlyph::Delete;
-                uninstall_it.on_invoke = [this, lifetime, item_copy, is_uwp_app, is_en]() {
+                uninstall_it.on_invoke = [this, lifetime, item_copy, is_uwp_app, is_en, win32_uninstall]() {
                     if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
                         return;
                     }
@@ -2155,7 +2160,17 @@ private:
                                     }
                                 });
                         }
-                    } else {
+                    } else if (win32_uninstall.action == os::Win32UninstallAction::DirectCommand) {
+                        auto* app_catalog = ctx_.appCatalog;
+                        os::ProcessLauncher::RunWin32UninstallCommandAsync(
+                            win32_uninstall.uninstall_command,
+                            [lifetime, app_catalog]() {
+                                if (lifetime && lifetime->alive.load(std::memory_order_acquire) &&
+                                    app_catalog != nullptr) {
+                                    app_catalog->RequestRefresh();
+                                }
+                            });
+                    } else if (win32_uninstall.action == os::Win32UninstallAction::ControlPanel) {
                         os::ProcessLauncher::OpenProgramsAndFeaturesAsync();
                     }
                 };
@@ -2247,11 +2262,28 @@ private:
             is_uwp ? std::wstring{} : os::ProcessLauncher::ExpandEnvStrings(fs_path);
         const bool has_fs_path =
             !is_uwp && (IsDriveLetterPath(expanded_fs_path) || expanded_fs_path.starts_with(L"\\\\"));
+        const std::wstring expanded_action_path =
+            is_uwp ? std::wstring{} : os::ProcessLauncher::ExpandEnvStrings(entry.action_path);
+        const bool action_is_existing_fs_path =
+            !is_uwp &&
+            (IsDriveLetterPath(expanded_action_path) || expanded_action_path.starts_with(L"\\\\")) &&
+            ::GetFileAttributesW(expanded_action_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        const std::wstring& expanded_location_path =
+            action_is_existing_fs_path ? expanded_action_path : expanded_fs_path;
+        const bool has_location_path =
+            !is_uwp &&
+            (IsDriveLetterPath(expanded_location_path) || expanded_location_path.starts_with(L"\\\\"));
 
         bool is_folder_target = false;
         if (has_fs_path) {
             const DWORD attr = ::GetFileAttributesW(expanded_fs_path.c_str());
             is_folder_target = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        }
+        bool is_location_folder = false;
+        if (has_location_path) {
+            const DWORD loc_attr = ::GetFileAttributesW(expanded_location_path.c_str());
+            is_location_folder =
+                (loc_attr != INVALID_FILE_ATTRIBUTES && (loc_attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
         }
 
         const bool is_exe_target =
@@ -2279,10 +2311,15 @@ private:
         const bool can_pin_taskbar =
             (ctx_.pinnedMgr != nullptr) && (is_pinned_taskbar || is_uwp || is_exe_target);
 
-        const bool has_properties = has_fs_path || is_uwp;
+        const bool has_properties = has_location_path || is_uwp;
+        const os::Win32UninstallInfo win32_uninstall =
+            is_exe_target
+                ? os::ProcessLauncher::ResolveWin32AppUninstall(
+                      expanded_fs_path, entry.action_path)
+                : os::Win32UninstallInfo{};
         const bool can_uninstall =
             (is_uwp && os::ProcessLauncher::IsUwpAppUninstallable(entry.action_path)) ||
-            (is_exe_target && os::ProcessLauncher::IsWin32AppUninstallable(expanded_fs_path));
+            (win32_uninstall.action != os::Win32UninstallAction::None);
 
         const auto lifetime = async_lifetime_;
         const shell_view::CatalogAppEntry entry_copy = entry;
@@ -2314,17 +2351,17 @@ private:
             menu_items.push_back(std::move(admin_it));
         }
 
-        if (has_fs_path) {
+        if (has_location_path) {
             ui::PopupMenuItem loc_it{};
-            loc_it.label = is_folder_target
+            loc_it.label = is_location_folder
                                ? (is_en ? L"Open folder location" : ZhUiC(L"打开文件夹所在的位置"))
                                : (is_en ? L"Open file location" : ZhUiC(L"打开文件所在的位置"));
             loc_it.icon = core::FluentIconGlyph::Folder;
-            loc_it.on_invoke = [this, lifetime, expanded_fs_path]() {
+            loc_it.on_invoke = [this, lifetime, expanded_location_path]() {
                 if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
                     return;
                 }
-                const std::wstring normalized = NormalizePathWithoutTrailingSlash(expanded_fs_path);
+                const std::wstring normalized = NormalizePathWithoutTrailingSlash(expanded_location_path);
                 const std::filesystem::path target_p(normalized);
                 const bool is_drive_root =
                     (normalized.size() == 3 && std::iswalpha(normalized[0]) != 0 &&
@@ -2407,7 +2444,7 @@ private:
                 ui::PopupMenuItem uninstall_it{};
                 uninstall_it.label = is_en ? L"Uninstall" : ZhUiC(L"卸载");
                 uninstall_it.icon = core::FluentIconGlyph::Delete;
-                uninstall_it.on_invoke = [this, lifetime, entry_copy, is_uwp, is_en]() {
+                uninstall_it.on_invoke = [this, lifetime, entry_copy, is_uwp, is_en, win32_uninstall]() {
                     if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
                         return;
                     }
@@ -2454,7 +2491,17 @@ private:
                                     }
                                 });
                         }
-                    } else {
+                    } else if (win32_uninstall.action == os::Win32UninstallAction::DirectCommand) {
+                        auto* app_catalog = ctx_.appCatalog;
+                        os::ProcessLauncher::RunWin32UninstallCommandAsync(
+                            win32_uninstall.uninstall_command,
+                            [lifetime, app_catalog]() {
+                                if (lifetime && lifetime->alive.load(std::memory_order_acquire) &&
+                                    app_catalog != nullptr) {
+                                    app_catalog->RequestRefresh();
+                                }
+                            });
+                    } else if (win32_uninstall.action == os::Win32UninstallAction::ControlPanel) {
                         os::ProcessLauncher::OpenProgramsAndFeaturesAsync();
                     }
                 };
@@ -2467,19 +2514,19 @@ private:
                                        : (is_en ? L"Properties" : ZhUiC(L"属性"));
                 prop_it.icon = is_uwp ? core::FluentIconGlyph::Settings
                                       : core::FluentIconGlyph::Properties;
-                prop_it.on_invoke = [this, lifetime, is_uwp, expanded_fs_path]() {
+                prop_it.on_invoke = [this, lifetime, is_uwp, expanded_location_path]() {
                     if (!lifetime || !lifetime->alive.load(std::memory_order_acquire)) {
                         return;
                     }
                     CloseStartMenu(true, false, true);
                     if (is_uwp) {
                         os::ProcessLauncher::OpenUriAsync(L"ms-settings:appsfeatures");
-                    } else if (!expanded_fs_path.empty()) {
+                    } else if (!expanded_location_path.empty()) {
                         if (ctx_.fileOpEngine != nullptr) {
-                            ctx_.fileOpEngine->ShowNativePropertiesDialogAsync({expanded_fs_path}, nullptr);
+                            ctx_.fileOpEngine->ShowNativePropertiesDialogAsync({expanded_location_path}, nullptr);
                         } else if (ctx_.threadPool != nullptr && ctx_.threadPool->IsRunning()) {
-                            ctx_.threadPool->SubmitSta([expanded_fs_path]() {
-                                ::SHObjectProperties(nullptr, SHOP_FILEPATH, expanded_fs_path.c_str(), nullptr);
+                            ctx_.threadPool->SubmitSta([expanded_location_path]() {
+                                ::SHObjectProperties(nullptr, SHOP_FILEPATH, expanded_location_path.c_str(), nullptr);
                             });
                         }
                     }
@@ -2559,6 +2606,10 @@ private:
         ui::PopupMenuPlacement placement{};
         placement.anchor_pt = PointI{user_screen_rc.Center().x, user_screen_rc.top - gap_px};
         placement.exclude_rect = user_screen_rc;
+        const RectI power_rc = bottom_bar_->GetStopScreenRect(BottomBarFocusStop::PowerButton);
+        if (!power_rc.IsEmpty()) {
+            placement.sibling_passthrough_rects.push_back(power_rc);
+        }
         placement.monitor = active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::CenterAlign;
         placement.v_align = ui::PopupMenuAlignVertical::BottomAlign;
@@ -2568,16 +2619,23 @@ private:
 
         widget_host_.DismissTooltipWithInvalidate();
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
-        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+        const bool shown = ui::PopupMenuWindow::Shared().ShowWithPlacement(
             GetHwnd(),
             placement,
             std::move(menu_items),
             [this, lifetime]() {
-                if (lifetime && lifetime->alive.load(std::memory_order_acquire) &&
-                    is_visible_ && text_input_active_ && GetHwnd() != nullptr) {
-                    ::SetFocus(GetHwnd());
+                if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
+                    if (bottom_bar_ != nullptr) {
+                        bottom_bar_->ClearActiveMenuStopIf(BottomBarFocusStop::UserCard);
+                    }
+                    if (is_visible_ && text_input_active_ && GetHwnd() != nullptr) {
+                        ::SetFocus(GetHwnd());
+                    }
                 }
             });
+        if (shown && bottom_bar_ != nullptr) {
+            bottom_bar_->SetActiveMenuStop(BottomBarFocusStop::UserCard);
+        }
     }
 
     // 3. Bottom-Right Explorer-Free Native Power Menu
@@ -2659,6 +2717,10 @@ private:
         ui::PopupMenuPlacement placement{};
         placement.anchor_pt = PointI{power_screen_rc.Center().x, power_screen_rc.top - gap_px};
         placement.exclude_rect = power_screen_rc;
+        const RectI user_rc = bottom_bar_->GetStopScreenRect(BottomBarFocusStop::UserCard);
+        if (!user_rc.IsEmpty()) {
+            placement.sibling_passthrough_rects.push_back(user_rc);
+        }
         placement.monitor = active_monitor_;
         placement.h_align = ui::PopupMenuAlignHorizontal::CenterAlign;
         placement.v_align = ui::PopupMenuAlignVertical::BottomAlign;
@@ -2668,16 +2730,23 @@ private:
 
         widget_host_.DismissTooltipWithInvalidate();
         ScopedPopupFocusGuard guard(popup_focus_guard_depth_);
-        (void)ui::PopupMenuWindow::Shared().ShowWithPlacement(
+        const bool shown = ui::PopupMenuWindow::Shared().ShowWithPlacement(
             GetHwnd(),
             placement,
             std::move(menu_items),
             [this, lifetime]() {
-                if (lifetime && lifetime->alive.load(std::memory_order_acquire) &&
-                    is_visible_ && text_input_active_ && GetHwnd() != nullptr) {
-                    ::SetFocus(GetHwnd());
+                if (lifetime && lifetime->alive.load(std::memory_order_acquire)) {
+                    if (bottom_bar_ != nullptr) {
+                        bottom_bar_->ClearActiveMenuStopIf(BottomBarFocusStop::PowerButton);
+                    }
+                    if (is_visible_ && text_input_active_ && GetHwnd() != nullptr) {
+                        ::SetFocus(GetHwnd());
+                    }
                 }
             });
+        if (shown && bottom_bar_ != nullptr) {
+            bottom_bar_->SetActiveMenuStop(BottomBarFocusStop::PowerButton);
+        }
     }
 
     void ToggleTaskbarPinPreservingMetadata(const core::PinnedAppItem& item, bool currently_pinned) {

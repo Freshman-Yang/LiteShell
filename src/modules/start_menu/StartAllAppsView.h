@@ -86,6 +86,8 @@ public:
 
     inline static constexpr float kHorizontalPaddingDip = 42.0f;
     inline static constexpr float kSectionHeaderHeightDip = 32.0f;
+    inline static constexpr float kSectionHeaderPillWidthDip = 34.0f;
+    inline static constexpr float kSectionHeaderPillInsetYDip = 2.0f;
     inline static constexpr float kItemRowHeightDip = 40.0f;
     inline static constexpr float kFolderIndentDip = 22.0f;
     inline static constexpr float kIconSizeDip = 24.0f;

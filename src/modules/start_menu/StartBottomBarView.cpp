@@ -504,7 +504,7 @@ void StartBottomBarView::OnPaint(const PaintContext& ctx) {
         const D2D1_ROUNDED_RECT rrect = D2D1::RoundedRect(
             D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), corner_rad, corner_rad);
 
-        if (pressed_stop_ == stop) {
+        if (pressed_stop_ == stop || active_menu_stop_ == stop) {
             ColorRgba c = ctx.brushes->GetBrushColor(ThemeBrushRole::PressedOverlay);
             c.a *= ctx.accumulated_opacity;
             if (auto* br = ctx.brushes->GetOrCreateSolidBrush(c)) {

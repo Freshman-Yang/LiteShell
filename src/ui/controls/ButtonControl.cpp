@@ -196,6 +196,7 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
         hover_progress_ = is_hovered ? 1.0f : 0.0f;
     }
     const bool is_pressed = IsPressed() && is_enabled;
+    const bool is_popup_open = popup_open_ && is_enabled;
     const bool is_checked = IsChecked() || IsSelected();
     const bool is_focused = IsFocused();
 
@@ -231,13 +232,13 @@ void ButtonControl::OnPaint(const PaintContext& ctx) {
         const ColorRgba base_surf = ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
         const ColorRgba hover_ov = ctx.brushes->GetBrushColor(ThemeBrushRole::HoverOverlay);
         bg_color = LerpColor(base_surf, ColorRgba{hover_ov.r, hover_ov.g, hover_ov.b, 0.85f}, hover_progress_ * 0.35f);
-        if (is_pressed) {
+        if (is_pressed || is_popup_open) {
             bg_color = ctx.brushes->GetBrushColor(ThemeBrushRole::PressedOverlay);
         }
         border_color = ctx.brushes->GetBrushColor(ThemeBrushRole::BorderSubtle);
     } else {
-        // Subtle style (transparent normal, rounded overlay on hover/press/checked)
-        if (is_pressed) {
+        // Subtle style (transparent normal, rounded overlay on hover/press/popup-open/checked)
+        if (is_pressed || is_popup_open) {
             bg_color = ctx.brushes->GetBrushColor(ThemeBrushRole::PressedOverlay);
         } else if (is_checked) {
             bg_color = ctx.brushes->GetBrushColor(ThemeBrushRole::SelectionFill);

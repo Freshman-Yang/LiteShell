@@ -81,6 +81,14 @@ public:
     void SetToggleMode(bool is_toggle) noexcept { is_toggle_ = is_toggle; }
     [[nodiscard]] bool IsToggleMode() const noexcept { return is_toggle_; }
 
+    void SetPopupOpen(bool open) noexcept {
+        if (popup_open_ != open) {
+            popup_open_ = open;
+            Invalidate();
+        }
+    }
+    [[nodiscard]] bool IsPopupOpen() const noexcept { return popup_open_; }
+
     void SetIconTextGap(float gap_dip) noexcept { icon_text_gap_dip_ = gap_dip; Invalidate(); }
     [[nodiscard]] float GetIconTextGap() const noexcept { return icon_text_gap_dip_; }
 
@@ -127,6 +135,7 @@ private:
     TextFormatRole text_role_ = TextFormatRole::Body;
 
     bool is_toggle_ = false;
+    bool popup_open_ = false;
     bool left_pressed_ = false;
     bool right_pressed_ = false;
     float bottom_indicator_width_dip_ = 0.0f;

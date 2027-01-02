@@ -1054,6 +1054,27 @@ bool PopupMenuWindow::ShowWithPlacement(
     SetZOrder(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     InstallThreadInputHooks();
+    if (!is_submenu_) {
+        // Clear any residual hover/tooltip state on same-thread underlying windows when
+        // opening a root context menu so pre-menu hover does not stay frozen behind it.
+        const DWORD cur_tid = ::GetCurrentThreadId();
+        auto clear_hover_if_same_thread = [this, cur_tid](HWND target) noexcept {
+            if (target != nullptr &&
+                ::IsWindow(target) != FALSE &&
+                !ContainsHwndInHierarchy(target) &&
+                ::GetWindowThreadProcessId(target, nullptr) == cur_tid) {
+                ::PostMessageW(target, WM_MOUSELEAVE, 0, 0);
+            }
+        };
+        clear_hover_if_same_thread(owner_hwnd_);
+        POINT cur_pt{};
+        if (::GetCursorPos(&cur_pt) != FALSE) {
+            HWND under_cursor = ::WindowFromPoint(cur_pt);
+            if (under_cursor != owner_hwnd_) {
+                clear_hover_if_same_thread(under_cursor);
+            }
+        }
+    }
     ::SetTimer(GetHwnd(), kTimerIdOutsideWatch, 50, nullptr);
     return true;
 }
@@ -1755,6 +1776,19 @@ bool PopupMenuWindow::ContainsScreenPointInHierarchy(PointI screen_pt) const noe
     return false;
 }
 
+bool PopupMenuWindow::ContainsHwndInHierarchy(HWND hwnd) const noexcept {
+    if (hwnd == nullptr) {
+        return false;
+    }
+    if (IsMenuOpen() && hwnd == GetHwnd()) {
+        return true;
+    }
+    if (child_submenu_ && child_submenu_->ContainsHwndInHierarchy(hwnd)) {
+        return true;
+    }
+    return false;
+}
+
 PopupMenuWindow* PopupMenuWindow::FindMenuContainingScreenPoint(PointI screen_pt) noexcept {
     if (child_submenu_) {
         if (auto* sub_hit = child_submenu_->FindMenuContainingScreenPoint(screen_pt)) {
@@ -2157,15 +2191,41 @@ LRESULT CALLBACK PopupMenuWindow::ThreadMouseHookProc(
                 const RectI exclude_rc = g_hooked_root_menu->active_placement_.exclude_rect;
                 const bool toggle_on_right = g_hooked_root_menu->active_placement_.toggle_on_right_click;
                 const bool clicked_toggle_anchor = !exclude_rc.IsEmpty() && exclude_rc.Contains(pt);
+                bool clicked_sibling_passthrough = false;
+                if (is_left_down && !clicked_toggle_anchor) {
+                    for (const RectI& rc : g_hooked_root_menu->active_placement_.sibling_passthrough_rects) {
+                        if (!rc.IsEmpty() && rc.Contains(pt)) {
+                            clicked_sibling_passthrough = true;
+                            break;
+                        }
+                    }
+                }
                 g_hooked_root_menu->Dismiss();
-                if (clicked_toggle_anchor &&
-                    (is_left_down || (toggle_on_right && is_right_down))) {
+                // Align with native Win11 modal menu semantics: consume outside
+                // left/middle/X/non-client clicks on dismiss so closing the menu never
+                // clicks through to launch an item or toggle a control underneath.
+                // Exceptions:
+                // 1) Client right-clicks pass through (unless toggling an anchor) so users
+                //    can directly open another item's context menu in one click.
+                // 2) Left-clicks on declared sibling menu-anchor buttons pass through so
+                //    users can switch directly between sibling dropdown menus in one click.
+                const bool allow_passthrough =
+                    (is_right_down && !(clicked_toggle_anchor && toggle_on_right)) ||
+                    clicked_sibling_passthrough;
+                if (!allow_passthrough) {
                     return 1;
                 }
             }
         } else if (wparam == WM_MOUSEMOVE || wparam == WM_NCMOUSEMOVE) {
             g_hooked_root_menu->last_observed_cursor_pt_ = pt;
             g_hooked_root_menu->ReconcileSubmenuWithCursorScreenPoint(pt);
+            // Align with native Win11 modal context-menu semantics: suppress mouse-move
+            // hover/tooltip updates on underlying windows while a menu is open, while
+            // letting messages targeted at any open menu/submenu HWND (including captured
+            // scrollbar drags) flow normally.
+            if (!g_hooked_root_menu->ContainsHwndInHierarchy(mhs->hwnd)) {
+                return 1;
+            }
         } else if (wparam == WM_MOUSEWHEEL || wparam == WM_MOUSEHWHEEL) {
             if (wparam == WM_MOUSEWHEEL) {
                 if (auto* target_menu = g_hooked_root_menu->FindMenuContainingScreenPoint(pt)) {

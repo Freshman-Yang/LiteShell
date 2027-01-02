@@ -55,6 +55,17 @@ enum class DetachedLaunchStatus : uint8_t {
     TrampolineUnavailable = 2,
 };
 
+enum class Win32UninstallAction : uint8_t {
+    None = 0,
+    ControlPanel = 1,
+    DirectCommand = 2,
+};
+
+struct Win32UninstallInfo {
+    Win32UninstallAction action = Win32UninstallAction::None;
+    std::wstring uninstall_command; // Populated only when action == DirectCommand
+};
+
 class ProcessLauncher {
 public:
     using LaunchCallback = std::function<void(const Result<LaunchOutcome>&)>;
@@ -158,7 +169,16 @@ public:
 
     static void OpenProgramsAndFeaturesAsync();
 
+    [[nodiscard]] static Win32UninstallInfo ResolveWin32AppUninstall(
+        std::wstring_view exe_path,
+        std::wstring_view source_path = {},
+        std::wstring_view launch_args = {});
+
     [[nodiscard]] static bool IsWin32AppUninstallable(std::wstring_view exe_path);
+
+    static void RunWin32UninstallCommandAsync(
+        std::wstring command_line,
+        std::function<void()> on_complete = nullptr);
 
     [[nodiscard]] static bool IsUwpAppUninstallable(std::wstring_view aumid);
 

@@ -1517,11 +1517,28 @@ void LauncherFlyoutWindow::ShowContextMenu(int index, POINT ptClient) {
         const bool hasFsPath =
             !isClsid &&
             (IsDriveLetterPath(expandedLocTarget) || expandedLocTarget.starts_with(L"\\\\"));
+        const std::wstring expandedActionPath =
+            isClsid ? std::wstring{} : os::ProcessLauncher::ExpandEnvStrings(menuTarget.action_path);
+        const bool actionIsExistingFsPath =
+            !isClsid &&
+            (IsDriveLetterPath(expandedActionPath) || expandedActionPath.starts_with(L"\\\\")) &&
+            ::GetFileAttributesW(expandedActionPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+        const std::wstring& expandedEntryPath =
+            actionIsExistingFsPath ? expandedActionPath : expandedLocTarget;
+        const bool hasEntryFsPath =
+            !isClsid &&
+            (IsDriveLetterPath(expandedEntryPath) || expandedEntryPath.starts_with(L"\\\\"));
 
         bool isFolderTarget = false;
         if (hasFsPath) {
             const DWORD attr = ::GetFileAttributesW(expandedLocTarget.c_str());
             isFolderTarget = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        }
+        bool isEntryFolder = false;
+        if (hasEntryFsPath) {
+            const DWORD entryAttr = ::GetFileAttributesW(expandedEntryPath.c_str());
+            isEntryFolder =
+                (entryAttr != INVALID_FILE_ATTRIBUTES && (entryAttr & FILE_ATTRIBUTE_DIRECTORY) != 0);
         }
 
         const bool isExeTarget =
@@ -1557,9 +1574,21 @@ void LauncherFlyoutWindow::ShowContextMenu(int index, POINT ptClient) {
              (!expandedLocTarget.empty() &&
               ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, expandedLocTarget)));
         const bool canPinTaskbar = canPinStart && (isPinnedTaskbar || isExeTarget);
-        const bool hasProperties = hasFsPath;
-        const bool canUninstall =
-            isExeTarget && os::ProcessLauncher::IsWin32AppUninstallable(expandedLocTarget);
+        const bool hasProperties = hasEntryFsPath;
+        std::wstring_view launchArgs{};
+        if (!menuTarget.target_exe_path.empty() &&
+            menuTarget.action_path.size() > menuTarget.target_exe_path.size() + 1 &&
+            menuTarget.action_path[menuTarget.target_exe_path.size()] == L' ' &&
+            StartsWithIgnoreCaseWide(menuTarget.action_path, menuTarget.target_exe_path)) {
+            launchArgs = std::wstring_view(menuTarget.action_path)
+                             .substr(menuTarget.target_exe_path.size() + 1);
+        }
+        const os::Win32UninstallInfo win32Uninstall =
+            isExeTarget
+                ? os::ProcessLauncher::ResolveWin32AppUninstall(
+                      expandedLocTarget, menuTarget.action_path, launchArgs)
+                : os::Win32UninstallInfo{};
+        const bool canUninstall = (win32Uninstall.action != os::Win32UninstallAction::None);
 
         addItem(
             IDM_OPEN,
@@ -1568,8 +1597,8 @@ void LauncherFlyoutWindow::ShowContextMenu(int index, POINT ptClient) {
         if (isElevatable) {
             addItem(IDM_RUN_AS_ADMIN, core::FluentIconGlyph::ShieldAdmin, MenuRunAsAdminText());
         }
-        if (hasFsPath) {
-            addItem(IDM_OPEN_LOCATION, core::FluentIconGlyph::Folder, MenuOpenLocationText(isFolderTarget));
+        if (hasEntryFsPath) {
+            addItem(IDM_OPEN_LOCATION, core::FluentIconGlyph::Folder, MenuOpenLocationText(isEntryFolder));
         }
         if (canPinStart || canPinTaskbar) {
             items.push_back(ui::PopupMenuItem::Separator());
@@ -1725,6 +1754,15 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
         return os::ProcessLauncher::ExpandEnvStrings(locTarget);
     };
 
+    auto resolveEntryFsTarget = [&]() -> std::wstring {
+        const std::wstring expandedAction = os::ProcessLauncher::ExpandEnvStrings(actionPath);
+        if ((IsDriveLetterPath(expandedAction) || expandedAction.starts_with(L"\\\\")) &&
+            ::GetFileAttributesW(expandedAction.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return expandedAction;
+        }
+        return resolveFsTarget();
+    };
+
     auto resolvePinSource = [&](const std::wstring& expandedFsTarget) -> std::wstring {
         if (targetItem.type == AppItemType::UWP ||
             EqualsCaseInsensitiveAsciiW(actionPath, kSettingsTargetUri)) {
@@ -1755,7 +1793,7 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
         }
     } else if (cmdId == IDM_OPEN_LOCATION) {
         HideWindow(true);
-        const std::wstring normalized = NormalizePathWithoutTrailingSlash(resolveFsTarget());
+        const std::wstring normalized = NormalizePathWithoutTrailingSlash(resolveEntryFsTarget());
         if (ctx_.eventBus != nullptr && !normalized.empty()) {
             const bool isDriveRoot =
                 (normalized.size() == 3 && std::iswalpha(normalized[0]) != 0 &&
@@ -1804,7 +1842,7 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
         }
     } else if (cmdId == IDM_PROPERTIES) {
         HideWindow(true, true);
-        const std::wstring propTarget = resolveFsTarget();
+        const std::wstring propTarget = resolveEntryFsTarget();
         if (!propTarget.empty()) {
             if (ctx_.fileOpEngine != nullptr) {
                 ctx_.fileOpEngine->ShowNativePropertiesDialogAsync({propTarget}, nullptr);
@@ -1856,7 +1894,31 @@ void LauncherFlyoutWindow::ExecuteContextMenuCommand(int index, UINT cmdId) {
                 });
             }
         } else {
-            os::ProcessLauncher::OpenProgramsAndFeaturesAsync();
+            const std::wstring expandedFsTarget = resolveFsTarget();
+            std::wstring_view launchArgs{};
+            if (!targetItem.target_exe_path.empty() &&
+                actionPath.size() > targetItem.target_exe_path.size() + 1 &&
+                actionPath[targetItem.target_exe_path.size()] == L' ' &&
+                StartsWithIgnoreCaseWide(actionPath, targetItem.target_exe_path)) {
+                launchArgs =
+                    std::wstring_view(actionPath).substr(targetItem.target_exe_path.size() + 1);
+            }
+            const os::Win32UninstallInfo win32Uninstall =
+                os::ProcessLauncher::ResolveWin32AppUninstall(
+                    expandedFsTarget, actionPath, launchArgs);
+            if (win32Uninstall.action == os::Win32UninstallAction::DirectCommand) {
+                const auto alive_weak = std::weak_ptr<AliveToken>(m_aliveToken);
+                os::ProcessLauncher::RunWin32UninstallCommandAsync(
+                    win32Uninstall.uninstall_command,
+                    [this, alive_weak]() {
+                        if (auto tok = alive_weak.lock();
+                            tok && tok->alive.load(std::memory_order_acquire)) {
+                            m_searchManager.RebuildIndexAsync();
+                        }
+                    });
+            } else if (win32Uninstall.action == os::Win32UninstallAction::ControlPanel) {
+                os::ProcessLauncher::OpenProgramsAndFeaturesAsync();
+            }
         }
     }
 }

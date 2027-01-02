@@ -1054,9 +1054,28 @@ std::vector<ui::PopupMenuItem> ExplorerCommandBar::BuildSearchOptionsMenuItems()
     return root_items;
 }
 
+RectI ExplorerCommandBar::ComputeButtonScreenRect(const ui::ButtonControl* btn) const noexcept {
+    if (btn == nullptr || GetHost() == nullptr || GetHost()->GetHwnd() == nullptr) {
+        return RectI{};
+    }
+    const HWND hwnd = GetHost()->GetHwnd();
+    const uint32_t dpi = GetHost()->GetDpi();
+    const RectF local_b = btn->GetLocalBounds();
+    if (local_b.IsEmpty()) {
+        return RectI{};
+    }
+    const PointF win_tl = btn->LocalToWindow(PointF{local_b.left, local_b.top});
+    const PointF win_br = btn->LocalToWindow(PointF{local_b.right, local_b.bottom});
+    POINT tl{DipToPhysical(win_tl.x, dpi), DipToPhysical(win_tl.y, dpi)};
+    POINT br{DipToPhysical(win_br.x, dpi), DipToPhysical(win_br.y, dpi)};
+    ::ClientToScreen(hwnd, &tl);
+    ::ClientToScreen(hwnd, &br);
+    return RectI{tl.x, tl.y, br.x, br.y};
+}
+
 ui::PopupMenuPlacement ExplorerCommandBar::ComputeButtonPopupPlacement(
     ui::ButtonControl* anchor_btn,
-    ui::PopupMenuAlignHorizontal h_align) const noexcept {
+    ui::PopupMenuAlignHorizontal h_align) const {
     ui::PopupMenuPlacement placement{};
     placement.h_align = h_align;
     placement.v_align = ui::PopupMenuAlignVertical::TopAlign;
@@ -1067,20 +1086,30 @@ ui::PopupMenuPlacement ExplorerCommandBar::ComputeButtonPopupPlacement(
     }
 
     const HWND hwnd = GetHost()->GetHwnd();
-    const uint32_t dpi = GetHost()->GetDpi();
-    const RectF local_b = anchor_btn->GetLocalBounds();
-    const PointF win_tl = anchor_btn->LocalToWindow(PointF{local_b.left, local_b.top});
-    const PointF win_br = anchor_btn->LocalToWindow(PointF{local_b.right, local_b.bottom});
-    POINT tl{DipToPhysical(win_tl.x, dpi), DipToPhysical(win_tl.y, dpi)};
-    POINT br{DipToPhysical(win_br.x, dpi), DipToPhysical(win_br.y, dpi)};
-    ::ClientToScreen(hwnd, &tl);
-    ::ClientToScreen(hwnd, &br);
-
+    const RectI anchor_rc = ComputeButtonScreenRect(anchor_btn);
     placement.anchor_pt = PointI{
-        (h_align == ui::PopupMenuAlignHorizontal::RightAlign) ? br.x : tl.x,
-        br.y + 4};
-    placement.exclude_rect = RectI{tl.x, tl.y, br.x, br.y};
+        (h_align == ui::PopupMenuAlignHorizontal::RightAlign) ? anchor_rc.right : anchor_rc.left,
+        anchor_rc.bottom + 4};
+    placement.exclude_rect = anchor_rc;
     placement.monitor = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+    const std::array<ui::ButtonControl*, 5> dropdown_siblings = {
+        btn_new_.get(),
+        btn_sort_.get(),
+        btn_view_.get(),
+        btn_search_options_.get(),
+        btn_more_.get(),
+    };
+    for (ui::ButtonControl* sibling : dropdown_siblings) {
+        if (sibling == nullptr || sibling == anchor_btn ||
+            !sibling->IsEffectivelyVisible() || !sibling->IsEffectivelyEnabled()) {
+            continue;
+        }
+        const RectI sib_rc = ComputeButtonScreenRect(sibling);
+        if (!sib_rc.IsEmpty()) {
+            placement.sibling_passthrough_rects.push_back(sib_rc);
+        }
+    }
     return placement;
 }
 
@@ -1093,7 +1122,32 @@ void ExplorerCommandBar::OpenDropdownForButton(
     auto& popup = ui::PopupMenuWindow::Shared();
     popup.BindServicesFromHostIfUnset(GetHost());
     const auto placement = ComputeButtonPopupPlacement(anchor_btn, ui::PopupMenuAlignHorizontal::LeftAlign);
-    (void)popup.ShowWithPlacement(GetHost()->GetHwnd(), placement, std::move(items));
+    std::weak_ptr<ui::Widget> weak_self = weak_from_this();
+    std::weak_ptr<ui::Widget> weak_btn = anchor_btn->weak_from_this();
+    const bool shown = popup.ShowWithPlacement(
+        GetHost()->GetHwnd(),
+        placement,
+        std::move(items),
+        [weak_self, weak_btn]() {
+            auto btn_locked = weak_btn.lock();
+            if (btn_locked) {
+                static_cast<ui::ButtonControl*>(btn_locked.get())->SetPopupOpen(false);
+            }
+            auto self_locked = weak_self.lock();
+            if (self_locked && btn_locked) {
+                auto* bar = static_cast<ExplorerCommandBar*>(self_locked.get());
+                if (bar->active_dropdown_btn_ == btn_locked.get()) {
+                    bar->active_dropdown_btn_ = nullptr;
+                }
+            }
+        });
+    if (shown) {
+        if (active_dropdown_btn_ != nullptr && active_dropdown_btn_ != anchor_btn) {
+            active_dropdown_btn_->SetPopupOpen(false);
+        }
+        active_dropdown_btn_ = anchor_btn;
+        anchor_btn->SetPopupOpen(true);
+    }
 }
 
 float ExplorerCommandBar::MeasureButtonWidthDip(

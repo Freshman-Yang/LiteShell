@@ -43,6 +43,7 @@ struct PopupMenuServices {
 struct PopupMenuPlacement {
     PointI anchor_pt{0, 0};
     RectI exclude_rect{};
+    std::vector<RectI> sibling_passthrough_rects;
     HMONITOR monitor = nullptr;
     PopupMenuAlignHorizontal h_align = PopupMenuAlignHorizontal::LeftAlign;
     PopupMenuAlignVertical v_align = PopupMenuAlignVertical::TopAlign;
@@ -188,6 +189,7 @@ private:
     [[nodiscard]] RectI GetItemScreenRectPx(size_t index) const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestItemAtLocalDip(PointF pt_dip) const noexcept;
     [[nodiscard]] bool ContainsScreenPointInHierarchy(PointI screen_pt) const noexcept;
+    [[nodiscard]] bool ContainsHwndInHierarchy(HWND hwnd) const noexcept;
     [[nodiscard]] bool IsScreenPointInOpenSubmenuKeepAliveRegion(PointI screen_pt) const noexcept;
     void ReconcileSubmenuWithCursorScreenPoint(PointI screen_pt);
     [[nodiscard]] PopupMenuWindow* FindMenuContainingScreenPoint(PointI screen_pt) noexcept;

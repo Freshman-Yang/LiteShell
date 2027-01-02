@@ -4048,18 +4048,155 @@ namespace {
     return fallback;
 }
 
+struct PwaUninstallEntry {
+    std::wstring app_id_lower;
+    std::wstring exe_dir_lower;
+    std::wstring profile_dir_lower;
+    std::wstring command_line;
+};
+
 struct UninstallRegistrySnapshot {
     std::unordered_set<std::wstring> exact_exes;
     std::vector<std::wstring> install_root_prefixes; // normalized lowercase ending with '\'
+    std::vector<PwaUninstallEntry> pwa_entries;
     std::chrono::steady_clock::time_point refreshed_at{};
     bool valid = false;
 };
+
+[[nodiscard]] std::wstring ToLowerWideCopy(std::wstring_view sv) {
+    std::wstring out;
+    out.reserve(sv.size());
+    for (wchar_t ch : sv) {
+        out.push_back(static_cast<wchar_t>(::towlower(ch)));
+    }
+    return out;
+}
+
+[[nodiscard]] std::vector<std::wstring> SplitArgsTokens(std::wstring_view args) {
+    std::vector<std::wstring> tokens;
+    args = TrimWideWhitespace(args);
+    if (args.empty()) {
+        return tokens;
+    }
+    std::wstring synthetic;
+    synthetic.reserve(args.size() + 2);
+    synthetic.append(L"x ");
+    synthetic.append(args);
+
+    int argc = 0;
+    LPWSTR* argv = ::CommandLineToArgvW(synthetic.c_str(), &argc);
+    if (argv == nullptr) {
+        return tokens;
+    }
+    if (argc > 1) {
+        tokens.reserve(static_cast<size_t>(argc - 1));
+        for (int i = 1; i < argc; ++i) {
+            if (argv[i] != nullptr && argv[i][0] != L'\0') {
+                tokens.emplace_back(argv[i]);
+            }
+        }
+    }
+    ::LocalFree(argv);
+    return tokens;
+}
+
+[[nodiscard]] bool TryExtractPwaUninstallEntry(
+    const std::wstring& cmd_str,
+    PwaUninstallEntry& out) {
+    const std::wstring_view trimmed = TrimWideWhitespace(cmd_str);
+    if (trimmed.empty() || !ContainsCaseInsensitive(trimmed, L"--uninstall-app-id")) {
+        return false;
+    }
+
+    std::wstring cmd_copy(trimmed);
+    int argc = 0;
+    LPWSTR* argv = ::CommandLineToArgvW(cmd_copy.c_str(), &argc);
+    if (argv == nullptr || argc <= 1) {
+        if (argv != nullptr) {
+            ::LocalFree(argv);
+        }
+        return false;
+    }
+
+    std::wstring app_id;
+    std::wstring profile_dir;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view tok(argv[i] != nullptr ? argv[i] : L"");
+        if (StartsWithCaseInsensitive(tok, L"--uninstall-app-id=")) {
+            app_id = ToLowerWideCopy(TrimWideWhitespace(tok.substr(19)));
+        } else if (EqualsCaseInsensitiveWide(tok, L"--uninstall-app-id") && i + 1 < argc &&
+                   argv[i + 1] != nullptr) {
+            app_id = ToLowerWideCopy(TrimWideWhitespace(argv[++i]));
+        } else if (StartsWithCaseInsensitive(tok, L"--profile-directory=")) {
+            profile_dir = ToLowerWideCopy(TrimWideWhitespace(tok.substr(20)));
+        } else if (EqualsCaseInsensitiveWide(tok, L"--profile-directory") && i + 1 < argc &&
+                   argv[i + 1] != nullptr) {
+            profile_dir = ToLowerWideCopy(TrimWideWhitespace(argv[++i]));
+        }
+    }
+    ::LocalFree(argv);
+
+    if (app_id.empty()) {
+        return false;
+    }
+
+    out.app_id_lower = std::move(app_id);
+    out.exe_dir_lower = ParentDirLower(ExtractExeFromCommandLine(cmd_copy));
+    out.profile_dir_lower = std::move(profile_dir);
+    out.command_line = std::move(cmd_copy);
+    return true;
+}
+
+[[nodiscard]] std::wstring ReadLnkArgumentsBestEffort(std::wstring_view lnk_path) {
+    const std::wstring expanded = ProcessLauncher::ExpandEnvStrings(TrimWideWhitespace(lnk_path));
+    if (expanded.empty() || !EndsWithCaseInsensitive(expanded, L".lnk")) {
+        return {};
+    }
+
+    const HRESULT hr_co =
+        ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+    if (FAILED(hr_co) && hr_co != RPC_E_CHANGED_MODE) {
+        return {};
+    }
+
+    std::wstring result;
+    {
+        Microsoft::WRL::ComPtr<IShellLinkW> shell_link;
+        if (SUCCEEDED(::CoCreateInstance(
+                CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shell_link))) &&
+            shell_link) {
+            Microsoft::WRL::ComPtr<IPersistFile> persist_file;
+            if (SUCCEEDED(shell_link.As(&persist_file)) && persist_file &&
+                SUCCEEDED(persist_file->Load(expanded.c_str(), STGM_READ))) {
+                wchar_t args_buf[4096]{};
+                if (SUCCEEDED(shell_link->GetArguments(
+                        args_buf, static_cast<int>(std::size(args_buf)))) &&
+                    args_buf[0] != L'\0') {
+                    result = ProcessLauncher::ExpandEnvStrings(args_buf);
+                }
+            }
+        }
+    }
+
+    if (need_uninit) {
+        ::CoUninitialize();
+    }
+    return result;
+}
+
+[[nodiscard]] bool IsChromiumPwaProxyExe(std::wstring_view leaf) noexcept {
+    return leaf == L"chrome_proxy.exe" || leaf == L"msedge_proxy.exe" ||
+           leaf == L"brave_proxy.exe" || leaf == L"vivaldi_proxy.exe" ||
+           leaf == L"opera_proxy.exe";
+}
 
 void PopulateUninstallSnapshotFromHive(
     HKEY root_hive,
     REGSAM wow_flags,
     std::unordered_set<std::wstring>& exact_exes,
-    std::unordered_set<std::wstring>& root_dirs) {
+    std::unordered_set<std::wstring>& root_dirs,
+    std::vector<PwaUninstallEntry>& pwa_entries) {
     HKEY uninstall_key = nullptr;
     if (::RegOpenKeyExW(
             root_hive,
@@ -4149,6 +4286,13 @@ void PopulateUninstallSnapshotFromHive(
             };
             process_uninst_cmd(uninstall_str);
             process_uninst_cmd(quiet_uninstall_str);
+
+            // 4. Chromium-family PWA independent uninstall commands (--uninstall-app-id=...)
+            PwaUninstallEntry pwa_entry{};
+            if (TryExtractPwaUninstallEntry(uninstall_str, pwa_entry) ||
+                TryExtractPwaUninstallEntry(quiet_uninstall_str, pwa_entry)) {
+                pwa_entries.push_back(std::move(pwa_entry));
+            }
         }
 
         ::RegCloseKey(app_key);
@@ -4187,12 +4331,61 @@ void PopulateUninstallSnapshotFromHive(
 
 } // namespace
 
-bool ProcessLauncher::IsWin32AppUninstallable(std::wstring_view exe_path) {
+Win32UninstallInfo ProcessLauncher::ResolveWin32AppUninstall(
+    std::wstring_view exe_path,
+    std::wstring_view source_path,
+    std::wstring_view launch_args) {
+    Win32UninstallInfo result{};
+
     const std::wstring norm_exe = NormalizePathLower(exe_path);
     if (!IsDriveOrUncPathLower(norm_exe) ||
         norm_exe.size() <= 4 || !norm_exe.ends_with(L".exe") ||
         IsUnderPathPrefixLower(norm_exe, GetWindowsRootLower())) {
-        return false;
+        return result;
+    }
+
+    std::wstring effective_args(TrimWideWhitespace(launch_args));
+    if (effective_args.empty() && !source_path.empty()) {
+        effective_args = ReadLnkArgumentsBestEffort(source_path);
+    }
+
+    std::wstring pwa_app_id_lower;
+    std::wstring pwa_profile_dir_lower;
+    bool has_app_url_flag = false;
+
+    if (!effective_args.empty()) {
+        const auto tokens = SplitArgsTokens(effective_args);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const std::wstring_view tok = tokens[i];
+            // Firefox Taskbar Tabs ("Firefox Web Apps") do not register in Windows Uninstall
+            // and must not inherit Mozilla Firefox's Control Panel uninstall entry.
+            if (EqualsCaseInsensitiveWide(tok, L"-taskbar-tab") ||
+                EqualsCaseInsensitiveWide(tok, L"--taskbar-tab") ||
+                StartsWithCaseInsensitive(tok, L"-taskbar-tab=") ||
+                StartsWithCaseInsensitive(tok, L"--taskbar-tab=")) {
+                return result;
+            }
+            if (StartsWithCaseInsensitive(tok, L"--app-id=")) {
+                pwa_app_id_lower = ToLowerWideCopy(TrimWideWhitespace(tok.substr(9)));
+            } else if (EqualsCaseInsensitiveWide(tok, L"--app-id") && i + 1 < tokens.size()) {
+                pwa_app_id_lower = ToLowerWideCopy(TrimWideWhitespace(tokens[++i]));
+            } else if (StartsWithCaseInsensitive(tok, L"--profile-directory=")) {
+                pwa_profile_dir_lower = ToLowerWideCopy(TrimWideWhitespace(tok.substr(20)));
+            } else if (EqualsCaseInsensitiveWide(tok, L"--profile-directory") &&
+                       i + 1 < tokens.size()) {
+                pwa_profile_dir_lower = ToLowerWideCopy(TrimWideWhitespace(tokens[++i]));
+            } else if (StartsWithCaseInsensitive(tok, L"--app=") ||
+                       EqualsCaseInsensitiveWide(tok, L"--app")) {
+                has_app_url_flag = true;
+            }
+        }
+    }
+
+    const std::wstring_view exe_leaf = LeafNameLower(norm_exe);
+    const bool is_pwa_proxy = IsChromiumPwaProxyExe(exe_leaf);
+
+    if (pwa_app_id_lower.empty() && (has_app_url_flag || is_pwa_proxy)) {
+        return result;
     }
 
     static std::mutex s_cache_mutex;
@@ -4204,27 +4397,114 @@ bool ProcessLauncher::IsWin32AppUninstallable(std::wstring_view exe_path) {
     if (!s_snapshot.valid || (now - s_snapshot.refreshed_at) >= kCacheTtl) {
         std::unordered_set<std::wstring> exact_exes;
         std::unordered_set<std::wstring> root_dirs;
-        PopulateUninstallSnapshotFromHive(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, exact_exes, root_dirs);
-        PopulateUninstallSnapshotFromHive(HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, exact_exes, root_dirs);
-        PopulateUninstallSnapshotFromHive(HKEY_CURRENT_USER, KEY_WOW64_64KEY, exact_exes, root_dirs);
-        PopulateUninstallSnapshotFromHive(HKEY_CURRENT_USER, KEY_WOW64_32KEY, exact_exes, root_dirs);
+        std::vector<PwaUninstallEntry> pwa_entries;
+        PopulateUninstallSnapshotFromHive(
+            HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, exact_exes, root_dirs, pwa_entries);
+        PopulateUninstallSnapshotFromHive(
+            HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, exact_exes, root_dirs, pwa_entries);
+        PopulateUninstallSnapshotFromHive(
+            HKEY_CURRENT_USER, KEY_WOW64_64KEY, exact_exes, root_dirs, pwa_entries);
+        PopulateUninstallSnapshotFromHive(
+            HKEY_CURRENT_USER, KEY_WOW64_32KEY, exact_exes, root_dirs, pwa_entries);
 
         s_snapshot.exact_exes = std::move(exact_exes);
         s_snapshot.install_root_prefixes.assign(root_dirs.begin(), root_dirs.end());
+        s_snapshot.pwa_entries = std::move(pwa_entries);
         s_snapshot.refreshed_at = now;
         s_snapshot.valid = true;
     }
 
+    if (!pwa_app_id_lower.empty()) {
+        const std::wstring target_dir = ParentDirLower(norm_exe);
+        const PwaUninstallEntry* best_match = nullptr;
+        int best_score = -1;
+        for (const auto& entry : s_snapshot.pwa_entries) {
+            if (entry.app_id_lower != pwa_app_id_lower) {
+                continue;
+            }
+            int score = 0;
+            if (!target_dir.empty() && entry.exe_dir_lower == target_dir) {
+                score += 2;
+            }
+            if (!pwa_profile_dir_lower.empty() &&
+                entry.profile_dir_lower == pwa_profile_dir_lower) {
+                score += 1;
+            }
+            if (score > best_score) {
+                best_score = score;
+                best_match = &entry;
+            }
+        }
+        if (best_match != nullptr && !best_match->command_line.empty()) {
+            result.action = Win32UninstallAction::DirectCommand;
+            result.uninstall_command = best_match->command_line;
+        }
+        return result;
+    }
+
     if (s_snapshot.exact_exes.find(norm_exe) != s_snapshot.exact_exes.end()) {
-        return true;
+        result.action = Win32UninstallAction::ControlPanel;
+        return result;
     }
     for (const auto& root_prefix : s_snapshot.install_root_prefixes) {
         if (norm_exe.size() > root_prefix.size() &&
             norm_exe.compare(0, root_prefix.size(), root_prefix) == 0) {
-            return true;
+            result.action = Win32UninstallAction::ControlPanel;
+            return result;
         }
     }
-    return false;
+    return result;
+}
+
+bool ProcessLauncher::IsWin32AppUninstallable(std::wstring_view exe_path) {
+    return ResolveWin32AppUninstall(exe_path).action != Win32UninstallAction::None;
+}
+
+void ProcessLauncher::RunWin32UninstallCommandAsync(
+    std::wstring command_line,
+    std::function<void()> on_complete) {
+    const std::wstring expanded =
+        ExpandEnvStrings(TrimWideWhitespace(command_line));
+    if (expanded.empty()) {
+        return;
+    }
+
+    try {
+        std::thread([cmd = expanded, cb = std::move(on_complete)]() mutable {
+            std::wstring mutable_cmd = cmd;
+            mutable_cmd.push_back(L'\0');
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+
+            ::AllowSetForegroundWindow(ASFW_ANY);
+            if (::CreateProcessW(
+                    nullptr,
+                    mutable_cmd.data(),
+                    nullptr,
+                    nullptr,
+                    FALSE,
+                    CREATE_DEFAULT_ERROR_MODE,
+                    nullptr,
+                    nullptr,
+                    &si,
+                    &pi) != FALSE) {
+                if (pi.hThread != nullptr) {
+                    ::CloseHandle(pi.hThread);
+                }
+                if (pi.hProcess != nullptr) {
+                    constexpr DWORD kMaxWaitMs = 5u * 60u * 1000u;
+                    (void)::WaitForSingleObject(pi.hProcess, kMaxWaitMs);
+                    ::CloseHandle(pi.hProcess);
+                }
+                if (cb) {
+                    cb();
+                }
+            }
+        }).detach();
+    } catch (...) {
+    }
 }
 
 bool ProcessLauncher::IsUwpAppUninstallable(std::wstring_view aumid) {

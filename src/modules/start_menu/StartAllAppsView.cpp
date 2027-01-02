@@ -1464,6 +1464,11 @@ int32_t StartAllAppsView::HitTestRowAt(PointF local_pos_dip) const noexcept {
     if (!local.Contains(local_pos_dip) || rows_.empty()) {
         return -1;
     }
+    const float row_left = local.left + kHorizontalPaddingDip;
+    const float row_right = local.right - kHorizontalPaddingDip;
+    if (local_pos_dip.x < row_left || local_pos_dip.x >= row_right) {
+        return -1;
+    }
     const float content_y = local_pos_dip.y + scroll_offset_dip_;
     // Binary search by row top_dip
     auto it = std::upper_bound(
@@ -1474,6 +1479,16 @@ int32_t StartAllAppsView::HitTestRowAt(PointF local_pos_dip) const noexcept {
     }
     --it;
     if (content_y >= it->top_dip && content_y < it->top_dip + it->height_dip) {
+        if (it->kind == RowKind::SectionHeader) {
+            const float pill_right = (std::min)(row_right, row_left + kSectionHeaderPillWidthDip);
+            const float pill_top = it->top_dip + kSectionHeaderPillInsetYDip;
+            const float pill_bottom = it->top_dip + it->height_dip - kSectionHeaderPillInsetYDip;
+            if (local_pos_dip.x >= pill_right ||
+                content_y < pill_top ||
+                content_y >= pill_bottom) {
+                return -1;
+            }
+        }
         return static_cast<int32_t>(std::distance(rows_.begin(), it));
     }
     return -1;
@@ -1789,7 +1804,11 @@ void StartAllAppsView::PaintListView(const ui::PaintContext& ctx) {
 
         if (row.kind == RowKind::SectionHeader) {
             // Compact clickable letter pill on left side of section row
-            const RectF hdr_pill = RectF::FromXYWH(row_rc.left, row_rc.top + 2.0f, 34.0f, row_rc.Height() - 4.0f);
+            const RectF hdr_pill = RectF::FromXYWH(
+                row_rc.left,
+                row_rc.top + kSectionHeaderPillInsetYDip,
+                (std::min)(row_rc.Width(), kSectionHeaderPillWidthDip),
+                row_rc.Height() - kSectionHeaderPillInsetYDip * 2.0f);
             if (is_pressed && press_br != nullptr) {
                 ctx.dc->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(hdr_pill.left, hdr_pill.top, hdr_pill.right, hdr_pill.bottom), 4.0f, 4.0f),

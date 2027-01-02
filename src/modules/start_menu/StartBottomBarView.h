@@ -89,6 +89,19 @@ public:
     void FocusStop(BottomBarFocusStop stop);
     [[nodiscard]] BottomBarFocusStop GetFocusedStop() const noexcept { return focused_stop_; }
 
+    void SetActiveMenuStop(std::optional<BottomBarFocusStop> stop) noexcept {
+        if (active_menu_stop_ != stop) {
+            active_menu_stop_ = stop;
+            Invalidate();
+        }
+    }
+    void ClearActiveMenuStopIf(BottomBarFocusStop stop) noexcept {
+        if (active_menu_stop_ == stop) {
+            active_menu_stop_.reset();
+            Invalidate();
+        }
+    }
+
     // Executes Account, Power, or Quick-Folder actions
     void ExecuteAccountAction(AccountMenuAction action);
     void ExecutePowerAction(PowerMenuAction action, bool shift_pressed);
@@ -168,6 +181,7 @@ private:
     bool show_keyboard_focus_ring_ = false;
     std::optional<BottomBarFocusStop> hovered_stop_;
     std::optional<BottomBarFocusStop> pressed_stop_;
+    std::optional<BottomBarFocusStop> active_menu_stop_;
     std::optional<ui::MouseButton> pressed_button_;
 
     OpenMenuCallback on_open_menu_;

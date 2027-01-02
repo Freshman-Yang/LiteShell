@@ -196,10 +196,11 @@ private:
         bool icon_only,
         float icon_glyph_dip = 15.0f) const;
     [[nodiscard]] std::vector<ui::PopupMenuItem> BuildMoreMenuItems();
+    [[nodiscard]] RectI ComputeButtonScreenRect(const ui::ButtonControl* btn) const noexcept;
     void OpenDropdownForButton(ui::ButtonControl* anchor_btn, std::vector<ui::PopupMenuItem> items);
     [[nodiscard]] ui::PopupMenuPlacement ComputeButtonPopupPlacement(
         ui::ButtonControl* anchor_btn,
-        ui::PopupMenuAlignHorizontal h_align) const noexcept;
+        ui::PopupMenuAlignHorizontal h_align) const;
 
     ExplorerCommandBarState state_{};
 
@@ -228,6 +229,7 @@ private:
     std::vector<float> divider_x_positions_;
     std::vector<CommandSlot> overflow_slots_;
     ui::ButtonControl* focused_button_ = nullptr;
+    ui::ButtonControl* active_dropdown_btn_ = nullptr;
 
     MenuItemsBuilderCallback new_menu_builder_;
     MenuItemsBuilderCallback more_menu_builder_;
