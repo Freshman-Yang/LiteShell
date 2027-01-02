@@ -169,6 +169,7 @@ std::atomic<InputHookThread*> g_active_hook_instance{nullptr};
         case VK_PRIOR:
         case VK_NEXT:
         case VK_BACK:
+        case VK_DELETE:
         case VK_F2:
         case VK_APPS:
         case VK_SPACE:

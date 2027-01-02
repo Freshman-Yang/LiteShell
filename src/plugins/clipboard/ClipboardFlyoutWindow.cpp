@@ -3,6 +3,7 @@
 #include "core/bus/EventBus.h"
 #include "core/config/ConfigCenter.h"
 #include "core/config/ThemeManager.h"
+#include "os/input/InputHookThread.h"
 #include "os/system/UiAccessClient.h"
 #include "plugins/clipboard/interaction/CaretLocator.h"
 #include "plugins/clipboard/interaction/OleDragDrop.h"
@@ -582,6 +583,9 @@ void ClipboardFlyoutWindow::ShowFlyout(HMONITOR anchor_monitor) {
 
     RECT final_rect{pt.x, pt.y, pt.x + win_w, pt.y + win_h};
     (void)::GetWindowRect(hwnd, &final_rect);
+    if (ctx_.inputHook != nullptr) {
+        ctx_.inputHook->SetTransientNavigationWindow(hwnd);
+    }
     input_injector_.RegisterPopupHotkeys(hwnd);
     input_injector_.SetPopupMonitoring(hwnd, true, final_rect, target_foreground_hwnd_);
     (void)EnsureSurfaceBrushes();
@@ -611,6 +615,9 @@ void ClipboardFlyoutWindow::HideFlyout(bool publish_event, bool hide_without_act
     CancelReordering(false);
 
     const HWND hwnd = GetHwnd();
+    if (ctx_.inputHook != nullptr && hwnd != nullptr) {
+        ctx_.inputHook->ClearTransientNavigationWindow(hwnd);
+    }
     if (hwnd && ::IsWindow(hwnd)) {
         if (::GetCapture() == hwnd) {
             ::ReleaseCapture();
@@ -1801,7 +1808,14 @@ std::optional<LRESULT> ClipboardFlyoutWindow::HandleMessage(UINT msg, WPARAM wpa
             if (wparam == VK_ESCAPE) { HideFlyout(true); return 0; }
             if (wparam == VK_UP)     { MoveSelectionBy(-1); return 0; }
             if (wparam == VK_DOWN)   { MoveSelectionBy(1); return 0; }
-            if (wparam == VK_RETURN) { PasteSelectedItem((::GetKeyState(VK_SHIFT) & 0x8000) != 0); return 0; }
+            if (wparam == VK_PRIOR)  { MoveSelectionBy(-4); return 0; }
+            if (wparam == VK_NEXT)   { MoveSelectionBy(4); return 0; }
+            if (wparam == VK_HOME)   { MoveSelectionBy(-100000); return 0; }
+            if (wparam == VK_END)    { MoveSelectionBy(100000); return 0; }
+            if (wparam == VK_RETURN) {
+                PasteSelectedItem(os::uiaccess::IsAsyncKeyDownWithFallback(VK_SHIFT));
+                return 0;
+            }
             if (wparam == VK_DELETE) { DeleteSelectedOrId(0); return 0; }
             if (wparam == VK_TAB) {
                 SwitchActiveTab(view_state_.activeTab == Tab::History ? Tab::Pinned : Tab::History);
