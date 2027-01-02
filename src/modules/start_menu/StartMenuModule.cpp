@@ -1595,6 +1595,7 @@ private:
         EnsureNoActivateStyleRestored();
 
         active_monitor_ = ResolveTargetMonitor(target_monitor);
+        RepositionOnMonitor(active_monitor_);
 
         // Reset sub-view state to clean Pinned view on each open
         view_ctrl_.ResetOnOpen();
@@ -1625,6 +1626,7 @@ private:
         if (bottom_bar_ != nullptr) {
             bottom_bar_->SetPendingUpdateReboot(
                 os::QueryPendingUpdateRebootStateFast() != os::PendingUpdateRebootState::None);
+            bottom_bar_->RefreshUserProfileAsync();
         }
 
         widget_host_.GetAnimations().CancelByOwnerTag(kStartMenuTransitionTag, false);
@@ -1634,10 +1636,6 @@ private:
         last_open_tick_ms_ = ::GetTickCount64();
         last_deactivate_tick_ms_ = 0;
 
-        RepositionOnMonitor(active_monitor_);
-        if (bottom_bar_ != nullptr) {
-            bottom_bar_->RefreshUserProfileAsync();
-        }
         ApplyCurrentThemeAndMaterial();
 
         if (root_widget_ != nullptr) {

@@ -2509,7 +2509,23 @@ ID2D1Bitmap1* IconExtractionPipeline::RequestIconAsync(
     }
 
     if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
-        thread_pool_->SubmitMta(std::move(worker_fn));
+        const bool is_content_thumbnail =
+            req.allow_content_thumbnail &&
+            !req.is_uwp_aumid &&
+            ((req.item_kind == ShellItemKind::File &&
+              !tracked_ext_lower.empty() &&
+              IsThumbnailCapableExtension(tracked_ext_lower)) ||
+             (req.item_kind == ShellItemKind::Directory &&
+              req.target_size_px >= 32u));
+        const bool use_ui_lane =
+            !is_content_thumbnail &&
+            (cache_tier == core::TextureCacheTier::Pinned ||
+             cache_tier == core::TextureCacheTier::AppIconLru);
+        if (use_ui_lane) {
+            thread_pool_->SubmitUiMta(std::move(worker_fn));
+        } else {
+            thread_pool_->SubmitMta(std::move(worker_fn));
+        }
     } else {
         worker_fn();
     }

@@ -81,8 +81,12 @@ void JoinAndCloseThreadHandle(HANDLE thread_handle) noexcept {
     ::CloseHandle(thread_handle);
 }
 
+constexpr uint32_t kMaxUiMtaWorkers = 2u;
+constexpr auto kUiMtaIdleTimeout = std::chrono::seconds(30);
+
 thread_local const ThreadPool* tl_current_mta_pool = nullptr;
 thread_local uint32_t tl_current_mta_worker_index = 0;
+thread_local const ThreadPool* tl_current_ui_mta_pool = nullptr;
 
 struct ScopedComInitialization {
     HRESULT hr{E_FAIL};
@@ -145,6 +149,8 @@ bool ThreadPool::Start(uint32_t mta_worker_count) {
     stop_requested_.store(false, std::memory_order_release);
     pending_mta_tasks_.store(0, std::memory_order_relaxed);
     active_mta_tasks_.store(0, std::memory_order_relaxed);
+    pending_ui_mta_tasks_.store(0, std::memory_order_relaxed);
+    active_ui_mta_tasks_.store(0, std::memory_order_relaxed);
     in_flight_sta_tasks_.store(0, std::memory_order_relaxed);
     sta_started_.store(false, std::memory_order_release);
 
@@ -238,12 +244,20 @@ bool ThreadPool::EnsureStaThreadStarted() {
 
 void ThreadPool::Shutdown() noexcept {
     std::vector<HANDLE> mta_to_join;
+    std::vector<HANDLE> ui_mta_to_join;
+    std::deque<std::function<void()>> ui_tasks_to_clear;
     HANDLE sta_to_join = nullptr;
 
     {
         std::unique_lock<std::shared_mutex> lock(lifecycle_mutex_);
+        bool has_ui_threads = false;
+        {
+            std::lock_guard<std::mutex> ui_lock(ui_mta_mutex_);
+            has_ui_threads = !ui_mta_threads_.empty() || !ui_mta_retired_handles_.empty();
+        }
         if (!running_.load(std::memory_order_acquire) &&
             mta_threads_.empty() &&
+            !has_ui_threads &&
             sta_thread_handle_ == nullptr) {
             return;
         }
@@ -258,6 +272,24 @@ void ThreadPool::Shutdown() noexcept {
         mta_to_join.swap(mta_threads_);
         sta_to_join = std::exchange(sta_thread_handle_, nullptr);
         sta_started_.store(false, std::memory_order_release);
+
+        {
+            std::lock_guard<std::mutex> ui_lock(ui_mta_mutex_);
+            ui_mta_to_join.reserve(ui_mta_threads_.size() + ui_mta_retired_handles_.size());
+            for (auto& [id, h] : ui_mta_threads_) {
+                if (h != nullptr) {
+                    ui_mta_to_join.push_back(h);
+                }
+            }
+            ui_mta_threads_.clear();
+            for (HANDLE h : ui_mta_retired_handles_) {
+                if (h != nullptr) {
+                    ui_mta_to_join.push_back(h);
+                }
+            }
+            ui_mta_retired_handles_.clear();
+            ui_tasks_to_clear.swap(ui_mta_tasks_);
+        }
     }
 
     // Synchronize under mta_wake_mutex_ before notify_all() to prevent lost wakeups.
@@ -265,6 +297,7 @@ void ThreadPool::Shutdown() noexcept {
         std::lock_guard<std::mutex> wake_lock(mta_wake_mutex_);
     }
     mta_wake_cv_.notify_all();
+    ui_mta_cv_.notify_all();
     idle_cv_.notify_all();
 
     // Join STA thread first; StaWorkerLoop cancels any remaining STA
@@ -275,6 +308,10 @@ void ThreadPool::Shutdown() noexcept {
     for (HANDLE worker : mta_to_join) {
         JoinAndCloseThreadHandle(worker);
     }
+    for (HANDLE worker : ui_mta_to_join) {
+        JoinAndCloseThreadHandle(worker);
+    }
+    ui_tasks_to_clear.clear();
 
     HANDLE wake_evt = nullptr;
     HANDLE ready_evt = nullptr;
@@ -286,8 +323,15 @@ void ThreadPool::Shutdown() noexcept {
         ready_evt = std::exchange(sta_ready_event_, nullptr);
         pending_mta_tasks_.store(0, std::memory_order_relaxed);
         active_mta_tasks_.store(0, std::memory_order_relaxed);
+        pending_ui_mta_tasks_.store(0, std::memory_order_relaxed);
+        active_ui_mta_tasks_.store(0, std::memory_order_relaxed);
         in_flight_sta_tasks_.store(0, std::memory_order_relaxed);
         sta_thread_id_.store(0, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> ui_lock(ui_mta_mutex_);
+            ui_mta_live_workers_ = 0;
+            ui_mta_idle_workers_ = 0;
+        }
     }
     idle_cv_.notify_all();
 
@@ -353,6 +397,77 @@ void ThreadPool::SubmitMta(std::function<void()> task) {
     mta_wake_cv_.notify_one();
 }
 
+void ThreadPool::SubmitUiMta(std::function<void()> task) {
+    if (!task) {
+        return;
+    }
+
+    if (!running_.load(std::memory_order_acquire)) {
+        if (stop_requested_.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (!Start()) {
+            return;
+        }
+    }
+
+    std::function<void()> fallback_task;
+    {
+        std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+        if (!running_.load(std::memory_order_acquire) ||
+            stop_requested_.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        std::lock_guard<std::mutex> ui_lock(ui_mta_mutex_);
+
+        // Reap any previously idle-retired UI worker handles whose OS threads have finished exiting.
+        if (!ui_mta_retired_handles_.empty()) {
+            auto write_it = ui_mta_retired_handles_.begin();
+            for (HANDLE h : ui_mta_retired_handles_) {
+                if (h == nullptr) {
+                    continue;
+                }
+                if (::WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+                    ::CloseHandle(h);
+                } else {
+                    *write_it++ = h;
+                }
+            }
+            ui_mta_retired_handles_.erase(write_it, ui_mta_retired_handles_.end());
+        }
+
+        ui_mta_tasks_.push_back(std::move(task));
+        pending_ui_mta_tasks_.fetch_add(1, std::memory_order_release);
+
+        if (ui_mta_tasks_.size() > ui_mta_idle_workers_ &&
+            ui_mta_live_workers_ < kMaxUiMtaWorkers) {
+            const uint32_t worker_id = ++ui_mta_next_worker_id_;
+            ++ui_mta_live_workers_;
+            HANDLE h = SpawnWorkerThread([this, worker_id]() {
+                UiMtaWorkerLoop(worker_id);
+            });
+            if (h != nullptr) {
+                ui_mta_threads_.emplace_back(worker_id, h);
+            } else {
+                --ui_mta_live_workers_;
+                if (ui_mta_live_workers_ == 0 && !ui_mta_tasks_.empty()) {
+                    fallback_task = std::move(ui_mta_tasks_.back());
+                    ui_mta_tasks_.pop_back();
+                    pending_ui_mta_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            }
+        }
+    }
+
+    if (fallback_task) {
+        SubmitMta(std::move(fallback_task));
+        return;
+    }
+
+    ui_mta_cv_.notify_one();
+}
+
 void ThreadPool::SubmitSta(std::function<void()> task) {
     if (!task) {
         return;
@@ -409,7 +524,7 @@ void ThreadPool::InvokeStaSync(std::function<void()> task) {
 }
 
 void ThreadPool::WaitForIdle() noexcept {
-    if (tl_current_mta_pool == this || IsCurrentThreadStaWorker()) {
+    if (tl_current_mta_pool == this || tl_current_ui_mta_pool == this || IsCurrentThreadStaWorker()) {
         return;
     }
     std::unique_lock<std::mutex> wait_lock(mta_wake_mutex_);
@@ -420,8 +535,93 @@ void ThreadPool::WaitForIdle() noexcept {
         }
         return pending_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
                active_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
+               pending_ui_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
+               active_ui_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
                in_flight_sta_tasks_.load(std::memory_order_acquire) <= 0;
     });
+}
+
+void ThreadPool::NotifyIdleIfDrained() noexcept {
+    if (pending_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
+        active_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
+        pending_ui_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
+        active_ui_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
+        in_flight_sta_tasks_.load(std::memory_order_acquire) <= 0) {
+        {
+            std::lock_guard<std::mutex> wake_lock(mta_wake_mutex_);
+        }
+        idle_cv_.notify_all();
+    }
+}
+
+void ThreadPool::UiMtaWorkerLoop(uint32_t worker_id) {
+    ScopedComInitialization com_scope(/*apartment_threaded=*/false);
+
+    const std::wstring worker_name = std::format(L"LiteShell.MTA.UI.{}", worker_id);
+    SetCurrentThreadName(worker_name.c_str());
+
+    tl_current_ui_mta_pool = this;
+
+    for (;;) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(ui_mta_mutex_);
+            while (ui_mta_tasks_.empty() && !stop_requested_.load(std::memory_order_acquire)) {
+                ++ui_mta_idle_workers_;
+                const bool woken = ui_mta_cv_.wait_for(lock, kUiMtaIdleTimeout, [this]() {
+                    return stop_requested_.load(std::memory_order_acquire) ||
+                           !ui_mta_tasks_.empty();
+                });
+                --ui_mta_idle_workers_;
+
+                if (!woken && ui_mta_tasks_.empty() &&
+                    !stop_requested_.load(std::memory_order_acquire)) {
+                    for (auto it = ui_mta_threads_.begin(); it != ui_mta_threads_.end(); ++it) {
+                        if (it->first == worker_id) {
+                            if (it->second != nullptr) {
+                                ui_mta_retired_handles_.push_back(it->second);
+                            }
+                            ui_mta_threads_.erase(it);
+                            break;
+                        }
+                    }
+                    if (ui_mta_live_workers_ > 0) {
+                        --ui_mta_live_workers_;
+                    }
+                    tl_current_ui_mta_pool = nullptr;
+                    return;
+                }
+            }
+
+            if (stop_requested_.load(std::memory_order_acquire)) {
+                if (ui_mta_live_workers_ > 0) {
+                    --ui_mta_live_workers_;
+                }
+                tl_current_ui_mta_pool = nullptr;
+                return;
+            }
+
+            task = std::move(ui_mta_tasks_.front());
+            ui_mta_tasks_.pop_front();
+            active_ui_mta_tasks_.fetch_add(1, std::memory_order_acq_rel);
+            pending_ui_mta_tasks_.fetch_sub(1, std::memory_order_acq_rel);
+        }
+
+        if (task) {
+            try {
+                task();
+            } catch (const std::exception& ex) {
+                LogThreadPoolException("UiMtaWorker", ex.what());
+            } catch (...) {
+                LogThreadPoolException("UiMtaWorker", "non-std exception");
+            }
+            task = nullptr;
+        }
+
+        if (active_ui_mta_tasks_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            NotifyIdleIfDrained();
+        }
+    }
 }
 
 void ThreadPool::MtaWorkerLoop(uint32_t worker_index) {
@@ -446,13 +646,8 @@ void ThreadPool::MtaWorkerLoop(uint32_t worker_index) {
                 }
                 task = nullptr;
             }
-            if (active_mta_tasks_.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
-                pending_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
-                in_flight_sta_tasks_.load(std::memory_order_acquire) <= 0) {
-                {
-                    std::lock_guard<std::mutex> wake_lock(mta_wake_mutex_);
-                }
-                idle_cv_.notify_all();
+            if (active_mta_tasks_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                NotifyIdleIfDrained();
             }
             continue;
         }
@@ -542,13 +737,8 @@ void ThreadPool::StaWorkerLoop() {
             }
             task = nullptr;
 
-            if (in_flight_sta_tasks_.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
-                pending_mta_tasks_.load(std::memory_order_acquire) <= 0 &&
-                active_mta_tasks_.load(std::memory_order_acquire) <= 0) {
-                {
-                    std::lock_guard<std::mutex> wake_lock(mta_wake_mutex_);
-                }
-                idle_cv_.notify_all();
+            if (in_flight_sta_tasks_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                NotifyIdleIfDrained();
             }
 
             (void)PumpPendingWin32Messages(64);

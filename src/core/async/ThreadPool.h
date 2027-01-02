@@ -22,8 +22,8 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
-    // Starts the MTA work-stealing pool and the dedicated STA message-pump thread.
-    // If mta_worker_count == 0, automatically chooses clamp(hardware_concurrency - 1, 2, 8).
+    // Starts the MTA work-stealing pool and prepares the lazy UI MTA lane and STA pump.
+    // If mta_worker_count == 0, automatically chooses clamp(hardware_concurrency / 4, 2, 3).
     bool Start(uint32_t mta_worker_count = 0);
 
     // Gracefully stops all MTA workers and the STA message-pump thread.
@@ -60,6 +60,12 @@ public:
     void PostMta(std::function<void()> task) {
         SubmitMta(std::move(task));
     }
+
+    // Dedicated lazy-spawned Interactive/UI MTA lane (up to 2 workers, auto-retiring
+    // after idle timeout so steady-state idle overhead is zero). Isolated from heavy
+    // blocking MTA jobs (Windows Update, Defender WMI, OCR, bulk thumbnails) so UI
+    // icon decodes and small interactive assets are never starved.
+    void SubmitUiMta(std::function<void()> task);
 
     template <typename F, typename... Args>
     [[nodiscard]] auto SubmitMtaFuture(F&& func, Args&&... args)
@@ -169,6 +175,8 @@ private:
 
     void MtaWorkerLoop(uint32_t worker_index);
     bool TryPopOrStealMtaTask(uint32_t worker_index, std::function<void()>& out_task);
+    void UiMtaWorkerLoop(uint32_t worker_id);
+    void NotifyIdleIfDrained() noexcept;
 
     bool EnsureStaThreadStarted();
     void StaWorkerLoop();
@@ -189,6 +197,18 @@ private:
     std::mutex mta_wake_mutex_;
     std::condition_variable mta_wake_cv_;
     std::condition_variable idle_cv_;
+
+    // Lazy Interactive/UI MTA lane (compact 512 KB stack, up to 2 workers, idle-retired)
+    std::mutex ui_mta_mutex_;
+    std::condition_variable ui_mta_cv_;
+    std::deque<std::function<void()>> ui_mta_tasks_;
+    std::vector<std::pair<uint32_t, HANDLE>> ui_mta_threads_;
+    std::vector<HANDLE> ui_mta_retired_handles_;
+    uint32_t ui_mta_live_workers_{0};
+    uint32_t ui_mta_idle_workers_{0};
+    uint32_t ui_mta_next_worker_id_{0};
+    std::atomic<int64_t> pending_ui_mta_tasks_{0};
+    std::atomic<int64_t> active_ui_mta_tasks_{0};
 
     // Lazy STA message-pumping thread state (spawned on first SubmitSta, stays alive until Shutdown)
     HANDLE sta_thread_handle_{nullptr};

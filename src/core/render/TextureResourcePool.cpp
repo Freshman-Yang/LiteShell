@@ -780,6 +780,9 @@ ID2D1Bitmap1* TextureResourcePool::RequestFileTextureAsync(
         if (it != in_flight_requests_.end()) {
             if (tier == TextureCacheTier::Pinned) {
                 it->second.tier = TextureCacheTier::Pinned;
+            } else if (tier == TextureCacheTier::AppIconLru &&
+                       it->second.tier == TextureCacheTier::DynamicLru) {
+                it->second.tier = TextureCacheTier::AppIconLru;
             }
             it->second.submit_device_gen_id = submit_device_gen;
             if (on_ready) {
@@ -801,7 +804,7 @@ ID2D1Bitmap1* TextureResourcePool::RequestFileTextureAsync(
     const uint64_t token = pool_generation_token_.load(std::memory_order_acquire);
     std::shared_ptr<AsyncLifetime> lifetime = async_lifetime_;
     EventBus* bus = event_bus_;
-    thread_pool_->SubmitMta(
+    thread_pool_->SubmitUiMta(
         [this, lifetime, bus, token, submit_device_gen, key_hash, file_path, target_width_px, target_height_px]() {
             if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
                 !initialized_.load(std::memory_order_acquire) ||
@@ -904,6 +907,9 @@ ID2D1Bitmap1* TextureResourcePool::RequestMemoryTextureAsync(
         if (it != in_flight_requests_.end()) {
             if (tier == TextureCacheTier::Pinned) {
                 it->second.tier = TextureCacheTier::Pinned;
+            } else if (tier == TextureCacheTier::AppIconLru &&
+                       it->second.tier == TextureCacheTier::DynamicLru) {
+                it->second.tier = TextureCacheTier::AppIconLru;
             }
             it->second.submit_device_gen_id = submit_device_gen;
             if (on_ready) {
@@ -924,7 +930,7 @@ ID2D1Bitmap1* TextureResourcePool::RequestMemoryTextureAsync(
     const uint64_t token = pool_generation_token_.load(std::memory_order_acquire);
     std::shared_ptr<AsyncLifetime> lifetime = async_lifetime_;
     EventBus* bus = event_bus_;
-    thread_pool_->SubmitMta(
+    thread_pool_->SubmitUiMta(
         [this,
          lifetime,
          bus,
@@ -1184,6 +1190,18 @@ void TextureResourcePool::InvalidateBySourcePath(const std::filesystem::path& so
                                            : 0;
                 lru_order_.erase(it->second.lru_iterator);
                 it = dynamic_pool_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = app_icon_pool_.begin(); it != app_icon_pool_.end();) {
+            if (matches_path(it->second.source_path)) {
+                evicted_keys.push_back(it->first);
+                app_icon_total_bytes_ = (app_icon_total_bytes_ >= it->second.byte_size)
+                                            ? (app_icon_total_bytes_ - it->second.byte_size)
+                                            : 0;
+                app_icon_lru_order_.erase(it->second.lru_iterator);
+                it = app_icon_pool_.erase(it);
             } else {
                 ++it;
             }

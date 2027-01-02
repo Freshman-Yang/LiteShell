@@ -162,7 +162,7 @@ void StartBottomBarView::RefreshUserProfileAsync() {
                 if (self->texture_pool_->PutTextureFromPixels(
                         key,
                         avatar_data,
-                        core::TextureCacheTier::DynamicLru,
+                        core::TextureCacheTier::AppIconLru,
                         false) != nullptr) {
                     self->avatar_texture_key_ = key;
                 }
@@ -178,7 +178,7 @@ void StartBottomBarView::RefreshUserProfileAsync() {
     };
 
     if (thread_pool_ != nullptr && thread_pool_->IsRunning()) {
-        thread_pool_->SubmitMta(std::move(task));
+        thread_pool_->SubmitUiMta(std::move(task));
     } else {
         task();
     }

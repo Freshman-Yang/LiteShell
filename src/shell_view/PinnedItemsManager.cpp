@@ -2488,7 +2488,7 @@ void PinnedItemsManager::RequestStartMenuTexturesOnDemand(
             png_path,
             target_size_px,
             target_size_px,
-            core::TextureCacheTier::DynamicLru,
+            core::TextureCacheTier::AppIconLru,
             on_each_ready);
     }
 }

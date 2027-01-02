@@ -1767,7 +1767,7 @@ ID2D1Bitmap1* StartPinnedGridView::ResolveOrRequestItemIcon(
         std::weak_ptr<ui::Widget> weak_self = weak_from_this();
         return icon_pipeline_->RequestIconAsync(
             rb_req,
-            core::TextureCacheTier::DynamicLru,
+            core::TextureCacheTier::AppIconLru,
             [weak_self](uint64_t, ID2D1Bitmap1*) {
                 if (auto locked = weak_self.lock()) {
                     auto* self = static_cast<StartPinnedGridView*>(locked.get());
@@ -1825,7 +1825,7 @@ ID2D1Bitmap1* StartPinnedGridView::ResolveOrRequestItemIcon(
                 cached_png,
                 target_px,
                 target_px,
-                core::TextureCacheTier::DynamicLru,
+                core::TextureCacheTier::AppIconLru,
                 [weak_self, has_fallback, fallback_req](uint64_t, ID2D1Bitmap1* loaded_bmp) {
                     auto locked = weak_self.lock();
                     if (!locked) {
@@ -1844,7 +1844,7 @@ ID2D1Bitmap1* StartPinnedGridView::ResolveOrRequestItemIcon(
                     if (has_fallback && self->icon_pipeline_ != nullptr) {
                         ID2D1Bitmap1* fallback_bmp = self->icon_pipeline_->RequestIconAsync(
                             fallback_req,
-                            core::TextureCacheTier::DynamicLru,
+                            core::TextureCacheTier::AppIconLru,
                             [weak_self](uint64_t, ID2D1Bitmap1*) {
                                 if (auto inner = weak_self.lock()) {
                                     auto* s = static_cast<StartPinnedGridView*>(inner.get());
@@ -1867,7 +1867,7 @@ ID2D1Bitmap1* StartPinnedGridView::ResolveOrRequestItemIcon(
     if (has_fallback) {
         return icon_pipeline_->RequestIconAsync(
             fallback_req,
-            core::TextureCacheTier::DynamicLru,
+            core::TextureCacheTier::AppIconLru,
             [weak_self](uint64_t, ID2D1Bitmap1*) {
                 if (auto locked = weak_self.lock()) {
                     auto* self = static_cast<StartPinnedGridView*>(locked.get());
