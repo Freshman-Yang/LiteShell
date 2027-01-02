@@ -1,4 +1,5 @@
 #include "TaskbarContextMenus.h"
+#include "WindowCardHelpers.h"
 #include "WorkspaceManager.h"
 
 #include "common/I18n.h"
@@ -56,84 +57,23 @@ thread_local TaskbarContextMenus* g_hooked_taskbar_menu = nullptr;
     return std::wstring(TrZhEn(zh, en));
 }
 
-[[nodiscard]] bool EndsWithCaseInsensitiveMenu(
-    std::wstring_view str,
-    std::wstring_view suffix) noexcept {
-    if (str.size() < suffix.size()) {
-        return false;
-    }
-    return EqualsCaseInsensitiveAsciiW(str.substr(str.size() - suffix.size()), suffix);
-}
-
-[[nodiscard]] bool IsExplorerBinaryTargetMenu(std::wstring_view target) noexcept {
-    return EndsWithCaseInsensitiveMenu(target, L"\\explorer.exe") ||
-           EndsWithCaseInsensitiveMenu(target, L"/explorer.exe") ||
-           EqualsCaseInsensitiveAsciiW(target, L"explorer.exe");
-}
-
-[[nodiscard]] bool IsHostBinaryTargetMenu(std::wstring_view target) noexcept {
-    if (EqualsCaseInsensitiveAsciiW(target, kHostExecutableName)) {
-        return true;
-    }
-    const size_t suffix_len = std::wstring_view(kHostExecutableName).size();
-    return target.size() > suffix_len &&
-           (target[target.size() - suffix_len - 1] == L'\\' ||
-            target[target.size() - suffix_len - 1] == L'/') &&
-           EndsWithCaseInsensitiveMenu(target, kHostExecutableName);
-}
-
-[[nodiscard]] bool IsControlPanelGroupMenu(const TaskbarAppGroup& group) noexcept {
-    if (IsControlPanelAumid(group.aumid) ||
-        IsControlPanelAumid(group.pinned_item.aumid) ||
-        shell_view::IsControlPanelVirtualPath(group.pinned_item.target) ||
-        shell_view::IsControlPanelVirtualPath(group.exe_or_target_path) ||
-        (shell_view::IsControlPanelExecutablePath(group.pinned_item.target) &&
-         group.pinned_item.args.empty()) ||
-        (shell_view::IsControlPanelExecutablePath(group.exe_or_target_path) &&
-         group.pinned_item.args.empty())) {
-        return true;
-    }
-    if (const auto* primary = group.GetPrimaryInstance()) {
-        if (IsControlPanelAumid(primary->aumid)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-[[nodiscard]] bool IsSettingsGroupMenu(const TaskbarAppGroup& group) noexcept {
-    if (EqualsCaseInsensitiveAsciiW(group.aumid, kSettingsAumid) ||
-        EqualsCaseInsensitiveAsciiW(group.pinned_item.aumid, kSettingsAumid) ||
-        EqualsCaseInsensitiveAsciiW(group.pinned_item.target, kSettingsTargetUri) ||
-        EqualsCaseInsensitiveAsciiW(group.exe_or_target_path, kSettingsTargetUri)) {
-        return true;
-    }
-    if (const auto* primary = group.GetPrimaryInstance()) {
-        if (EqualsCaseInsensitiveAsciiW(primary->aumid, kSettingsAumid)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] std::wstring ResolveGroupTargetOrAumid(const TaskbarAppGroup& group) {
-    if (IsSettingsGroupMenu(group)) {
+    if (IsSettingsGroup(group)) {
         return std::wstring(kSettingsTargetUri);
     }
-    if (IsControlPanelGroupMenu(group)) {
+    if (IsControlPanelGroup(group)) {
         if (group.is_pinned && !group.pinned_item.target.empty() &&
-            !IsExplorerBinaryTargetMenu(group.pinned_item.target)) {
+            !IsExplorerBinaryTarget(group.pinned_item.target)) {
             return group.pinned_item.target;
         }
         return std::wstring(shell_view::kVirtualPathControlPanel);
     }
-    if (group.aumid == kFileManagerAumid ||
-        group.pinned_item.aumid == kFileManagerAumid ||
-        (group.is_pinned && IsHostBinaryTargetMenu(group.pinned_item.target))) {
+    if (IsFileManagerGroup(group) ||
+        (group.is_pinned && IsHostBinaryTarget(group.pinned_item.target))) {
         if (group.is_pinned && !group.pinned_item.target.empty() &&
             group.pinned_item.type == "folder" &&
-            !IsHostBinaryTargetMenu(group.pinned_item.target) &&
-            !IsExplorerBinaryTargetMenu(group.pinned_item.target)) {
+            !IsHostBinaryTarget(group.pinned_item.target) &&
+            !IsExplorerBinaryTarget(group.pinned_item.target)) {
             return group.pinned_item.target;
         }
         return std::wstring(shell_view::kVirtualPathThisPc);
@@ -1635,8 +1575,8 @@ void TaskbarContextMenus::ShowAppGroupMenu(
            ctx_.pinnedMgr->IsPinned(events::PinTargetArea::Taskbar, group.aumid))));
 
     const bool is_inproc_file_manager = (group.aumid == kFileManagerAumid);
-    const bool is_inproc_settings = IsSettingsGroupMenu(group);
-    const bool is_control_panel_group = IsControlPanelGroupMenu(group);
+    const bool is_inproc_settings = IsSettingsGroup(group);
+    const bool is_control_panel_group = IsControlPanelGroup(group);
     const std::wstring raw_file_target =
         !group.exe_or_target_path.empty()
             ? group.exe_or_target_path
@@ -2745,229 +2685,6 @@ void TaskbarContextMenus::EnsureRootItemVisible(size_t index) noexcept {
 
 namespace {
 
-#pragma pack(push, 2)
-struct PeGrpIconDir {
-    uint16_t reserved;
-    uint16_t type;
-    uint16_t count;
-};
-
-struct PeGrpIconDirEntry {
-    uint8_t width;
-    uint8_t height;
-    uint8_t color_count;
-    uint8_t reserved;
-    uint16_t planes;
-    uint16_t bit_count;
-    uint32_t bytes_in_res;
-    uint16_t id;
-};
-#pragma pack(pop)
-
-// Extracts a PE module icon at exact target_px without GDI upscaling a smaller frame (e.g. 16->20px
-// at 125% DPI). Selects the smallest embedded frame >= target_px (SIIGBF_BIGGERSIZEOK semantics),
-// decodes PNG frames directly via WIC, or instantiates DIB frames at their native size before
-// WIC HighQualityCubic downscaling to target_px.
-[[nodiscard]] std::optional<core::CpuBitmapData> TryExtractCrispModuleIconPixels(
-    const std::wstring& module_path,
-    int icon_index,
-    uint32_t target_px) {
-    if (module_path.empty() || target_px == 0) {
-        return std::nullopt;
-    }
-
-    HMODULE hmod = ::LoadLibraryExW(
-        module_path.c_str(),
-        nullptr,
-        LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-    if (hmod == nullptr) {
-        return std::nullopt;
-    }
-    struct ModuleGuard {
-        HMODULE mod = nullptr;
-        ~ModuleGuard() noexcept {
-            if (mod != nullptr) {
-                ::FreeLibrary(mod);
-            }
-        }
-    } guard{hmod};
-
-    HRSRC grp_res = nullptr;
-    if (icon_index < 0) {
-        const uint32_t res_id = static_cast<uint32_t>(-static_cast<int64_t>(icon_index));
-        if (res_id > 0 && res_id <= 0xFFFFu) {
-            grp_res = ::FindResourceW(
-                hmod,
-                MAKEINTRESOURCEW(static_cast<WORD>(res_id)),
-                RT_GROUP_ICON);
-        }
-    } else {
-        struct EnumCtx {
-            int target_ordinal = 0;
-            int current_ordinal = 0;
-            bool found = false;
-            bool is_int_res = false;
-            WORD int_id = 0;
-            std::wstring str_name;
-        } ectx{icon_index, 0, false, false, 0, {}};
-
-        auto enum_proc = [](HMODULE, LPCWSTR, LPWSTR lp_name, LONG_PTR lparam) -> BOOL {
-            auto* c = reinterpret_cast<EnumCtx*>(lparam);
-            if (c->current_ordinal == c->target_ordinal) {
-                c->found = true;
-                if (IS_INTRESOURCE(lp_name)) {
-                    c->is_int_res = true;
-                    c->int_id = static_cast<WORD>(reinterpret_cast<ULONG_PTR>(lp_name));
-                } else {
-                    c->is_int_res = false;
-                    c->str_name.assign(lp_name);
-                }
-                return FALSE;
-            }
-            ++c->current_ordinal;
-            return TRUE;
-        };
-
-        (void)::EnumResourceNamesW(
-            hmod, RT_GROUP_ICON, enum_proc, reinterpret_cast<LONG_PTR>(&ectx));
-        if (ectx.found) {
-            grp_res = ::FindResourceW(
-                hmod,
-                ectx.is_int_res ? MAKEINTRESOURCEW(ectx.int_id) : ectx.str_name.c_str(),
-                RT_GROUP_ICON);
-        }
-    }
-
-    if (grp_res == nullptr) {
-        return std::nullopt;
-    }
-
-    const DWORD grp_size = ::SizeofResource(hmod, grp_res);
-    HGLOBAL grp_loaded = ::LoadResource(hmod, grp_res);
-    const auto* grp_bytes =
-        (grp_loaded != nullptr) ? static_cast<const uint8_t*>(::LockResource(grp_loaded)) : nullptr;
-    if (grp_bytes == nullptr || grp_size < sizeof(PeGrpIconDir)) {
-        return std::nullopt;
-    }
-
-    PeGrpIconDir dir{};
-    std::memcpy(&dir, grp_bytes, sizeof(dir));
-    if (dir.type != 1 || dir.count == 0) {
-        return std::nullopt;
-    }
-    const size_t max_entries = (grp_size - sizeof(PeGrpIconDir)) / sizeof(PeGrpIconDirEntry);
-    const size_t count = (std::min)(static_cast<size_t>(dir.count), max_entries);
-    if (count == 0) {
-        return std::nullopt;
-    }
-
-    bool have_best = false;
-    bool best_is_ge = false;
-    uint32_t best_diff = (std::numeric_limits<uint32_t>::max)();
-    uint32_t best_dim = 0;
-    uint16_t best_bpp = 0;
-    uint32_t best_bytes = 0;
-    uint16_t best_id = 0;
-    uint32_t best_w = 0;
-    uint32_t best_h = 0;
-
-    for (size_t i = 0; i < count; ++i) {
-        PeGrpIconDirEntry e{};
-        std::memcpy(
-            &e,
-            grp_bytes + sizeof(PeGrpIconDir) + i * sizeof(PeGrpIconDirEntry),
-            sizeof(e));
-        const uint32_t w = (e.width == 0) ? 256u : static_cast<uint32_t>(e.width);
-        const uint32_t h = (e.height == 0) ? 256u : static_cast<uint32_t>(e.height);
-        const uint32_t dim = (std::max)(w, h);
-        const bool is_ge = (dim >= target_px);
-        const uint32_t diff = is_ge ? (dim - target_px) : (target_px - dim);
-
-        bool better = false;
-        if (!have_best) {
-            better = true;
-        } else if (is_ge != best_is_ge) {
-            better = is_ge;
-        } else if (is_ge) {
-            if (diff != best_diff) {
-                better = (diff < best_diff);
-            } else if (e.bit_count != best_bpp) {
-                better = (e.bit_count > best_bpp);
-            } else {
-                better = (e.bytes_in_res > best_bytes);
-            }
-        } else {
-            if (dim != best_dim) {
-                better = (dim > best_dim);
-            } else if (e.bit_count != best_bpp) {
-                better = (e.bit_count > best_bpp);
-            } else {
-                better = (e.bytes_in_res > best_bytes);
-            }
-        }
-
-        if (better) {
-            have_best = true;
-            best_is_ge = is_ge;
-            best_diff = diff;
-            best_dim = dim;
-            best_bpp = e.bit_count;
-            best_bytes = e.bytes_in_res;
-            best_id = e.id;
-            best_w = w;
-            best_h = h;
-        }
-    }
-
-    if (!have_best || best_w == 0 || best_h == 0) {
-        return std::nullopt;
-    }
-
-    HRSRC icon_res = ::FindResourceW(hmod, MAKEINTRESOURCEW(best_id), RT_ICON);
-    if (icon_res == nullptr) {
-        return std::nullopt;
-    }
-    const DWORD icon_size = ::SizeofResource(hmod, icon_res);
-    HGLOBAL icon_loaded = ::LoadResource(hmod, icon_res);
-    const auto* icon_bytes =
-        (icon_loaded != nullptr) ? static_cast<const uint8_t*>(::LockResource(icon_loaded)) : nullptr;
-    if (icon_bytes == nullptr || icon_size < 16) {
-        return std::nullopt;
-    }
-
-    // PNG-compressed icon resource (standard for 256px Vista+ icons)
-    static constexpr uint8_t kPngMagic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    if (icon_size >= sizeof(kPngMagic) &&
-        std::memcmp(icon_bytes, kPngMagic, sizeof(kPngMagic)) == 0) {
-        auto decoded = core::TextureResourcePool::DecodeWicMemoryToCpuPixels(
-            icon_bytes, icon_size, target_px, target_px);
-        if (decoded.IsOk() && decoded.Value().IsValid()) {
-            return std::move(decoded.Value());
-        }
-        return std::nullopt;
-    }
-
-    // Uncompressed DIB icon resource: instantiate at its native dimensions (zero GDI scaling),
-    // then downscale cleanly to exact target_px via WIC HighQualityCubic.
-    HICON hicon = ::CreateIconFromResourceEx(
-        const_cast<PBYTE>(icon_bytes),
-        icon_size,
-        TRUE,
-        0x00030000,
-        static_cast<int>(best_w),
-        static_cast<int>(best_h),
-        LR_DEFAULTCOLOR);
-    if (hicon == nullptr) {
-        return std::nullopt;
-    }
-    auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, target_px);
-    ::DestroyIcon(hicon);
-    if (conv.IsOk() && conv.Value().IsValid()) {
-        return std::move(conv.Value());
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] std::wstring TrimMenuWhitespace(std::wstring_view sv) {
     size_t start = 0;
     while (start < sv.size() && (sv[start] == L' ' || sv[start] == L'\t' ||
@@ -2985,12 +2702,9 @@ struct PeGrpIconDirEntry {
 } // namespace
 
 std::wstring TaskbarContextMenus::ResolveGroupAppDisplayName(const TaskbarAppGroup& group) const {
-    const bool is_inproc_file_manager =
-        (group.aumid == kFileManagerAumid) ||
-        (group.pinned_item.aumid == kFileManagerAumid) ||
-        (group.pinned_item.id == "builtin-filemgr");
-    const bool is_inproc_settings = IsSettingsGroupMenu(group);
-    const bool is_control_panel_group = IsControlPanelGroupMenu(group);
+    const bool is_inproc_file_manager = IsFileManagerGroup(group);
+    const bool is_inproc_settings = IsSettingsGroup(group);
+    const bool is_control_panel_group = IsControlPanelGroup(group);
 
     if (group.is_pinned && !group.pinned_item.name.empty()) {
         return group.pinned_item.name;
@@ -3115,82 +2829,41 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap1> TaskbarContextMenus::ResolveGroupAppIconBit
         }
     }
 
-    const bool is_file_manager_group =
-        (group.aumid == kFileManagerAumid) ||
-        (group.pinned_item.aumid == kFileManagerAumid) ||
-        (group.pinned_item.id == "builtin-filemgr");
-    const bool is_control_panel_group = IsControlPanelGroupMenu(group);
-    const bool is_settings_group = IsSettingsGroupMenu(group);
-    const bool skip_stale_control_panel_cache =
-        is_control_panel_group && IsExplorerBinaryTargetMenu(group.pinned_item.target);
+    const TaskbarGroupIconPlan icon_plan =
+        BuildTaskbarGroupIconPlan(group, ctx_, icon_px, true);
 
     // 1. Pinned 256px PNG cache decoded directly to exact icon_px
-    if (!is_file_manager_group && !skip_stale_control_panel_cache &&
-        group.is_pinned && ctx_.pinnedMgr != nullptr && !group.pinned_item.icon_cache.empty()) {
-        const std::filesystem::path cached_png =
-            ctx_.pinnedMgr->ResolveCachedIconFullPath(group.pinned_item);
-        if (!cached_png.empty()) {
-            const uint64_t key =
-                core::TextureResourcePool::ComputeTextureKey(cached_png.wstring(), icon_px);
-            if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(key)) {
-                return make_comptr(existing);
-            }
-            auto decoded = core::TextureResourcePool::DecodeWicFileToCpuPixels(
-                cached_png, icon_px, icon_px);
-            if (decoded.IsOk() && decoded.Value().IsValid()) {
-                return make_comptr(ctx_.texturePool->PutTextureFromPixels(
-                    key, decoded.Value(), core::TextureCacheTier::DynamicLru));
-            }
+    if (!icon_plan.cached_png_path.empty()) {
+        const uint64_t key = core::TextureResourcePool::ComputeTextureKey(
+            icon_plan.cached_png_path.wstring(), icon_px);
+        if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(key)) {
+            return make_comptr(existing);
+        }
+        auto decoded = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+            icon_plan.cached_png_path, icon_px, icon_px);
+        if (decoded.IsOk() && decoded.Value().IsValid()) {
+            return make_comptr(ctx_.texturePool->PutTextureFromPixels(
+                key, decoded.Value(), core::TextureCacheTier::DynamicLru));
         }
     }
 
     // 2. High-DPI IconExtractionPipeline (exact icon_px, SIIGBF_BIGGERSIZEOK, unplated UWP MRT)
-    if (ctx_.iconPipeline != nullptr) {
-        shell_view::IconExtractionRequest req{};
-        if (is_file_manager_group) {
-            wchar_t win_dir[MAX_PATH]{};
-            const UINT len = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
-            req.path_or_aumid = (len > 0 && len < MAX_PATH)
-                                    ? (std::wstring(win_dir, len) + L"\\explorer.exe")
-                                    : L"C:\\Windows\\explorer.exe";
-            req.is_uwp_aumid = false;
-        } else if (is_control_panel_group) {
-            req.path_or_aumid = std::wstring(shell_view::kVirtualPathControlPanel);
-            req.is_uwp_aumid = false;
-        } else if (is_settings_group) {
-            req.path_or_aumid = kSettingsAumid;
-            req.is_uwp_aumid = false;
-        } else {
-            req.path_or_aumid =
-                (!group.aumid.empty() && group.is_uwp)
-                    ? group.aumid
-                    : (!group.exe_or_target_path.empty() ? group.exe_or_target_path
-                                                         : group.pinned_item.target);
-            req.is_uwp_aumid = group.is_uwp && !group.aumid.empty();
-            if (group.pinned_item.type == "folder") {
-                req.item_kind = shell_view::ShellItemKind::Directory;
+    if (ctx_.iconPipeline != nullptr && icon_plan.has_pipeline_request) {
+        const auto& req = icon_plan.pipeline_request;
+        const bool is_remote =
+            !req.is_uwp_aumid &&
+            shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(
+                req.path_or_aumid)
+                .is_remote;
+        if (!is_remote) {
+            const uint64_t pipe_key = ctx_.iconPipeline->ComputeRequestKey(req);
+            if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(pipe_key)) {
+                return make_comptr(existing);
             }
-        }
-        req.target_size_px = icon_px;
-        req.allow_content_thumbnail = false;
-        req.suppress_auto_overlays = true;
-
-        if (!req.path_or_aumid.empty()) {
-            const bool is_remote =
-                !req.is_uwp_aumid &&
-                shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(
-                    req.path_or_aumid)
-                    .is_remote;
-            if (!is_remote) {
-                const uint64_t pipe_key = ctx_.iconPipeline->ComputeRequestKey(req);
-                if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(pipe_key)) {
-                    return make_comptr(existing);
-                }
-                auto cpu_res = shell_view::IconExtractionPipeline::ExtractIconCpuBitmapSync(req);
-                if (cpu_res.IsOk() && cpu_res.Value().IsValid()) {
-                    return make_comptr(ctx_.texturePool->PutTextureFromPixels(
-                        pipe_key, cpu_res.Value(), core::TextureCacheTier::DynamicLru));
-                }
+            auto cpu_res = shell_view::IconExtractionPipeline::ExtractIconCpuBitmapSync(req);
+            if (cpu_res.IsOk() && cpu_res.Value().IsValid()) {
+                return make_comptr(ctx_.texturePool->PutTextureFromPixels(
+                    pipe_key, cpu_res.Value(), core::TextureCacheTier::DynamicLru));
             }
         }
     }
@@ -3228,79 +2901,11 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap1> TaskbarContextMenus::ResolveJumpListIconBit
             return make_comptr(cached);
         }
 
-        const std::wstring ext = std::filesystem::path(entry.icon_location).extension().wstring();
-        const bool is_raster_image =
-            EqualsCaseInsensitiveAsciiW(ext, L".png") ||
-            EqualsCaseInsensitiveAsciiW(ext, L".jpg") ||
-            EqualsCaseInsensitiveAsciiW(ext, L".jpeg") ||
-            EqualsCaseInsensitiveAsciiW(ext, L".bmp") ||
-            EqualsCaseInsensitiveAsciiW(ext, L".webp");
-        const bool is_ico_file =
-            EqualsCaseInsensitiveAsciiW(ext, L".ico") && entry.icon_index == 0;
-
-        if (is_raster_image || is_ico_file) {
-            auto decoded = core::TextureResourcePool::DecodeWicFileToCpuPixels(
-                std::filesystem::path(entry.icon_location), icon_px, icon_px);
-            if (decoded.IsOk() && decoded.Value().IsValid()) {
-                return make_comptr(ctx_.texturePool->PutTextureFromPixels(
-                    key, decoded.Value(), core::TextureCacheTier::DynamicLru));
-            }
-            if (is_raster_image) {
-                return nullptr;
-            }
-        }
-
-        std::wstring resolved_module = entry.icon_location;
-        if (resolved_module.find(L'\\') == std::wstring::npos &&
-            resolved_module.find(L'/') == std::wstring::npos) {
-            wchar_t found_buf[MAX_PATH * 2]{};
-            if (::SearchPathW(
-                    nullptr,
-                    resolved_module.c_str(),
-                    nullptr,
-                    static_cast<DWORD>(std::size(found_buf)),
-                    found_buf,
-                    nullptr) > 0) {
-                resolved_module.assign(found_buf);
-            }
-        }
-
-        if (auto crisp = TryExtractCrispModuleIconPixels(resolved_module, entry.icon_index, icon_px);
-            crisp.has_value() && crisp->IsValid()) {
+        auto cpu_res = shell_view::IconExtractionPipeline::ExtractModuleIconCpuBitmapSync(
+            entry.icon_location, entry.icon_index, icon_px);
+        if (cpu_res.IsOk() && cpu_res.Value().IsValid()) {
             return make_comptr(ctx_.texturePool->PutTextureFromPixels(
-                key, *crisp, core::TextureCacheTier::DynamicLru));
-        }
-
-        HICON hicon = nullptr;
-        if (FAILED(::SHDefExtractIconW(
-                resolved_module.c_str(),
-                entry.icon_index,
-                0,
-                &hicon,
-                nullptr,
-                icon_px)) ||
-            hicon == nullptr) {
-            hicon = nullptr;
-            const UINT extracted = ::PrivateExtractIconsW(
-                resolved_module.c_str(),
-                entry.icon_index,
-                static_cast<int>(icon_px),
-                static_cast<int>(icon_px),
-                &hicon,
-                nullptr,
-                1,
-                LR_DEFAULTCOLOR);
-            if ((extracted == 0 || extracted == static_cast<UINT>(-1) || hicon == nullptr) &&
-                entry.icon_index >= 0) {
-                hicon = nullptr;
-                (void)::ExtractIconExW(resolved_module.c_str(), entry.icon_index, nullptr, &hicon, 1);
-            }
-        }
-        if (hicon != nullptr) {
-            auto* bmp = ctx_.texturePool->PutTextureFromHIcon(
-                key, hicon, icon_px, core::TextureCacheTier::DynamicLru);
-            ::DestroyIcon(hicon);
-            return make_comptr(bmp);
+                key, cpu_res.Value(), core::TextureCacheTier::DynamicLru));
         }
         return nullptr;
     }
@@ -3403,7 +3008,7 @@ void TaskbarContextMenus::LaunchPreferredTerminal(bool as_admin, HMONITOR target
 
 void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool as_admin) {
     const HMONITOR launch_mon = active_monitor_;
-    if (IsSettingsGroupMenu(group) && ctx_.eventBus) {
+    if (IsSettingsGroup(group) && ctx_.eventBus) {
         HMONITOR mon = launch_mon;
         if (mon == nullptr) {
             POINT pt{};
@@ -3419,9 +3024,8 @@ void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool
     }
 
     const bool is_file_manager_group =
-        (group.aumid == kFileManagerAumid) ||
-        (group.pinned_item.aumid == kFileManagerAumid) ||
-        (group.is_pinned && IsHostBinaryTargetMenu(group.pinned_item.target));
+        IsFileManagerGroup(group) ||
+        (group.is_pinned && IsHostBinaryTarget(group.pinned_item.target));
     if (is_file_manager_group && ctx_.eventBus && !as_admin) {
         std::wstring start_folder = shell_view::kVirtualPathThisPc;
         if (ctx_.configCenter) {
@@ -3442,8 +3046,8 @@ void TaskbarContextMenus::LaunchGroupInstance(const TaskbarAppGroup& group, bool
     }
 
     if (group.is_pinned && ctx_.pinnedMgr) {
-        if (IsControlPanelGroupMenu(group) &&
-            IsExplorerBinaryTargetMenu(group.pinned_item.target) &&
+        if (IsControlPanelGroup(group) &&
+            IsExplorerBinaryTarget(group.pinned_item.target) &&
             group.pinned_item.args.empty()) {
             os::LaunchRequest req{};
             if (as_admin || group.pinned_item.run_as_admin) {

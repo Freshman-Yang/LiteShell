@@ -3,9 +3,11 @@
 #include "os/pch.h"
 #include "common/Types.h"
 #include "core/bus/IShellModule.h"
+#include "shell_view/IconExtractionPipeline.h"
 #include "WindowTracker.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -16,7 +18,23 @@ namespace liteshell::modules::taskbar {
 
 [[nodiscard]] bool EqualsIgnoreCaseAsciiW(std::wstring_view a, std::wstring_view b) noexcept;
 
-[[nodiscard]] bool IsControlPanelAumid(std::wstring_view aumid) noexcept;
+[[nodiscard]] bool IsExplorerBinaryTarget(std::wstring_view target) noexcept;
+[[nodiscard]] bool IsHostBinaryTarget(std::wstring_view target) noexcept;
+[[nodiscard]] bool IsFileManagerGroup(const TaskbarAppGroup& group) noexcept;
+[[nodiscard]] bool IsControlPanelGroup(const TaskbarAppGroup& group) noexcept;
+[[nodiscard]] bool IsSettingsGroup(const TaskbarAppGroup& group) noexcept;
+
+struct TaskbarGroupIconPlan {
+    std::filesystem::path cached_png_path;
+    shell_view::IconExtractionRequest pipeline_request{};
+    bool has_pipeline_request = false;
+};
+
+[[nodiscard]] TaskbarGroupIconPlan BuildTaskbarGroupIconPlan(
+    const TaskbarAppGroup& group,
+    const ShellHostContext& ctx,
+    uint32_t target_px,
+    bool suppress_auto_overlays = false);
 
 [[nodiscard]] RectI FitAspectRatioBox(
     const RectI& container,

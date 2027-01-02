@@ -1964,6 +1964,10 @@ uint64_t IconExtractionPipeline::ComputeRequestKey(const IconExtractionRequest& 
     h *= kFnv1aPrime64;
     h ^= (req.allow_content_thumbnail ? 0xA5A5ULL : 0x5A5AULL);
     h *= kFnv1aPrime64;
+    if (req.suppress_auto_overlays) {
+        h ^= 0x9999ULL;
+        h *= kFnv1aPrime64;
+    }
     if (req.is_uwp_aumid) {
         h ^= 0x7777ULL;
         h *= kFnv1aPrime64;
@@ -3485,7 +3489,518 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
            EqualsIgnoreCaseW(ext_view, L".cpl");
 }
 
-// Extracts the primary embedded icon directly from PE/ICO binaries via PrivateExtractIconsW.
+#pragma pack(push, 2)
+struct PeGrpIconDir {
+    uint16_t reserved;
+    uint16_t type;
+    uint16_t count;
+};
+
+struct PeGrpIconDirEntry {
+    uint8_t width;
+    uint8_t height;
+    uint8_t color_count;
+    uint8_t reserved;
+    uint16_t planes;
+    uint16_t bit_count;
+    uint32_t bytes_in_res;
+    uint16_t id;
+};
+
+struct IcoFileDirEntry {
+    uint8_t width;
+    uint8_t height;
+    uint8_t color_count;
+    uint8_t reserved;
+    uint16_t planes;
+    uint16_t bit_count;
+    uint32_t bytes_in_res;
+    uint32_t image_offset;
+};
+#pragma pack(pop)
+
+static constexpr uint8_t kIconPngMagic[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+
+[[nodiscard]] bool HasPngIconSignature(const uint8_t* bytes, size_t size) noexcept {
+    return bytes != nullptr && size >= sizeof(kIconPngMagic) &&
+           std::memcmp(bytes, kIconPngMagic, sizeof(kIconPngMagic)) == 0;
+}
+
+[[nodiscard]] uint16_t ResolveEffectiveIconFrameBpp(
+    const uint8_t* frame_bytes,
+    size_t frame_size,
+    uint16_t dir_bit_count,
+    uint8_t dir_color_count,
+    bool& out_is_png) noexcept {
+    out_is_png = HasPngIconSignature(frame_bytes, frame_size);
+    if (out_is_png) {
+        return 32u;
+    }
+    if (frame_bytes != nullptr && frame_size >= 40u) {
+        uint32_t bi_size = 0;
+        uint16_t bi_bit_count = 0;
+        std::memcpy(&bi_size, frame_bytes, sizeof(bi_size));
+        std::memcpy(&bi_bit_count, frame_bytes + 14, sizeof(bi_bit_count));
+        if (bi_size >= 40u && bi_bit_count > 0 && bi_bit_count <= 32u) {
+            return bi_bit_count;
+        }
+    }
+    if (dir_bit_count > 0) {
+        return dir_bit_count;
+    }
+    if (dir_color_count == 0) {
+        return 8u;
+    }
+    if (dir_color_count <= 2u) {
+        return 1u;
+    }
+    if (dir_color_count <= 16u) {
+        return 4u;
+    }
+    return 8u;
+}
+
+struct IconFrameCandidateScore {
+    bool valid = false;
+    bool is_ge = false;
+    uint32_t diff = (std::numeric_limits<uint32_t>::max)();
+    uint32_t dim = 0;
+    uint16_t bpp = 0;
+    bool is_png = false;
+    uint32_t bytes = 0;
+};
+
+[[nodiscard]] bool IsBetterIconFrameCandidate(
+    const IconFrameCandidateScore& cand,
+    const IconFrameCandidateScore& best) noexcept {
+    if (!best.valid) {
+        return true;
+    }
+    if (cand.is_ge != best.is_ge) {
+        return cand.is_ge;
+    }
+    if (cand.is_ge) {
+        if (cand.diff != best.diff) {
+            return cand.diff < best.diff;
+        }
+    } else {
+        if (cand.dim != best.dim) {
+            return cand.dim > best.dim;
+        }
+    }
+    if (cand.bpp != best.bpp) {
+        return cand.bpp > best.bpp;
+    }
+    if (cand.is_png != best.is_png) {
+        return cand.is_png;
+    }
+    return cand.bytes > best.bytes;
+}
+
+// Decodes a PNG-compressed icon frame (from RT_ICON or .ico) by converting to premultiplied
+// 32bppPBGRA BEFORE WIC HighQualityCubic scaling, matching ConvertHIconToCpuPixels and avoiding
+// straight-alpha dark halos on anti-aliased edges.
+[[nodiscard]] std::optional<core::CpuBitmapData> DecodePremultipliedIconPngBytes(
+    const uint8_t* png_bytes,
+    size_t png_size,
+    uint32_t target_px) {
+    constexpr size_t kMaxIconPngBytes = 16u * 1024u * 1024u;
+    constexpr uint32_t kMaxIconDimPx = 1024u;
+    if (png_bytes == nullptr || png_size < sizeof(kIconPngMagic) ||
+        png_size > kMaxIconPngBytes || target_px == 0) {
+        return std::nullopt;
+    }
+
+    auto fac_res = core::RenderEngine::CreateWorkerWicFactory();
+    if (fac_res.IsError() || !fac_res.Value()) {
+        return std::nullopt;
+    }
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wic = fac_res.Value();
+
+    Microsoft::WRL::ComPtr<IWICStream> stream;
+    if (FAILED(wic->CreateStream(&stream)) || !stream ||
+        FAILED(stream->InitializeFromMemory(
+            const_cast<BYTE*>(png_bytes), static_cast<DWORD>(png_size)))) {
+        return std::nullopt;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromStream(
+            stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) ||
+        !decoder) {
+        return std::nullopt;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
+        return std::nullopt;
+    }
+
+    UINT src_w = 0;
+    UINT src_h = 0;
+    if (FAILED(frame->GetSize(&src_w, &src_h)) ||
+        src_w == 0 || src_h == 0 || src_w > 4096u || src_h > 4096u) {
+        return std::nullopt;
+    }
+
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic->CreateFormatConverter(&converter)) || !converter ||
+        FAILED(converter->Initialize(
+            frame.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0f,
+            WICBitmapPaletteTypeMedianCut))) {
+        return std::nullopt;
+    }
+
+    const uint32_t clamped_target = (std::min)(kMaxIconDimPx, target_px);
+    uint32_t out_w = clamped_target;
+    uint32_t out_h = clamped_target;
+    if (src_w != src_h) {
+        const double scale =
+            static_cast<double>(clamped_target) / static_cast<double>((std::max)(src_w, src_h));
+        out_w = (std::max)(1u, static_cast<uint32_t>(std::lround(src_w * scale)));
+        out_h = (std::max)(1u, static_cast<uint32_t>(std::lround(src_h * scale)));
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapSource> source = converter;
+    if (out_w != src_w || out_h != src_h) {
+        Microsoft::WRL::ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(wic->CreateBitmapScaler(&scaler)) || !scaler ||
+            FAILED(scaler->Initialize(
+                converter.Get(),
+                out_w,
+                out_h,
+                WICBitmapInterpolationModeHighQualityCubic))) {
+            return std::nullopt;
+        }
+        source = scaler;
+    }
+
+    const uint64_t stride64 = static_cast<uint64_t>(out_w) * 4ULL;
+    const uint64_t total_bytes64 = stride64 * static_cast<uint64_t>(out_h);
+    if (stride64 > (std::numeric_limits<uint32_t>::max)() ||
+        total_bytes64 > (std::numeric_limits<uint32_t>::max)()) {
+        return std::nullopt;
+    }
+
+    core::CpuBitmapData out{};
+    out.width = out_w;
+    out.height = out_h;
+    out.stride = static_cast<uint32_t>(stride64);
+    out.pixels_pbgra.resize(static_cast<size_t>(total_bytes64));
+    if (FAILED(source->CopyPixels(
+            nullptr,
+            out.stride,
+            static_cast<UINT>(out.pixels_pbgra.size()),
+            out.pixels_pbgra.data()))) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+[[nodiscard]] std::optional<core::CpuBitmapData> DecodeIconFrameResourceBytes(
+    const uint8_t* frame_bytes,
+    size_t frame_size,
+    uint32_t target_px) {
+    if (frame_bytes == nullptr || frame_size < 16u ||
+        frame_size > (std::numeric_limits<DWORD>::max)() || target_px == 0) {
+        return std::nullopt;
+    }
+
+    if (HasPngIconSignature(frame_bytes, frame_size)) {
+        return DecodePremultipliedIconPngBytes(frame_bytes, frame_size, target_px);
+    }
+
+    // Uncompressed DIB icon resource: passing 0,0 without LR_DEFAULTSIZE instantiates at the
+    // DIB header's native dimensions (zero GDI scaling), then ConvertHIconToCpuPixels converts
+    // to 32bppPBGRA and scales cleanly to target_px via WIC HighQualityCubic.
+    HICON hicon = ::CreateIconFromResourceEx(
+        const_cast<PBYTE>(frame_bytes),
+        static_cast<DWORD>(frame_size),
+        TRUE,
+        0x00030000,
+        0,
+        0,
+        LR_DEFAULTCOLOR);
+    if (hicon == nullptr) {
+        return std::nullopt;
+    }
+    auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, target_px);
+    ::DestroyIcon(hicon);
+    if (conv.IsOk() && conv.Value().IsValid()) {
+        return std::move(conv.Value());
+    }
+    return std::nullopt;
+}
+
+// Extracts an .ico file at exact target_px by reading its ICONDIR/ICONDIRENTRY table directly,
+// selecting the smallest frame >= target_px with the highest true bit depth (preventing WIC's
+// multi-frame ICO decoder from picking an earlier 4bpp/8bpp frame of the same dimensions).
+[[nodiscard]] std::optional<core::CpuBitmapData> TryExtractCrispIcoFilePixels(
+    const std::wstring& ico_path,
+    uint32_t target_px) {
+    constexpr size_t kMaxIcoFileBytes = 8u * 1024u * 1024u;
+    if (ico_path.empty() || target_px == 0) {
+        return std::nullopt;
+    }
+
+    const std::wstring ext_path = FileSystemUtils::ToExtendedLengthPath(ico_path);
+    HANDLE hfile = ::CreateFileW(
+        ext_path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hfile == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+    struct FileGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~FileGuard() noexcept {
+            if (h != INVALID_HANDLE_VALUE) {
+                ::CloseHandle(h);
+            }
+        }
+    } guard{hfile};
+
+    LARGE_INTEGER file_size_li{};
+    if (!::GetFileSizeEx(hfile, &file_size_li) ||
+        file_size_li.QuadPart < static_cast<LONGLONG>(sizeof(PeGrpIconDir) + sizeof(IcoFileDirEntry)) ||
+        static_cast<uint64_t>(file_size_li.QuadPart) > kMaxIcoFileBytes) {
+        return std::nullopt;
+    }
+
+    const size_t total_size = static_cast<size_t>(file_size_li.QuadPart);
+    std::vector<uint8_t> raw(total_size);
+    size_t offset = 0;
+    while (offset < total_size) {
+        DWORD chunk_read = 0;
+        const DWORD want = static_cast<DWORD>(total_size - offset);
+        if (!::ReadFile(hfile, raw.data() + offset, want, &chunk_read, nullptr) || chunk_read == 0) {
+            return std::nullopt;
+        }
+        offset += chunk_read;
+    }
+
+    PeGrpIconDir dir{};
+    std::memcpy(&dir, raw.data(), sizeof(dir));
+    if (dir.reserved != 0 || dir.type != 1 || dir.count == 0) {
+        return std::nullopt;
+    }
+    const size_t max_entries = (raw.size() - sizeof(PeGrpIconDir)) / sizeof(IcoFileDirEntry);
+    const size_t count = (std::min)(static_cast<size_t>(dir.count), max_entries);
+    if (count == 0) {
+        return std::nullopt;
+    }
+
+    IconFrameCandidateScore best{};
+    size_t best_offset = 0;
+    size_t best_size = 0;
+
+    for (size_t i = 0; i < count; ++i) {
+        IcoFileDirEntry e{};
+        std::memcpy(
+            &e,
+            raw.data() + sizeof(PeGrpIconDir) + i * sizeof(IcoFileDirEntry),
+            sizeof(e));
+        if (e.bytes_in_res < 16u ||
+            e.image_offset > raw.size() ||
+            e.bytes_in_res > raw.size() - e.image_offset) {
+            continue;
+        }
+
+        const uint8_t* frame_ptr = raw.data() + e.image_offset;
+        const uint32_t w = (e.width == 0) ? 256u : static_cast<uint32_t>(e.width);
+        const uint32_t h = (e.height == 0) ? 256u : static_cast<uint32_t>(e.height);
+        const uint32_t dim = (std::max)(w, h);
+        const bool is_ge = (dim >= target_px);
+        bool is_png = false;
+        const uint16_t eff_bpp = ResolveEffectiveIconFrameBpp(
+            frame_ptr, e.bytes_in_res, e.bit_count, e.color_count, is_png);
+
+        IconFrameCandidateScore cand{};
+        cand.valid = true;
+        cand.is_ge = is_ge;
+        cand.diff = is_ge ? (dim - target_px) : (target_px - dim);
+        cand.dim = dim;
+        cand.bpp = eff_bpp;
+        cand.is_png = is_png;
+        cand.bytes = e.bytes_in_res;
+
+        if (IsBetterIconFrameCandidate(cand, best)) {
+            best = cand;
+            best_offset = e.image_offset;
+            best_size = e.bytes_in_res;
+        }
+    }
+
+    if (!best.valid) {
+        return std::nullopt;
+    }
+
+    return DecodeIconFrameResourceBytes(raw.data() + best_offset, best_size, target_px);
+}
+
+// Extracts a PE module icon at exact target_px without GDI upscaling a smaller frame (e.g. 16->20px
+// or 48->60px at 125% DPI). Selects the smallest embedded RT_GROUP_ICON frame >= target_px
+// (SIIGBF_BIGGERSIZEOK semantics) with the highest true bit depth, decodes PNG frames via
+// premultiplied WIC HighQualityCubic, or instantiates DIB frames at native size before WIC
+// HighQualityCubic scaling to target_px.
+[[nodiscard]] std::optional<core::CpuBitmapData> TryExtractCrispModuleIconPixels(
+    const std::wstring& module_path,
+    int icon_index,
+    uint32_t target_px) {
+    if (module_path.empty() || target_px == 0) {
+        return std::nullopt;
+    }
+
+    HMODULE hmod = ::LoadLibraryExW(
+        module_path.c_str(),
+        nullptr,
+        LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if (hmod == nullptr) {
+        return std::nullopt;
+    }
+    struct ModuleGuard {
+        HMODULE mod = nullptr;
+        ~ModuleGuard() noexcept {
+            if (mod != nullptr) {
+                ::FreeLibrary(mod);
+            }
+        }
+    } guard{hmod};
+
+    HRSRC grp_res = nullptr;
+    if (icon_index < 0) {
+        const uint32_t res_id = static_cast<uint32_t>(-static_cast<int64_t>(icon_index));
+        if (res_id > 0 && res_id <= 0xFFFFu) {
+            grp_res = ::FindResourceW(
+                hmod,
+                MAKEINTRESOURCEW(static_cast<WORD>(res_id)),
+                RT_GROUP_ICON);
+        }
+    } else {
+        struct EnumCtx {
+            int target_ordinal = 0;
+            int current_ordinal = 0;
+            bool found = false;
+            bool is_int_res = false;
+            WORD int_id = 0;
+            std::wstring str_name;
+        } ectx{icon_index, 0, false, false, 0, {}};
+
+        auto enum_proc = [](HMODULE, LPCWSTR, LPWSTR lp_name, LONG_PTR lparam) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lparam);
+            if (c->current_ordinal == c->target_ordinal) {
+                c->found = true;
+                if (IS_INTRESOURCE(lp_name)) {
+                    c->is_int_res = true;
+                    c->int_id = static_cast<WORD>(reinterpret_cast<ULONG_PTR>(lp_name));
+                } else {
+                    c->is_int_res = false;
+                    c->str_name.assign(lp_name);
+                }
+                return FALSE;
+            }
+            ++c->current_ordinal;
+            return TRUE;
+        };
+
+        (void)::EnumResourceNamesW(
+            hmod, RT_GROUP_ICON, enum_proc, reinterpret_cast<LONG_PTR>(&ectx));
+        if (ectx.found) {
+            grp_res = ::FindResourceW(
+                hmod,
+                ectx.is_int_res ? MAKEINTRESOURCEW(ectx.int_id) : ectx.str_name.c_str(),
+                RT_GROUP_ICON);
+        }
+    }
+
+    if (grp_res == nullptr) {
+        return std::nullopt;
+    }
+
+    const DWORD grp_size = ::SizeofResource(hmod, grp_res);
+    HGLOBAL grp_loaded = ::LoadResource(hmod, grp_res);
+    const auto* grp_bytes =
+        (grp_loaded != nullptr) ? static_cast<const uint8_t*>(::LockResource(grp_loaded)) : nullptr;
+    if (grp_bytes == nullptr || grp_size < sizeof(PeGrpIconDir)) {
+        return std::nullopt;
+    }
+
+    PeGrpIconDir dir{};
+    std::memcpy(&dir, grp_bytes, sizeof(dir));
+    if (dir.type != 1 || dir.count == 0) {
+        return std::nullopt;
+    }
+    const size_t max_entries = (grp_size - sizeof(PeGrpIconDir)) / sizeof(PeGrpIconDirEntry);
+    const size_t count = (std::min)(static_cast<size_t>(dir.count), max_entries);
+    if (count == 0) {
+        return std::nullopt;
+    }
+
+    IconFrameCandidateScore best{};
+    const uint8_t* best_icon_bytes = nullptr;
+    DWORD best_icon_size = 0;
+
+    for (size_t i = 0; i < count; ++i) {
+        PeGrpIconDirEntry e{};
+        std::memcpy(
+            &e,
+            grp_bytes + sizeof(PeGrpIconDir) + i * sizeof(PeGrpIconDirEntry),
+            sizeof(e));
+
+        HRSRC icon_res = ::FindResourceW(hmod, MAKEINTRESOURCEW(e.id), RT_ICON);
+        if (icon_res == nullptr) {
+            continue;
+        }
+        const DWORD icon_size = ::SizeofResource(hmod, icon_res);
+        HGLOBAL icon_loaded = ::LoadResource(hmod, icon_res);
+        const auto* icon_bytes =
+            (icon_loaded != nullptr)
+                ? static_cast<const uint8_t*>(::LockResource(icon_loaded))
+                : nullptr;
+        if (icon_bytes == nullptr || icon_size < 16u) {
+            continue;
+        }
+
+        const uint32_t w = (e.width == 0) ? 256u : static_cast<uint32_t>(e.width);
+        const uint32_t h = (e.height == 0) ? 256u : static_cast<uint32_t>(e.height);
+        const uint32_t dim = (std::max)(w, h);
+        const bool is_ge = (dim >= target_px);
+        bool is_png = false;
+        const uint16_t eff_bpp = ResolveEffectiveIconFrameBpp(
+            icon_bytes, icon_size, e.bit_count, e.color_count, is_png);
+
+        IconFrameCandidateScore cand{};
+        cand.valid = true;
+        cand.is_ge = is_ge;
+        cand.diff = is_ge ? (dim - target_px) : (target_px - dim);
+        cand.dim = dim;
+        cand.bpp = eff_bpp;
+        cand.is_png = is_png;
+        cand.bytes = icon_size;
+
+        if (IsBetterIconFrameCandidate(cand, best)) {
+            best = cand;
+            best_icon_bytes = icon_bytes;
+            best_icon_size = icon_size;
+        }
+    }
+
+    if (!best.valid || best_icon_bytes == nullptr) {
+        return std::nullopt;
+    }
+
+    return DecodeIconFrameResourceBytes(best_icon_bytes, best_icon_size, target_px);
+}
+
+// Extracts the primary embedded icon directly from PE/ICO binaries.
 // Avoids Windows Shell's 256px/jumbo framed-card padding when an executable only ships 32-48px icons.
 [[nodiscard]] std::optional<core::CpuBitmapData> TryExtractDirectEmbeddedIconPixels(
     const std::wstring& clean_path,
@@ -3496,6 +4011,15 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
     const std::wstring_view ext_view = ExtractPathExtensionView(clean_path);
     if (!IsDirectEmbeddedIconExtension(ext_view)) {
         return std::nullopt;
+    }
+    if (EqualsIgnoreCaseW(ext_view, L".ico")) {
+        if (auto crisp = TryExtractCrispIcoFilePixels(clean_path, size_px);
+            crisp.has_value() && crisp->IsValid()) {
+            return crisp;
+        }
+    } else if (auto crisp = TryExtractCrispModuleIconPixels(clean_path, 0, size_px);
+               crisp.has_value() && crisp->IsValid()) {
+        return crisp;
     }
     HICON hicon = nullptr;
     UINT icon_id = 0;
@@ -3740,6 +4264,123 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
     return true;
 }
 
+[[nodiscard]] std::optional<core::CpuBitmapData> ExtractIconPixelsFromFileAndIndex(
+    const std::wstring& icon_file,
+    int icon_index,
+    uint32_t size_px) {
+    if (icon_file.empty() || size_px == 0) {
+        return std::nullopt;
+    }
+
+    std::wstring resolved_path = icon_file;
+    if (resolved_path.find(L'\\') == std::wstring::npos &&
+        resolved_path.find(L'/') == std::wstring::npos) {
+        wchar_t found_buf[MAX_PATH * 2]{};
+        const DWORD found_len = ::SearchPathW(
+            nullptr,
+            resolved_path.c_str(),
+            nullptr,
+            static_cast<DWORD>(std::size(found_buf)),
+            found_buf,
+            nullptr);
+        if (found_len > 0 && found_len < static_cast<DWORD>(std::size(found_buf))) {
+            resolved_path.assign(found_buf, found_len);
+        }
+    }
+
+    const std::wstring_view ext_view = ExtractPathExtensionView(resolved_path);
+    const bool is_raster_image =
+        EqualsIgnoreCaseW(ext_view, L".png") ||
+        EqualsIgnoreCaseW(ext_view, L".jpg") ||
+        EqualsIgnoreCaseW(ext_view, L".jpeg") ||
+        EqualsIgnoreCaseW(ext_view, L".bmp") ||
+        EqualsIgnoreCaseW(ext_view, L".webp");
+    const bool is_ico_file =
+        EqualsIgnoreCaseW(ext_view, L".ico") && icon_index == 0;
+
+    if (is_raster_image) {
+        auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(
+            resolved_path, size_px, size_px);
+        if (wic_res.IsOk() && wic_res.Value().IsValid()) {
+            return std::move(wic_res.Value());
+        }
+        return std::nullopt;
+    }
+
+    if (is_ico_file) {
+        if (auto crisp = TryExtractCrispIcoFilePixels(resolved_path, size_px);
+            crisp.has_value() && crisp->IsValid()) {
+            return crisp;
+        }
+    } else if (auto crisp = TryExtractCrispModuleIconPixels(resolved_path, icon_index, size_px);
+               crisp.has_value() && crisp->IsValid()) {
+        return crisp;
+    }
+
+    HICON hicon = nullptr;
+    if (SUCCEEDED(::SHDefExtractIconW(
+            resolved_path.c_str(),
+            icon_index,
+            0,
+            &hicon,
+            nullptr,
+            size_px)) &&
+        hicon != nullptr) {
+        auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+        ::DestroyIcon(hicon);
+        if (conv.IsOk() && conv.Value().IsValid()) {
+            return std::move(conv.Value());
+        }
+    }
+
+    if (icon_index != -1) {
+        hicon = nullptr;
+        UINT icon_id = 0;
+        const UINT extracted = ::PrivateExtractIconsW(
+            resolved_path.c_str(),
+            icon_index,
+            static_cast<int>(size_px),
+            static_cast<int>(size_px),
+            &hicon,
+            &icon_id,
+            1,
+            LR_DEFAULTCOLOR);
+        if (extracted > 0 && extracted != static_cast<UINT>(-1) && hicon != nullptr) {
+            auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
+            ::DestroyIcon(hicon);
+            if (conv.IsOk() && conv.Value().IsValid()) {
+                return std::move(conv.Value());
+            }
+        }
+    }
+
+    if (icon_index >= 0) {
+        HICON large_icon = nullptr;
+        HICON small_icon = nullptr;
+        if (size_px > 24u) {
+            (void)::ExtractIconExW(resolved_path.c_str(), icon_index, &large_icon, nullptr, 1);
+            if (large_icon == nullptr) {
+                (void)::ExtractIconExW(resolved_path.c_str(), icon_index, nullptr, &small_icon, 1);
+            }
+        } else {
+            (void)::ExtractIconExW(resolved_path.c_str(), icon_index, nullptr, &small_icon, 1);
+            if (small_icon == nullptr) {
+                (void)::ExtractIconExW(resolved_path.c_str(), icon_index, &large_icon, nullptr, 1);
+            }
+        }
+        HICON picked = (large_icon != nullptr) ? large_icon : small_icon;
+        if (picked != nullptr) {
+            auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(picked, size_px);
+            ::DestroyIcon(picked);
+            if (conv.IsOk() && conv.Value().IsValid()) {
+                return std::move(conv.Value());
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
 [[nodiscard]] std::optional<core::CpuBitmapData> TryExtractCustomFolderDesktopIniIconPixels(
     const std::wstring& folder_path,
     uint32_t size_px) {
@@ -3756,112 +4397,7 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
         return std::nullopt;
     }
 
-    if (icon_index != -1) {
-        HICON hicon = nullptr;
-        UINT icon_id = 0;
-        const UINT extracted = ::PrivateExtractIconsW(
-            icon_file.c_str(),
-            icon_index,
-            static_cast<int>(size_px),
-            static_cast<int>(size_px),
-            &hicon,
-            &icon_id,
-            1,
-            LR_DEFAULTCOLOR);
-        if (extracted > 0 && extracted != static_cast<UINT>(-1) && hicon != nullptr) {
-            auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
-            ::DestroyIcon(hicon);
-            if (conv.IsOk() && conv.Value().IsValid()) {
-                return std::move(conv.Value());
-            }
-        }
-    }
-
-    if (icon_index == 0 &&
-        (EndsWithIgnoreCaseW(icon_file, L".ico") ||
-         EndsWithIgnoreCaseW(icon_file, L".png") ||
-         EndsWithIgnoreCaseW(icon_file, L".bmp"))) {
-        auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(icon_file, size_px, size_px);
-        if (wic_res.IsOk() && wic_res.Value().IsValid()) {
-            return std::move(wic_res.Value());
-        }
-    }
-
-    HICON hicon = nullptr;
-    if (SUCCEEDED(::SHDefExtractIconW(
-            icon_file.c_str(),
-            icon_index,
-            0,
-            &hicon,
-            nullptr,
-            size_px)) &&
-        hicon != nullptr) {
-        auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
-        ::DestroyIcon(hicon);
-        if (conv.IsOk() && conv.Value().IsValid()) {
-            return std::move(conv.Value());
-        }
-    }
-
-    return std::nullopt;
-}
-
-[[nodiscard]] std::optional<core::CpuBitmapData> ExtractIconPixelsFromFileAndIndex(
-    const std::wstring& icon_file,
-    int icon_index,
-    uint32_t size_px) {
-    if (icon_file.empty() || size_px == 0) {
-        return std::nullopt;
-    }
-
-    if (icon_index != -1) {
-        HICON hicon = nullptr;
-        UINT icon_id = 0;
-        const UINT extracted = ::PrivateExtractIconsW(
-            icon_file.c_str(),
-            icon_index,
-            static_cast<int>(size_px),
-            static_cast<int>(size_px),
-            &hicon,
-            &icon_id,
-            1,
-            LR_DEFAULTCOLOR);
-        if (extracted > 0 && extracted != static_cast<UINT>(-1) && hicon != nullptr) {
-            auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
-            ::DestroyIcon(hicon);
-            if (conv.IsOk() && conv.Value().IsValid()) {
-                return std::move(conv.Value());
-            }
-        }
-    }
-
-    if (icon_index == 0 &&
-        (EndsWithIgnoreCaseW(icon_file, L".ico") ||
-         EndsWithIgnoreCaseW(icon_file, L".png") ||
-         EndsWithIgnoreCaseW(icon_file, L".bmp"))) {
-        auto wic_res = core::TextureResourcePool::DecodeWicFileToCpuPixels(icon_file, size_px, size_px);
-        if (wic_res.IsOk() && wic_res.Value().IsValid()) {
-            return std::move(wic_res.Value());
-        }
-    }
-
-    HICON hicon = nullptr;
-    if (SUCCEEDED(::SHDefExtractIconW(
-            icon_file.c_str(),
-            icon_index,
-            0,
-            &hicon,
-            nullptr,
-            size_px)) &&
-        hicon != nullptr) {
-        auto conv = core::TextureResourcePool::ConvertHIconToCpuPixels(hicon, size_px);
-        ::DestroyIcon(hicon);
-        if (conv.IsOk() && conv.Value().IsValid()) {
-            return std::move(conv.Value());
-        }
-    }
-
-    return std::nullopt;
+    return ExtractIconPixelsFromFileAndIndex(icon_file, icon_index, size_px);
 }
 
 [[nodiscard]] std::optional<core::CpuBitmapData> ExtractSystemDllIconPixels(
@@ -4268,6 +4804,24 @@ bool IconExtractionPipeline::ConfirmOpenInternetRemoteShortcut(
         return std::move(conv.Value());
     }
     return std::nullopt;
+}
+
+Result<core::CpuBitmapData> IconExtractionPipeline::ExtractModuleIconCpuBitmapSync(
+    const std::wstring& module_or_image_path,
+    int icon_index,
+    uint32_t target_size_px) {
+    if (module_or_image_path.empty() || target_size_px == 0) {
+        return Result<core::CpuBitmapData>::Err(
+            ErrorCode::InvalidArgument, L"Empty module icon path or zero target size");
+    }
+    ScopedComInit com_init;
+    os::ScopedThreadErrorMode err_guard{};
+    const uint32_t size_px = (std::clamp)(target_size_px, 16u, 256u);
+    if (auto pixels = ExtractIconPixelsFromFileAndIndex(module_or_image_path, icon_index, size_px);
+        pixels.has_value() && pixels->IsValid()) {
+        return Result<core::CpuBitmapData>::Ok(std::move(*pixels));
+    }
+    return Result<core::CpuBitmapData>::Err(ErrorCode::NotFound, L"Failed to extract module icon");
 }
 
 Result<core::CpuBitmapData> IconExtractionPipeline::ExtractIconCpuBitmapSync(

@@ -1,4 +1,5 @@
 #include "AppButtonsStripView.h"
+#include "WindowCardHelpers.h"
 
 #include "common/Constants.h"
 #include "common/Hash.h"
@@ -8,54 +9,6 @@
 #include "os/window/Win32Window.h"
 
 namespace liteshell::modules::taskbar {
-
-namespace {
-
-[[nodiscard]] bool EndsWithCaseInsensitive(
-    std::wstring_view str,
-    std::wstring_view suffix) noexcept {
-    if (str.size() < suffix.size()) {
-        return false;
-    }
-    return EqualsCaseInsensitiveAsciiW(str.substr(str.size() - suffix.size()), suffix);
-}
-
-[[nodiscard]] bool IsExplorerBinaryTarget(std::wstring_view target) noexcept {
-    return EndsWithCaseInsensitive(target, L"\\explorer.exe") ||
-           EndsWithCaseInsensitive(target, L"/explorer.exe") ||
-           EqualsCaseInsensitiveAsciiW(target, L"explorer.exe");
-}
-
-[[nodiscard]] bool IsHostBinaryTarget(std::wstring_view target) noexcept {
-    if (EqualsCaseInsensitiveAsciiW(target, kHostExecutableName)) {
-        return true;
-    }
-    const size_t suffix_len = std::wstring_view(kHostExecutableName).size();
-    return target.size() > suffix_len &&
-           (target[target.size() - suffix_len - 1] == L'\\' ||
-            target[target.size() - suffix_len - 1] == L'/') &&
-           EndsWithCaseInsensitive(target, kHostExecutableName);
-}
-
-[[nodiscard]] bool IsControlPanelGroup(const TaskbarAppGroup& group) noexcept {
-    return IsControlPanelAumid(group.aumid) ||
-           IsControlPanelAumid(group.pinned_item.aumid) ||
-           shell_view::IsControlPanelVirtualPath(group.pinned_item.target) ||
-           shell_view::IsControlPanelVirtualPath(group.exe_or_target_path) ||
-           (shell_view::IsControlPanelExecutablePath(group.pinned_item.target) &&
-            group.pinned_item.args.empty()) ||
-           (shell_view::IsControlPanelExecutablePath(group.exe_or_target_path) &&
-            group.pinned_item.args.empty());
-}
-
-[[nodiscard]] bool IsSettingsGroup(const TaskbarAppGroup& group) noexcept {
-    return EqualsCaseInsensitiveAsciiW(group.aumid, kSettingsAumid) ||
-           EqualsCaseInsensitiveAsciiW(group.pinned_item.aumid, kSettingsAumid) ||
-           EqualsCaseInsensitiveAsciiW(group.pinned_item.target, kSettingsTargetUri) ||
-           EqualsCaseInsensitiveAsciiW(group.exe_or_target_path, kSettingsTargetUri);
-}
-
-} // namespace
 
 AppButtonsStripView::AppButtonsStripView() {
     SetId("taskbar.app_buttons_strip");
@@ -1788,80 +1741,42 @@ ID2D1Bitmap1* AppButtonsStripView::ResolveGroupIconBitmap(
         }
     }
 
-    const bool is_file_manager_group =
-        (group.aumid == kFileManagerAumid) ||
-        (group.pinned_item.aumid == kFileManagerAumid) ||
-        (group.pinned_item.id == "builtin-filemgr");
-    const bool is_control_panel_group = IsControlPanelGroup(group);
-    const bool is_settings_group = IsSettingsGroup(group);
-    const bool skip_stale_control_panel_cache =
-        is_control_panel_group && IsExplorerBinaryTarget(group.pinned_item.target);
+    const TaskbarGroupIconPlan icon_plan =
+        BuildTaskbarGroupIconPlan(group, ctx_, target_px, false);
 
     // 1. Pinned item pre-baked PNG icon cache (cache/icons/{id}.png)
-    if (!is_file_manager_group && !skip_stale_control_panel_cache &&
-        group.is_pinned && ctx_.pinnedMgr && !group.pinned_item.icon_cache.empty()) {
-        const std::filesystem::path cached_png =
-            ctx_.pinnedMgr->ResolveCachedIconFullPath(group.pinned_item);
-        if (!cached_png.empty()) {
-            const uint64_t key = core::TextureResourcePool::ComputeTextureKey(
-                cached_png.wstring(), target_px);
-            bind_tracked_icon_key(key, false);
-            if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(key)) {
-                return existing;
-            }
-            const std::string key_copy = group.group_key;
-            if (ID2D1Bitmap1* loaded = ctx_.texturePool->RequestFileTextureAsync(
-                    key,
-                    cached_png,
-                    target_px,
-                    target_px,
-                    core::TextureCacheTier::Pinned,
-                    [this, key_copy](uint64_t, ID2D1Bitmap1*) { InvalidateSlotByKey(key_copy); })) {
-                return loaded;
-            }
-            if (ID2D1Bitmap1* rt_fallback = resolve_runtime_fallback()) {
-                return rt_fallback;
-            }
+    if (!icon_plan.cached_png_path.empty()) {
+        const uint64_t key = core::TextureResourcePool::ComputeTextureKey(
+            icon_plan.cached_png_path.wstring(), target_px);
+        bind_tracked_icon_key(key, false);
+        if (ID2D1Bitmap1* existing = ctx_.texturePool->FindTexture(key)) {
+            return existing;
+        }
+        const std::string key_copy = group.group_key;
+        if (ID2D1Bitmap1* loaded = ctx_.texturePool->RequestFileTextureAsync(
+                key,
+                icon_plan.cached_png_path,
+                target_px,
+                target_px,
+                core::TextureCacheTier::Pinned,
+                [this, key_copy](uint64_t, ID2D1Bitmap1*) { InvalidateSlotByKey(key_copy); })) {
+            return loaded;
+        }
+        if (ID2D1Bitmap1* rt_fallback = resolve_runtime_fallback()) {
+            return rt_fallback;
         }
     }
 
     // 2. High-DPI IconExtractionPipeline (EXE / .lnk / UWP AUMID) into Pinned Pool
-    if (ctx_.iconPipeline &&
-        (!group.exe_or_target_path.empty() || !group.aumid.empty() ||
-         is_file_manager_group || is_control_panel_group || is_settings_group)) {
-        shell_view::IconExtractionRequest req{};
-        if (is_file_manager_group) {
-            wchar_t win_dir[MAX_PATH]{};
-            const UINT len = ::GetWindowsDirectoryW(win_dir, MAX_PATH);
-            req.path_or_aumid = (len > 0 && len < MAX_PATH)
-                                    ? (std::wstring(win_dir, len) + L"\\explorer.exe")
-                                    : L"C:\\Windows\\explorer.exe";
-            req.is_uwp_aumid = false;
-        } else if (is_control_panel_group) {
-            req.path_or_aumid = std::wstring(shell_view::kVirtualPathControlPanel);
-            req.is_uwp_aumid = false;
-        } else if (is_settings_group) {
-            req.path_or_aumid = kSettingsAumid;
-            req.is_uwp_aumid = false;
-        } else {
-            req.path_or_aumid = !group.aumid.empty() && group.is_uwp
-                                    ? group.aumid
-                                    : group.exe_or_target_path;
-            req.is_uwp_aumid = group.is_uwp && !group.aumid.empty();
-        }
-        req.target_size_px = target_px;
-        req.allow_content_thumbnail = false;
-
-        if (!req.path_or_aumid.empty()) {
-            const uint64_t pipe_key = ctx_.iconPipeline->ComputeRequestKey(req);
-            bind_tracked_icon_key(pipe_key, !group.is_pinned);
-            const std::string key_copy = group.group_key;
-            if (ID2D1Bitmap1* loaded = ctx_.iconPipeline->RequestIconAsync(
-                    req,
-                    core::TextureCacheTier::Pinned,
-                    [this, key_copy](uint64_t, ID2D1Bitmap1*) { InvalidateSlotByKey(key_copy); })) {
-                return loaded;
-            }
+    if (ctx_.iconPipeline != nullptr && icon_plan.has_pipeline_request) {
+        const uint64_t pipe_key = ctx_.iconPipeline->ComputeRequestKey(icon_plan.pipeline_request);
+        bind_tracked_icon_key(pipe_key, !group.is_pinned);
+        const std::string key_copy = group.group_key;
+        if (ID2D1Bitmap1* loaded = ctx_.iconPipeline->RequestIconAsync(
+                icon_plan.pipeline_request,
+                core::TextureCacheTier::Pinned,
+                [this, key_copy](uint64_t, ID2D1Bitmap1*) { InvalidateSlotByKey(key_copy); })) {
+            return loaded;
         }
     }
 

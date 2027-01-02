@@ -246,6 +246,14 @@ public:
     [[nodiscard]] static Result<core::CpuBitmapData> ExtractIconCpuBitmapSync(
         const IconExtractionRequest& req);
 
+    // Synchronously extracts an icon from an explicit PE module/image path and resource index
+    // (.exe/.dll/.cpl/.ocx/.mun/.scr, .ico, or raster image), selecting the smallest RT_GROUP_ICON
+    // frame >= target_size_px to avoid GDI upscaling of smaller frames at fractional DPI.
+    [[nodiscard]] static Result<core::CpuBitmapData> ExtractModuleIconCpuBitmapSync(
+        const std::wstring& module_or_image_path,
+        int icon_index,
+        uint32_t target_size_px);
+
     // Extracts a 256x256 icon for the target and encodes it atomically to a PNG file (for cache/icons/{id}.png).
     [[nodiscard]] static Status Bake256PngToCacheFile(
         std::wstring_view target_or_aumid,
