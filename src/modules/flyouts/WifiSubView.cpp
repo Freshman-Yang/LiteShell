@@ -1136,6 +1136,18 @@ std::optional<RectF> WifiSubView::GetDetailMeteredRowRectLocal() const noexcept 
     return RectF::FromXYWH(vp.left, row_top, vp.Width(), kDetailSettingRowHeightDip);
 }
 
+std::optional<RectF> WifiSubView::GetDetailMeteredSwitchRectLocal() const noexcept {
+    const auto row_rc = GetDetailMeteredRowRectLocal();
+    if (!row_rc.has_value()) {
+        return std::nullopt;
+    }
+    return RectF::FromXYWH(
+        row_rc->right - 10.0f - qs_style::kSwitchWidthDip,
+        row_rc->top + (kDetailSettingRowHeightDip - qs_style::kSwitchHeightDip) * 0.5f,
+        qs_style::kSwitchWidthDip,
+        qs_style::kSwitchHeightDip);
+}
+
 float WifiSubView::GetTotalListContentHeight() const noexcept {
     if (view_mode_ == ViewMode::NetworkList) {
         if (!HasHiddenNetworkRow()) {
@@ -2831,23 +2843,17 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
 
         if (row_rc.bottom >= vp.top - 2.0f && row_rc.top <= vp.bottom + 2.0f) {
             const bool can_toggle = !d.profile_name.empty();
-            const D2D1_ROUNDED_RECT row_rr = D2D1::RoundedRect(
-                D2D1::RectF(row_rc.left, row_rc.top, row_rc.right, row_rc.bottom), 6.0f, 6.0f);
-            if (auto* surf_br = mod_brush(ThemeBrushRole::BgSurface, 0.52f)) {
-                ctx.dc->FillRoundedRectangle(row_rr, surf_br);
-            }
-            if (can_toggle && detail_metered_pressed_) {
-                if (auto* pr_br = mod_brush(ThemeBrushRole::PressedOverlay)) {
-                    ctx.dc->FillRoundedRectangle(row_rr, pr_br);
-                }
-            } else if (can_toggle && detail_metered_hovered_) {
-                if (auto* hv_br = mod_brush(ThemeBrushRole::HoverOverlay)) {
-                    ctx.dc->FillRoundedRectangle(row_rr, hv_br);
-                }
-            }
+            ColorRgba surf_col = ctx.brushes->GetBrushColor(ThemeBrushRole::BgSurface);
+            surf_col.a *= (op * 0.52f);
+            ctx.brushes->FillRoundedRectZeroCurve(
+                ctx.dc,
+                ctx.scale_factor,
+                D2D1::RectF(row_rc.left, row_rc.top, row_rc.right, row_rc.bottom),
+                6.0f,
+                surf_col);
 
-            const float sw_w = 40.0f;
-            const float sw_h = 20.0f;
+            const float sw_w = qs_style::kSwitchWidthDip;
+            const float sw_h = qs_style::kSwitchHeightDip;
             const RectF sw_rc = RectF::FromXYWH(
                 row_rc.right - 10.0f - sw_w,
                 row_rc.top + (kDetailSettingRowHeightDip - sw_h) * 0.5f,
@@ -2894,7 +2900,8 @@ void WifiSubView::PaintConnectionDetailsBody(const PaintContext& ctx, const Rect
                     ctx.dc, ctx.brushes, sw_rc, d.is_metered, true,
                     is_dark_theme, detail_metered_hovered_, detail_metered_pressed_, op);
                 if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::DetailMetered) {
-                    qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, row_rc, 6.0f, op);
+                    qs_style::DrawKeyboardFocusRing(
+                        ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
                 }
             }
         }
@@ -3006,6 +3013,21 @@ RectF WifiSubView::GetScrollbarTrackRectLocal() const noexcept {
         GetLocalBounds().Width(), vp.top + 2.0f, vp.bottom - 2.0f);
 }
 
+CursorType WifiSubView::GetCursorAt(PointF local_pos_dip) const noexcept {
+    if (view_mode_ == ViewMode::NetworkList &&
+        snapshot_.wlan_supported &&
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(local_pos_dip)) {
+        return CursorType::Hand;
+    }
+    const RectF vp = GetListViewportRectLocal();
+    if (const auto met_sw = GetDetailMeteredSwitchRectLocal();
+        met_sw.has_value() && vp.Contains(local_pos_dip) &&
+        qs_style::ExpandToggleHitRect(*met_sw).Contains(local_pos_dip)) {
+        return CursorType::Hand;
+    }
+    return Widget::GetCursorAt(local_pos_dip);
+}
+
 void WifiSubView::OnMouseMove(MouseEvent& event) {
     const RectF vp = GetListViewportRectLocal();
     const RectF sb_track = GetScrollbarTrackRectLocal();
@@ -3030,7 +3052,7 @@ void WifiSubView::OnMouseMove(MouseEvent& event) {
         scrollbar_.UpdateHover(GetMaxScrollY() > 1.0f, sb_track, event.local_pos_dip);
     const bool sw_hov = (view_mode_ == ViewMode::NetworkList) &&
         snapshot_.wlan_supported &&
-        GetToggleSwitchRectLocal().Contains(event.local_pos_dip);
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip);
 
     const auto cb_rc = GetActiveAutoConnectCheckboxRectLocal();
     const bool cb_hov = !scrollbar_.hovered &&
@@ -3044,9 +3066,10 @@ void WifiSubView::OnMouseMove(MouseEvent& event) {
     const bool cat_hov = !scrollbar_.hovered &&
         cat_rc.has_value() && vp.Contains(event.local_pos_dip) && cat_rc->Contains(event.local_pos_dip);
 
-    const auto met_rc = GetDetailMeteredRowRectLocal();
+    const auto met_sw = GetDetailMeteredSwitchRectLocal();
     const bool met_hov = !scrollbar_.hovered && !cat_hov &&
-        met_rc.has_value() && vp.Contains(event.local_pos_dip) && met_rc->Contains(event.local_pos_dip);
+        met_sw.has_value() && vp.Contains(event.local_pos_dip) &&
+        qs_style::ExpandToggleHitRect(*met_sw).Contains(event.local_pos_dip);
 
     std::optional<size_t> row_hit;
     if (!scrollbar_.hovered && !cb_hov && !pill_hov && !cat_hov && !met_hov) {
@@ -3177,7 +3200,7 @@ void WifiSubView::OnMouseDown(MouseEvent& event) {
 
     if (view_mode_ == ViewMode::NetworkList &&
         snapshot_.wlan_supported &&
-        GetToggleSwitchRectLocal().Contains(event.local_pos_dip)) {
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip)) {
         switch_pressed_ = true;
         CaptureMouse();
         Invalidate();
@@ -3217,8 +3240,9 @@ void WifiSubView::OnMouseDown(MouseEvent& event) {
         return;
     }
 
-    if (const auto met_rc = GetDetailMeteredRowRectLocal();
-        met_rc.has_value() && vp.Contains(event.local_pos_dip) && met_rc->Contains(event.local_pos_dip)) {
+    if (const auto met_sw = GetDetailMeteredSwitchRectLocal();
+        met_sw.has_value() && vp.Contains(event.local_pos_dip) &&
+        qs_style::ExpandToggleHitRect(*met_sw).Contains(event.local_pos_dip)) {
         pressed_index_.reset();
         detail_metered_pressed_ = true;
         CaptureMouse();
@@ -3321,7 +3345,7 @@ void WifiSubView::OnMouseUp(MouseEvent& event) {
         ReleaseMouseCapture();
         if (view_mode_ == ViewMode::NetworkList &&
             snapshot_.wlan_supported &&
-            GetToggleSwitchRectLocal().Contains(event.local_pos_dip) &&
+            qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip) &&
             ctx_.radioService != nullptr) {
             ctx_.radioService->ToggleWlanAsync();
         }
@@ -3407,10 +3431,10 @@ void WifiSubView::OnMouseUp(MouseEvent& event) {
     if (detail_metered_pressed_) {
         detail_metered_pressed_ = false;
         ReleaseMouseCapture();
-        const auto met_rc = GetDetailMeteredRowRectLocal();
-        if (met_rc.has_value() &&
+        const auto met_sw = GetDetailMeteredSwitchRectLocal();
+        if (met_sw.has_value() &&
             GetListViewportRectLocal().Contains(event.local_pos_dip) &&
-            met_rc->Contains(event.local_pos_dip) &&
+            qs_style::ExpandToggleHitRect(*met_sw).Contains(event.local_pos_dip) &&
             ctx_.radioService != nullptr) {
             const WifiConnectionDetails& d = snapshot_.wifi_connection_details;
             ctx_.radioService->SetWifiMeteredAsync(d.profile_name, !d.is_metered, d.adapter_guid);

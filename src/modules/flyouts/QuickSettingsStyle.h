@@ -25,6 +25,15 @@ inline constexpr float kHeaderRefreshRightInsetDip = 12.0f;
 inline constexpr float kButtonRadiusDip = 6.0f;
 inline constexpr float kSwitchWidthDip = 40.0f;
 inline constexpr float kSwitchHeightDip = 20.0f;
+inline constexpr float kToggleHitPadDip = 6.0f;
+
+[[nodiscard]] constexpr RectF ExpandToggleHitRect(const RectF& rc) noexcept {
+    return RectF{
+        rc.left - kToggleHitPadDip,
+        rc.top - kToggleHitPadDip,
+        rc.right + kToggleHitPadDip,
+        rc.bottom + kToggleHitPadDip};
+}
 
 // Fill-first Bento card/tile surface (crisp porcelain in light mode, subtle graphite in dark mode)
 [[nodiscard]] inline ColorRgba ResolveCardFill(
@@ -173,7 +182,9 @@ inline void PaintRowAccentIndicator(
     return ColorRgba{0.0f, 0.0f, 0.0f, a * opacity};
 }
 
-// Unified Fill-only pill toggle switch (zero DrawRoundedRectangle stroke tessellation)
+// Unified zero-curve pill toggle switch matching SettingsRootWidget::PaintToggleSwitch:
+// track uses 9-slice FillRoundedRectZeroCurve and knob uses Segoe Fluent Icons CircleFill (0xEA3B)
+// so multi-switch views stay at 0 D2D curve primitives (immune to Qualcomm Adreno's ~20-curve VB cliff).
 inline void DrawToggleSwitch(
     ID2D1DeviceContext* dc,
     BrushAndFontCache* brushes,
@@ -189,7 +200,13 @@ inline void DrawToggleSwitch(
     }
 
     const float eff_op = opacity * (is_enabled ? 1.0f : 0.42f);
-    const float r = rc.Height() * 0.5f;
+    const float h = rc.Height();
+    const float r = h * 0.5f;
+
+    float dpi_x = 96.0f;
+    float dpi_y = 96.0f;
+    dc->GetDpi(&dpi_x, &dpi_y);
+    const float scale = (dpi_x > 1.0f) ? (dpi_x / 96.0f) : 1.0f;
 
     ColorRgba track_col{};
     if (is_on) {
@@ -206,22 +223,23 @@ inline void DrawToggleSwitch(
         track_col = ColorRgba{0.0f, 0.0f, 0.0f, a * eff_op};
     }
 
-    if (auto* track_b = brushes->GetOrCreateSolidBrush(track_col)) {
-        dc->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom), r, r),
-            track_b);
-    }
+    brushes->FillRoundedRectZeroCurve(
+        dc,
+        scale,
+        D2D1::RectF(rc.left, rc.top, rc.right, rc.bottom),
+        r,
+        track_col);
 
-    const float inset = (std::max)(2.5f, rc.Height() * 0.14f);
-    const float knob_r = (std::max)(3.5f, (rc.Height() - inset * 2.0f) * 0.5f);
-    const float knob_cx = is_on ? (rc.right - inset - knob_r) : (rc.left + inset + knob_r);
-    const float knob_cy = rc.Center().y;
+    const RectF knob_rc = is_on
+        ? RectF{rc.right - h, rc.top, rc.right, rc.bottom}
+        : RectF{rc.left, rc.top, rc.left + h, rc.bottom};
+    const float knob_glyph_size = h * (is_on ? 0.575f : 0.525f);
 
     const ColorRgba knob_col = is_on
         ? brushes->GetBrushColor(ThemeBrushRole::AccentText).WithAlpha(eff_op)
         : ColorRgba{1.0f, 1.0f, 1.0f, (is_dark ? 0.92f : 0.98f) * eff_op};
     if (auto* knob_b = brushes->GetOrCreateSolidBrush(knob_col)) {
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knob_cx, knob_cy), knob_r, knob_r), knob_b);
+        brushes->DrawIconGlyph(dc, FluentIconGlyph::CircleFill, knob_rc, knob_b, knob_glyph_size);
     }
 }
 

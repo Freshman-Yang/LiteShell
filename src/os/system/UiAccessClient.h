@@ -132,6 +132,10 @@ namespace uiaccess {
 // switching away from an elevated foreground window.
 [[nodiscard]] bool ActivateWindowViaHelper(HWND target_hwnd) noexcept;
 
+// Terminates a stuck allowlisted System32 accessibility process (e.g. Narrator.exe)
+// via the UIAccess helper after graceful WM_CLOSE fails to exit.
+[[nodiscard]] bool TerminateAccessibilityAppWithFallback(DWORD pid) noexcept;
+
 // Queries a fixed non-character async input bitmask (liteshell::uiaccess::AsyncInputBit::*).
 // Uses local ::GetAsyncKeyState with zero IPC when foreground is Medium-IL, and transparently
 // delegates to LiteShell.UIAccess.exe when foreground is Elevated/UIAccess (UIPI-safe).

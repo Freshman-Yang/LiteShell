@@ -28,6 +28,8 @@ add_library(LiteShell.Module.Flyouts STATIC
     NightLightSubView.cpp
     KeepAwakeSubView.h
     KeepAwakeSubView.cpp
+    AccessibilitySubView.h
+    AccessibilitySubView.cpp
     MiniOsdOverlayWindow.h
     MiniOsdOverlayWindow.cpp
     NotificationToastWindow.h

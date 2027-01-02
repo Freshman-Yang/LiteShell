@@ -22,6 +22,7 @@
 #include "ui/Widget.h"
 #include "ui/controls/ButtonControl.h"
 #include "ui/controls/SliderControl.h"
+#include "AccessibilitySubView.h"
 #include "AudioOutputSubView.h"
 #include "BluetoothSubView.h"
 #include "CastSubView.h"
@@ -58,6 +59,7 @@ enum class QuickSettingsSubView : uint8_t {
     Cast        = 6,
     NightLight  = 7,
     KeepAwake   = 8,
+    Accessibility = 9,
 };
 
 class QuickSettingsWindow : public Win32Window {
@@ -147,6 +149,7 @@ private:
         Cast = 7,
         EnergySaver = 8,
         RotationLock = 9,
+        Accessibility = 10,
     };
 
     struct MainLayoutMetrics {
@@ -262,6 +265,7 @@ private:
     bool rotation_hw_supported_ = false;
     bool rotation_can_toggle_ = false;
     bool rotation_locked_ = false;
+    bool accessibility_any_available_ = true;
     ProjectionTopologyMode current_projection_mode_ = ProjectionTopologyMode::Internal;
     std::vector<SmallTileId> small_tile_order_{
         SmallTileId::Wlan,
@@ -274,6 +278,7 @@ private:
         SmallTileId::Cast,
         SmallTileId::EnergySaver,
         SmallTileId::RotationLock,
+        SmallTileId::Accessibility,
     };
     QuickSettingsLayoutStyle layout_style_ = QuickSettingsLayoutStyle::Win11;
     float last_window_width_dip_ = 0.0f;
@@ -291,6 +296,7 @@ private:
     std::shared_ptr<CastSubView> cast_subview_;
     std::shared_ptr<NightLightSubView> night_light_subview_;
     std::shared_ptr<KeepAwakeSubView> keep_awake_subview_;
+    std::shared_ptr<AccessibilitySubView> accessibility_subview_;
 
     // Dual-Style Tile Board (Bento Modular Cards / Win11 3-Column Split Capsules)
     std::shared_ptr<BentoBoardWidget> bento_board_;

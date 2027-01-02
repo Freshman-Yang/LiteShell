@@ -225,6 +225,12 @@ enum class FluentIconGlyph : wchar_t {
     CastConnect        = 0xEC15, // Wireless cast screen with broadcast waves
     NightLight         = 0xF08C, // Win11 native half-warm sun (distinct from Dark/Light moon)
     KeepAwake          = 0xEC32, // Coffee cup (modern keep-awake glyph)
+    Accessibility      = 0xE776, // Win11 native EaseOfAccess person-in-circle
+    ZoomMagnifier      = 0xE71E, // Magnifier zoom glass
+    ColorPalette       = 0xE790, // Color filters palette
+    SpeechNarrator     = 0xEFA9, // Speech / Narrator glyph
+    ClosedCaption      = 0xED1E, // Live captions CC glyph
+    SpeakerMono        = 0xE767, // Volume / Mono audio glyph
     Microphone         = 0xE720,
     MicOff             = 0xF781, // Clean single-slash MicOff2 (unified across Quick Settings & Recorder)
     Camera             = 0xE722, // Win11 Segoe Fluent Icons camera

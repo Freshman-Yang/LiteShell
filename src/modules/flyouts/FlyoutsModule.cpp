@@ -39,6 +39,8 @@ namespace {
             return QuickSettingsSubView::NightLight;
         case events::QuickSettingsTargetPage::KeepAwake:
             return QuickSettingsSubView::KeepAwake;
+        case events::QuickSettingsTargetPage::Accessibility:
+            return QuickSettingsSubView::Accessibility;
         case events::QuickSettingsTargetPage::Main:
         default:
             return QuickSettingsSubView::Main;

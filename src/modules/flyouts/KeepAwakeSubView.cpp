@@ -21,16 +21,6 @@ constexpr std::array<KeepAwakeModeSpec, 4> kKeepAwakeModes = {{
     {KeepAwakeMode::Interval, 120, FluentIconGlyph::Timer, L"保持 2 小时", L"For 2 hours"},
 }};
 
-constexpr float kToggleHitPadDip = 6.0f;
-
-[[nodiscard]] constexpr RectF ExpandToggleHitRect(const RectF& rc) noexcept {
-    return RectF{
-        rc.left - kToggleHitPadDip,
-        rc.top - kToggleHitPadDip,
-        rc.right + kToggleHitPadDip,
-        rc.bottom + kToggleHitPadDip};
-}
-
 } // namespace
 
 KeepAwakeSubView::KeepAwakeSubView() {
@@ -142,7 +132,7 @@ RectF KeepAwakeSubView::GetScreenToggleSwitchRectLocal() const noexcept {
 }
 
 KeepAwakeSubView::HitZone KeepAwakeSubView::HitTestLocal(PointF local_pt) const noexcept {
-    if (ExpandToggleHitRect(GetHeaderToggleSwitchRectLocal()).Contains(local_pt)) {
+    if (qs_style::ExpandToggleHitRect(GetHeaderToggleSwitchRectLocal()).Contains(local_pt)) {
         return HitZone::HeaderToggleSwitch;
     }
     const RectF vp = GetBodyViewportRectLocal();
@@ -154,7 +144,7 @@ KeepAwakeSubView::HitZone KeepAwakeSubView::HitTestLocal(PointF local_pt) const 
             return static_cast<HitZone>(static_cast<uint8_t>(HitZone::ModeRow0) + i);
         }
     }
-    if (ExpandToggleHitRect(GetScreenToggleSwitchRectLocal()).Contains(local_pt)) {
+    if (qs_style::ExpandToggleHitRect(GetScreenToggleSwitchRectLocal()).Contains(local_pt)) {
         return HitZone::KeepScreenOnSwitch;
     }
     return HitZone::None;
@@ -453,7 +443,8 @@ void KeepAwakeSubView::OnPaint(const PaintContext& ctx) {
         qs_style::DrawToggleSwitch(
             ctx.dc, ctx.brushes, sw_rc, snapshot_.keep_screen_on, true, is_dark_theme, sw_hov, sw_prs, op);
         if (IsKbFocusRingVisible() && kb_focus_zone_ == HitZone::KeepScreenOnSwitch) {
-            qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, screen_rc, 6.0f, op);
+            qs_style::DrawKeyboardFocusRing(
+                ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
         }
 
         const float text_x = icon_rc.right + 8.0f;

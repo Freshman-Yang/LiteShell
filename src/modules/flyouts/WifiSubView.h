@@ -75,6 +75,7 @@ public:
     void OnKeyDown(KeyEvent& event) override;
     void OnFocusGained() override;
     void OnFocusLost() override;
+    [[nodiscard]] CursorType GetCursorAt(PointF local_pos_dip) const noexcept override;
 
 private:
     enum class KbFocusKind : uint8_t {
@@ -125,6 +126,7 @@ private:
     [[nodiscard]] float GetDetailRowsStartOffsetInContent() const noexcept;
     [[nodiscard]] std::optional<RectF> GetDetailCategoryButtonRectLocal() const noexcept;
     [[nodiscard]] std::optional<RectF> GetDetailMeteredRowRectLocal() const noexcept;
+    [[nodiscard]] std::optional<RectF> GetDetailMeteredSwitchRectLocal() const noexcept;
     [[nodiscard]] float GetTotalListContentHeight() const noexcept;
     [[nodiscard]] float GetMaxScrollY() const noexcept;
     [[nodiscard]] std::optional<size_t> HitTestNetworkRow(PointF local_pt) const noexcept;

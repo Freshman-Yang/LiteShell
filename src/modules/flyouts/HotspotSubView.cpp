@@ -1186,7 +1186,8 @@ void HotspotSubView::PaintBodyContent(const PaintContext& ctx) {
 }
 
 CursorType HotspotSubView::GetCursorAt(PointF local_pos_dip) const noexcept {
-    if (CanToggleHotspotSwitch() && GetToggleSwitchRectLocal().Contains(local_pos_dip)) {
+    if (CanToggleHotspotSwitch() &&
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(local_pos_dip)) {
         return CursorType::Hand;
     }
     return Widget::GetCursorAt(local_pos_dip);
@@ -1200,7 +1201,8 @@ std::wstring HotspotSubView::GetTooltipTextAt(PointF local_pos_dip) const {
 }
 
 void HotspotSubView::OnMouseMove(MouseEvent& event) {
-    const bool sw_hov = CanToggleHotspotSwitch() && GetToggleSwitchRectLocal().Contains(event.local_pos_dip);
+    const bool sw_hov = CanToggleHotspotSwitch() &&
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip);
     if (sw_hov != switch_hovered_) {
         switch_hovered_ = sw_hov;
         Invalidate();
@@ -1219,7 +1221,8 @@ void HotspotSubView::OnMouseDown(MouseEvent& event) {
     if (event.button != MouseButton::Left) {
         return;
     }
-    if (CanToggleHotspotSwitch() && GetToggleSwitchRectLocal().Contains(event.local_pos_dip)) {
+    if (CanToggleHotspotSwitch() &&
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip)) {
         switch_pressed_ = true;
         CaptureMouse();
         Invalidate();
@@ -1234,7 +1237,7 @@ void HotspotSubView::OnMouseUp(MouseEvent& event) {
     switch_pressed_ = false;
     ReleaseMouseCapture();
     const bool hit_sw = CanToggleHotspotSwitch() &&
-        GetToggleSwitchRectLocal().Contains(event.local_pos_dip);
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip);
     switch_hovered_ = hit_sw;
     if (hit_sw && ctx_.radioService != nullptr) {
         ctx_.radioService->ToggleHotspotAsync();

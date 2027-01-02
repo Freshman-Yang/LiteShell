@@ -19,15 +19,6 @@ constexpr std::array<NightLightPresetSpec, 3> kNightLightPresets = {{
 }};
 
 constexpr float kWheelItemHeightDip = 28.0f;
-constexpr float kToggleHitPadDip = 6.0f;
-
-[[nodiscard]] constexpr RectF ExpandToggleHitRect(const RectF& rc) noexcept {
-    return RectF{
-        rc.left - kToggleHitPadDip,
-        rc.top - kToggleHitPadDip,
-        rc.right + kToggleHitPadDip,
-        rc.bottom + kToggleHitPadDip};
-}
 
 [[nodiscard]] constexpr int32_t NormalizeHour(int32_t h) noexcept {
     return ((h % 24) + 24) % 24;
@@ -280,7 +271,7 @@ NightLightSubView::HitZone NightLightSubView::HitTestLocal(PointF local_pt) cons
         return HitZone::None;
     }
 
-    if (ExpandToggleHitRect(GetHeaderToggleSwitchRectLocal()).Contains(local_pt)) {
+    if (qs_style::ExpandToggleHitRect(GetHeaderToggleSwitchRectLocal()).Contains(local_pt)) {
         return HitZone::HeaderToggleSwitch;
     }
     for (size_t i = 0; i < kNightLightPresets.size(); ++i) {
@@ -291,7 +282,7 @@ NightLightSubView::HitZone NightLightSubView::HitTestLocal(PointF local_pt) cons
     if (GetScheduleTimeButtonRectLocal().Contains(local_pt)) {
         return HitZone::ScheduleTimeButton;
     }
-    if (ExpandToggleHitRect(GetScheduleToggleSwitchRectLocal()).Contains(local_pt)) {
+    if (qs_style::ExpandToggleHitRect(GetScheduleToggleSwitchRectLocal()).Contains(local_pt)) {
         return HitZone::ScheduleToggleSwitch;
     }
     return HitZone::None;

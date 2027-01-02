@@ -720,10 +720,15 @@ bool CastSubView::HitTestUibcRowInViewport(PointF viewport_pt) const noexcept {
     if (!layout.has_uibc_row) {
         return false;
     }
-    RectF rc = layout.uibc_row_rc;
-    rc.top -= scroll_offset_y_;
-    rc.bottom -= scroll_offset_y_;
-    return rc.Contains(viewport_pt);
+    RectF uibc_rc = layout.uibc_row_rc;
+    uibc_rc.top -= scroll_offset_y_;
+    uibc_rc.bottom -= scroll_offset_y_;
+    const RectF sw_rc = RectF::FromXYWH(
+        uibc_rc.right - 6.0f - qs_style::kSwitchWidthDip,
+        uibc_rc.top + (uibc_rc.Height() - qs_style::kSwitchHeightDip) * 0.5f,
+        qs_style::kSwitchWidthDip,
+        qs_style::kSwitchHeightDip);
+    return qs_style::ExpandToggleHitRect(sw_rc).Contains(viewport_pt);
 }
 
 SizeF CastSubView::Measure(const SizeF& available_size_dip) {
@@ -1013,21 +1018,7 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                     uibc_rc.top -= scroll_offset_y_;
                     uibc_rc.bottom -= scroll_offset_y_;
 
-                    const D2D1_ROUNDED_RECT uibc_rr = D2D1::RoundedRect(
-                        D2D1::RectF(uibc_rc.left, uibc_rc.top, uibc_rc.right, uibc_rc.bottom),
-                        8.0f,
-                        8.0f);
-                    if (uibc_pressed_) {
-                        if (auto* pr_br = mod_brush(ThemeBrushRole::PressedOverlay)) {
-                            ctx.dc->FillRoundedRectangle(uibc_rr, pr_br);
-                        }
-                    } else if (uibc_hovered_) {
-                        if (auto* hv_br = mod_brush(ThemeBrushRole::HoverOverlay)) {
-                            ctx.dc->FillRoundedRectangle(uibc_rr, hv_br);
-                        }
-                    }
-
-                    // Unified Fill-only pill toggle switch
+                    // Unified zero-curve pill toggle switch (only the switch is interactive)
                     constexpr float kSwW = qs_style::kSwitchWidthDip;
                     constexpr float kSwH = qs_style::kSwitchHeightDip;
                     const RectF sw_rc = RectF::FromXYWH(
@@ -1052,7 +1043,8 @@ void CastSubView::PaintBodyContent(const PaintContext& ctx) {
                     qs_style::DrawToggleSwitch(
                         ctx.dc, ctx.brushes, sw_rc, snapshot_.uibc_enabled, true, is_dark_theme, uibc_hovered_, uibc_pressed_, op);
                     if (IsKbFocusRingVisible() && kb_focus_kind_ == KbFocusKind::UibcRow) {
-                        qs_style::DrawKeyboardFocusRing(ctx.dc, ctx.brushes, uibc_rc, 8.0f, op);
+                        qs_style::DrawKeyboardFocusRing(
+                            ctx.dc, ctx.brushes, sw_rc.Inflate(3.0f, 3.0f), sw_rc.Height() * 0.5f + 3.0f, op);
                     }
                 }
             }

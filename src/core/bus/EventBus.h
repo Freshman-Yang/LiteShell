@@ -42,6 +42,7 @@ enum class QuickSettingsTargetPage : uint8_t {
     Cast,
     NightLight,
     KeepAwake,
+    Accessibility,
 };
 
 enum class SettingsTargetTab : uint8_t {

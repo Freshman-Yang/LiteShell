@@ -339,6 +339,30 @@ bool ImmediateEmergencyInterceptor(uint32_t action_id, void* /*ctx*/) noexcept {
     }
 }
 
+[[nodiscard]] bool IsAllowlistedAccessibilityExePath(const wchar_t* full_path) noexcept {
+    if (full_path == nullptr || *full_path == L'\0') {
+        return false;
+    }
+    wchar_t sys_dir[MAX_PATH] = {};
+    const UINT sys_len = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (sys_len == 0 || sys_len >= MAX_PATH - 32) {
+        return false;
+    }
+    std::wstring prefix(sys_dir, sys_len);
+    if (!prefix.empty() && prefix.back() != L'\\') {
+        prefix.push_back(L'\\');
+    }
+    const size_t path_len = std::wcslen(full_path);
+    if (path_len <= prefix.size() || _wcsnicmp(full_path, prefix.c_str(), prefix.size()) != 0) {
+        return false;
+    }
+    const wchar_t* exe_name = full_path + prefix.size();
+    return _wcsicmp(exe_name, L"Narrator.exe") == 0 ||
+           _wcsicmp(exe_name, L"Magnify.exe") == 0 ||
+           _wcsicmp(exe_name, L"LiveCaptions.exe") == 0 ||
+           _wcsicmp(exe_name, L"VoiceAccess.exe") == 0;
+}
+
 [[nodiscard]] bool IsAllowedCrossUipiMessage(UINT msg, WPARAM wparam, LPARAM lparam) noexcept {
     switch (msg) {
         case WM_CLOSE:
@@ -612,6 +636,47 @@ bool ImmediateEmergencyInterceptor(uint32_t action_id, void* /*ctx*/) noexcept {
             }
             resp.succeeded = ok ? 1u : 0u;
             resp.win32_error = ok ? 0u : ::GetLastError();
+            return resp;
+        }
+
+        case RpcOp::TerminateAccessibilityApp: {
+            const DWORD target_pid = req.u32_a;
+            if (target_pid == 0 || target_pid == ::GetCurrentProcessId()) {
+                resp.win32_error = ERROR_INVALID_PARAMETER;
+                return resp;
+            }
+            DWORD cur_session = 0;
+            DWORD target_session = 0;
+            if (::ProcessIdToSessionId(::GetCurrentProcessId(), &cur_session) == FALSE ||
+                ::ProcessIdToSessionId(target_pid, &target_session) == FALSE ||
+                cur_session != target_session) {
+                resp.win32_error = ERROR_ACCESS_DENIED;
+                return resp;
+            }
+            HANDLE proc = ::OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, target_pid);
+            if (proc == nullptr) {
+                resp.win32_error = ::GetLastError();
+                return resp;
+            }
+            wchar_t image_path[MAX_PATH * 2] = {};
+            DWORD image_len = static_cast<DWORD>(std::size(image_path));
+            bool ok = false;
+            DWORD err = ERROR_ACCESS_DENIED;
+            if (SameProcessUserSid(::GetCurrentProcess(), proc) &&
+                ::QueryFullProcessImageNameW(proc, 0, image_path, &image_len) != FALSE &&
+                IsAllowlistedAccessibilityExePath(image_path)) {
+                ::SetLastError(0);
+                if (::TerminateProcess(proc, 0) != FALSE) {
+                    ok = true;
+                    err = 0;
+                } else {
+                    err = ::GetLastError();
+                }
+            }
+            ::CloseHandle(proc);
+            resp.succeeded = ok ? 1u : 0u;
+            resp.win32_error = err;
             return resp;
         }
 

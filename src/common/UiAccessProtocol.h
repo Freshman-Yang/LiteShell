@@ -24,7 +24,7 @@ inline constexpr wchar_t kHostControlWindowClass[] = L"LiteShell_HostControlWnd"
 }
 
 inline constexpr uint32_t kProtocolMagic = 0x55494143u; // "UIAC"
-inline constexpr uint32_t kProtocolVersion = 3u;
+inline constexpr uint32_t kProtocolVersion = 4u;
 inline constexpr uint32_t kMaxPassthroughHashes = 32u;
 
 enum class ChannelRole : uint32_t {
@@ -93,6 +93,7 @@ enum class RpcOp : uint32_t {
     SendImeControl = 6,
     ActivateWindow = 7,
     QueryAsyncInputMask = 8,
+    TerminateAccessibilityApp = 9,
 };
 
 // Fixed, strictly non-character bitmask returned by RpcOp::QueryAsyncInputMask in RpcResponse::lresult.

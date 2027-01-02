@@ -925,11 +925,32 @@ bool ShowWindowWithFallback(HWND hwnd, int cmd_show, bool async) noexcept {
 }
 
 bool PostMessageWithFallback(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) noexcept {
+    // Windows UIPI silently drops cross-IL/UIAccess PostMessageW (e.g. WM_CLOSE to Narrator/OSK/Magnifier)
+    // while still returning TRUE with GetLastError()==0, so route elevated/UIAccess targets to the
+    // UIAccess helper proactively rather than relying on ERROR_ACCESS_DENIED.
+    const bool helper_connected = IsHelperConnected();
+    bool tried_helper = false;
+    if (helper_connected && IsWindowElevatedOrUiAccess(hwnd)) {
+        tried_helper = true;
+        RpcRequest req{};
+        req.op = static_cast<uint32_t>(RpcOp::PostMessage);
+        req.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+        req.u32_a = msg;
+        req.wparam = static_cast<uint64_t>(wparam);
+        req.lparam = static_cast<int64_t>(lparam);
+        RpcResponse resp{};
+        if (UiAccessClient::Instance().InvokeRpc(req, resp)) {
+            return true;
+        }
+        if (resp.win32_error != 0) {
+            return false;
+        }
+    }
     ::SetLastError(0);
     if (::PostMessageW(hwnd, msg, wparam, lparam) != FALSE) {
         return true;
     }
-    if (::GetLastError() != ERROR_ACCESS_DENIED || !IsHelperConnected()) {
+    if (tried_helper || ::GetLastError() != ERROR_ACCESS_DENIED || !helper_connected) {
         return false;
     }
     RpcRequest req{};
@@ -943,11 +964,29 @@ bool PostMessageWithFallback(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
 }
 
 bool SendNotifyMessageWithFallback(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) noexcept {
+    const bool helper_connected = IsHelperConnected();
+    bool tried_helper = false;
+    if (helper_connected && IsWindowElevatedOrUiAccess(hwnd)) {
+        tried_helper = true;
+        RpcRequest req{};
+        req.op = static_cast<uint32_t>(RpcOp::SendNotifyMessage);
+        req.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+        req.u32_a = msg;
+        req.wparam = static_cast<uint64_t>(wparam);
+        req.lparam = static_cast<int64_t>(lparam);
+        RpcResponse resp{};
+        if (UiAccessClient::Instance().InvokeRpc(req, resp)) {
+            return true;
+        }
+        if (resp.win32_error != 0) {
+            return false;
+        }
+    }
     ::SetLastError(0);
     if (::SendNotifyMessageW(hwnd, msg, wparam, lparam) != FALSE) {
         return true;
     }
-    if (::GetLastError() != ERROR_ACCESS_DENIED || !IsHelperConnected()) {
+    if (tried_helper || ::GetLastError() != ERROR_ACCESS_DENIED || !helper_connected) {
         return false;
     }
     RpcRequest req{};
@@ -1010,6 +1049,72 @@ bool ActivateWindowViaHelper(HWND target_hwnd) noexcept {
     req.u32_a = ::GetCurrentProcessId();
     RpcResponse resp{};
     return UiAccessClient::Instance().InvokeRpc(req, resp);
+}
+
+namespace {
+
+[[nodiscard]] bool IsAllowlistedAccessibilityExePathLocal(const wchar_t* full_path) noexcept {
+    if (full_path == nullptr || *full_path == L'\0') {
+        return false;
+    }
+    wchar_t sys_dir[MAX_PATH] = {};
+    const UINT sys_len = ::GetSystemDirectoryW(sys_dir, static_cast<UINT>(std::size(sys_dir)));
+    if (sys_len == 0 || sys_len >= std::size(sys_dir) - 2) {
+        return false;
+    }
+    if (_wcsnicmp(full_path, sys_dir, sys_len) != 0 || full_path[sys_len] != L'\\') {
+        return false;
+    }
+    const wchar_t* file_name = full_path + sys_len + 1;
+    if (wcschr(file_name, L'\\') != nullptr || wcschr(file_name, L'/') != nullptr) {
+        return false;
+    }
+    return _wcsicmp(file_name, L"Narrator.exe") == 0 ||
+           _wcsicmp(file_name, L"Magnify.exe") == 0 ||
+           _wcsicmp(file_name, L"LiveCaptions.exe") == 0 ||
+           _wcsicmp(file_name, L"VoiceAccess.exe") == 0;
+}
+
+} // namespace
+
+bool TerminateAccessibilityAppWithFallback(DWORD pid) noexcept {
+    if (pid == 0 || pid == ::GetCurrentProcessId()) {
+        return false;
+    }
+    if (IsHelperConnected()) {
+        RpcRequest req{};
+        req.op = static_cast<uint32_t>(RpcOp::TerminateAccessibilityApp);
+        req.u32_a = pid;
+        RpcResponse resp{};
+        if (UiAccessClient::Instance().InvokeRpc(req, resp)) {
+            return true;
+        }
+        if (resp.win32_error == ERROR_ACCESS_DENIED ||
+            resp.win32_error == ERROR_INVALID_PARAMETER) {
+            return false;
+        }
+    }
+    DWORD cur_session = 0;
+    DWORD target_session = 0;
+    if (::ProcessIdToSessionId(::GetCurrentProcessId(), &cur_session) == FALSE ||
+        ::ProcessIdToSessionId(pid, &target_session) == FALSE ||
+        cur_session != target_session) {
+        return false;
+    }
+    HANDLE proc = ::OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid);
+    if (proc == nullptr) {
+        return false;
+    }
+    wchar_t image_path[MAX_PATH * 2] = {};
+    DWORD image_len = static_cast<DWORD>(std::size(image_path));
+    bool ok = false;
+    if (::QueryFullProcessImageNameW(proc, 0, image_path, &image_len) != FALSE &&
+        IsAllowlistedAccessibilityExePathLocal(image_path)) {
+        ok = (::TerminateProcess(proc, 0) != FALSE);
+    }
+    ::CloseHandle(proc);
+    return ok;
 }
 
 namespace {

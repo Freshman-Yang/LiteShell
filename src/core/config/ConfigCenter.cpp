@@ -77,7 +77,7 @@ notification_dnd_after_feature_update = true    # Windows 功能更新后的第�
 notification_show_unread_indicator = true       # 有未读通知时在任务栏右上角显示圆点提示
 notification_timeout_ms = 5000                  # 弹窗通知默认自动消失毫秒数 (1500..30000)
 notification_muted_apps = []                    # 已屏蔽通知的应用标识 (AUMID 或进程名)
-quick_settings_tile_order = ["wlan", "bluetooth", "hotspot", "airplane", "night_light", "keep_awake", "project", "cast", "energy_saver", "rotation_lock"]
+quick_settings_tile_order = ["wlan", "bluetooth", "hotspot", "airplane", "night_light", "keep_awake", "project", "cast", "energy_saver", "rotation_lock", "accessibility"]
 
 [file_manager]
 default_start_page = "this_pc"                  # Win+E 默认起始页: "this_pc" | "desktop" | "custom_path"
@@ -787,10 +787,11 @@ void NormalizeLauncherPluginConfig(LauncherPluginConfig& launcher_cfg) {
             (cfg.flyouts.notification_dnd_schedule_start_hour + 9u) % 24u;
     }
     {
-        static constexpr std::array<std::string_view, 10> kDefaultTileOrder = {
+        static constexpr std::array<std::string_view, 11> kDefaultTileOrder = {
             "wlan", "bluetooth",
             "hotspot", "airplane", "night_light", "keep_awake",
             "project", "cast", "energy_saver", "rotation_lock",
+            "accessibility",
         };
         std::vector<std::string> normalized;
         normalized.reserve(kDefaultTileOrder.size());

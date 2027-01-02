@@ -2482,7 +2482,8 @@ CursorType BluetoothSubView::GetCursorAt(PointF local_pos_dip) const noexcept {
         }
         return CursorType::Arrow;
     }
-    if (CanToggleRadioSwitch() && GetToggleSwitchRectLocal().Contains(local_pos_dip)) {
+    if (CanToggleRadioSwitch() &&
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(local_pos_dip)) {
         return CursorType::Hand;
     }
     const bool busy = IsDeviceInteractionBusy();
@@ -2550,7 +2551,8 @@ void BluetoothSubView::RefreshHoverState(PointF local_pt) {
         return;
     }
 
-    const bool sw_hov = CanToggleRadioSwitch() && GetToggleSwitchRectLocal().Contains(local_pt);
+    const bool sw_hov = CanToggleRadioSwitch() &&
+        qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(local_pt);
     const bool busy = IsDeviceInteractionBusy();
     const auto raw_act_hit = scrollbar_.hovered ? std::nullopt : HitTestInlineActionButton(local_pt);
     const std::optional<InlineActionHit> act_hov = (!busy && raw_act_hit.has_value())
@@ -2687,7 +2689,7 @@ void BluetoothSubView::OnMouseDown(MouseEvent& event) {
         return;
     }
 
-    if (GetToggleSwitchRectLocal().Contains(event.local_pos_dip)) {
+    if (qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip)) {
         confirming_unpair_id_.clear();
         if (CanToggleRadioSwitch()) {
             switch_pressed_ = true;
@@ -2803,7 +2805,7 @@ void BluetoothSubView::OnMouseUp(MouseEvent& event) {
         switch_pressed_ = false;
         ReleaseMouseCapture();
         if (CanToggleRadioSwitch() &&
-            GetToggleSwitchRectLocal().Contains(event.local_pos_dip) &&
+            qs_style::ExpandToggleHitRect(GetToggleSwitchRectLocal()).Contains(event.local_pos_dip) &&
             ctx_.bluetoothService != nullptr) {
             ctx_.bluetoothService->ToggleEnabledAsync();
         }

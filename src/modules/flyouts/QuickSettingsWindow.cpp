@@ -105,7 +105,7 @@ constexpr float kWin11FooterTrayHeightDip = 48.0f;
 
 constexpr float kEffectiveMainCardHeightDip = QuickSettingsWindow::kMainCardHeightDip;
 
-constexpr std::array<QuickSettingsSubView, 9> kAllQuickSettingsViews = {
+constexpr std::array<QuickSettingsSubView, 10> kAllQuickSettingsViews = {
     QuickSettingsSubView::Main,
     QuickSettingsSubView::Wifi,
     QuickSettingsSubView::Bluetooth,
@@ -115,6 +115,7 @@ constexpr std::array<QuickSettingsSubView, 9> kAllQuickSettingsViews = {
     QuickSettingsSubView::Cast,
     QuickSettingsSubView::NightLight,
     QuickSettingsSubView::KeepAwake,
+    QuickSettingsSubView::Accessibility,
 };
 
 // Auto-rotation Win32 definitions (user32.dll / win32u.dll)
@@ -1934,6 +1935,14 @@ private:
                 info.label = TrZhEnC(L"旋转锁定", L"Rotation");
                 break;
             }
+            case SmallTileId::Accessibility: {
+                info.glyph = FluentIconGlyph::Accessibility;
+                info.is_active = false;
+                info.has_subview = true;
+                info.split_toggle_and_subview = false;
+                info.label = TrZhEnC(L"辅助功能", L"Accessibility");
+                break;
+            }
         }
         return info;
     }
@@ -2103,6 +2112,9 @@ private:
                             owner_->ToggleRotationLock();
                         }
                         break;
+                    case SmallTileId::Accessibility:
+                        owner_->SwitchToSubView(QuickSettingsSubView::Accessibility, true);
+                        break;
                 }
                 break;
             }
@@ -2168,6 +2180,9 @@ private:
                     case SmallTileId::EnergySaver:
                         ProcessLauncher::OpenUriAsync(L"ms-settings:batterysaver");
                         owner_->HideFlyout(true);
+                        break;
+                    case SmallTileId::Accessibility:
+                        owner_->SwitchToSubView(QuickSettingsSubView::Accessibility, true);
                         break;
                     default:
                         break;
@@ -2369,6 +2384,9 @@ public:
         }
         if (owner_->keep_awake_subview_) {
             owner_->keep_awake_subview_->Arrange(main_card_rect);
+        }
+        if (owner_->accessibility_subview_) {
+            owner_->accessibility_subview_->Arrange(main_card_rect);
         }
     }
 
@@ -2749,6 +2767,7 @@ void QuickSettingsWindow::Shutdown() noexcept {
     cast_subview_.reset();
     night_light_subview_.reset();
     keep_awake_subview_.reset();
+    accessibility_subview_.reset();
     bento_board_.reset();
     brightness_slider_.reset();
     volume_slider_.reset();
@@ -2988,6 +3007,13 @@ void QuickSettingsWindow::BuildWidgetTree() {
         SwitchToSubView(QuickSettingsSubView::Main, true);
     });
 
+    accessibility_subview_ = std::make_shared<AccessibilitySubView>();
+    accessibility_subview_->Initialize(ctx_);
+    accessibility_subview_->SetVisible(false);
+    accessibility_subview_->SetOnBackRequested([this]() {
+        SwitchToSubView(QuickSettingsSubView::Main, true);
+    });
+
     root_widget_->AddChild(main_controls_container_);
     root_widget_->AddChild(wifi_subview_);
     root_widget_->AddChild(bluetooth_subview_);
@@ -2997,6 +3023,7 @@ void QuickSettingsWindow::BuildWidgetTree() {
     root_widget_->AddChild(cast_subview_);
     root_widget_->AddChild(night_light_subview_);
     root_widget_->AddChild(keep_awake_subview_);
+    root_widget_->AddChild(accessibility_subview_);
 
     ApplyLayoutStyleToControls();
     root_widget_->Arrange(RectF::FromXYWH(0.0f, 0.0f, GetEffectiveFlyoutWidthDip(), kMainCardHeightDip));
@@ -3022,6 +3049,8 @@ Widget* QuickSettingsWindow::GetSubViewWidget(QuickSettingsSubView view) const n
             return night_light_subview_.get();
         case QuickSettingsSubView::KeepAwake:
             return keep_awake_subview_.get();
+        case QuickSettingsSubView::Accessibility:
+            return accessibility_subview_.get();
     }
     return main_controls_container_.get();
 }
@@ -3071,6 +3100,11 @@ void QuickSettingsWindow::NotifySubViewShown(QuickSettingsSubView view) {
                 keep_awake_subview_->OnSubViewShown();
             }
             break;
+        case QuickSettingsSubView::Accessibility:
+            if (accessibility_subview_) {
+                accessibility_subview_->OnSubViewShown();
+            }
+            break;
         case QuickSettingsSubView::Main:
             current_projection_mode_ = ProjectionSubView::QuerySystemTopologyMode();
             UpdateTileLabelsAndStates(false);
@@ -3111,6 +3145,11 @@ void QuickSettingsWindow::NotifySubViewHidden(QuickSettingsSubView view) {
         case QuickSettingsSubView::KeepAwake:
             if (keep_awake_subview_) {
                 keep_awake_subview_->OnSubViewHidden();
+            }
+            break;
+        case QuickSettingsSubView::Accessibility:
+            if (accessibility_subview_) {
+                accessibility_subview_->OnSubViewHidden();
             }
             break;
         case QuickSettingsSubView::Projection:
@@ -3324,6 +3363,9 @@ void QuickSettingsWindow::HideFlyout(bool notify_bus, bool hide_without_activate
     }
     if (night_light_subview_) {
         night_light_subview_->OnSubViewHidden();
+    }
+    if (accessibility_subview_) {
+        accessibility_subview_->OnSubViewHidden();
     }
     if (bento_board_) {
         bento_board_->ResetInteractionState(true);
@@ -3752,6 +3794,7 @@ void QuickSettingsWindow::RefreshPowerAndRotationStates() {
     battery_saver_active_ = os::PowerAndSession::IsCustomPowerSaverActive();
 
     QueryAutoRotationStatus(rotation_hw_supported_, rotation_can_toggle_, rotation_locked_);
+    accessibility_any_available_ = os::HasAnyQuickAccessibilityFeature();
 
     current_projection_mode_ = ProjectionSubView::QuerySystemTopologyMode();
     if (projection_subview_) {
@@ -4116,6 +4159,13 @@ void QuickSettingsWindow::RefreshThemeAndMaterial() {
     if (keep_awake_subview_) {
         keep_awake_subview_->OnKeepAwakeStateChanged(keep_awake_snapshot_);
     }
+    if (accessibility_subview_) {
+        if (active_subview_ == QuickSettingsSubView::Accessibility) {
+            accessibility_subview_->RefreshStateNow();
+        } else {
+            accessibility_subview_->Invalidate();
+        }
+    }
     if (root_widget_) {
         root_widget_->Invalidate();
     }
@@ -4260,7 +4310,7 @@ FluentIconGlyph QuickSettingsWindow::SelectVolumeGlyph(
 }
 
 void QuickSettingsWindow::LoadSmallTileOrderFromConfig() {
-    static constexpr std::array<std::pair<std::string_view, SmallTileId>, 10> kNameMap = {{
+    static constexpr std::array<std::pair<std::string_view, SmallTileId>, 11> kNameMap = {{
         {"wlan", SmallTileId::Wlan},
         {"bluetooth", SmallTileId::Bluetooth},
         {"hotspot", SmallTileId::Hotspot},
@@ -4271,6 +4321,7 @@ void QuickSettingsWindow::LoadSmallTileOrderFromConfig() {
         {"cast", SmallTileId::Cast},
         {"energy_saver", SmallTileId::EnergySaver},
         {"rotation_lock", SmallTileId::RotationLock},
+        {"accessibility", SmallTileId::Accessibility},
     }};
     std::vector<SmallTileId> order;
     order.reserve(kNameMap.size());
@@ -4381,6 +4432,7 @@ void QuickSettingsWindow::PersistSmallTileOrder() {
             case SmallTileId::Cast:         return "cast";
             case SmallTileId::EnergySaver:  return "energy_saver";
             case SmallTileId::RotationLock: return "rotation_lock";
+            case SmallTileId::Accessibility: return "accessibility";
         }
         return "wlan";
     };
@@ -4412,6 +4464,7 @@ QuickSettingsWindow::MainLayoutMetrics QuickSettingsWindow::ComputeMainLayoutMet
             case SmallTileId::Cast:         return cast_snapshot_.is_supported;
             case SmallTileId::EnergySaver:  return true;
             case SmallTileId::RotationLock: return rotation_hw_supported_;
+            case SmallTileId::Accessibility: return accessibility_any_available_;
         }
         return false;
     };

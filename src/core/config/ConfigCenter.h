@@ -115,6 +115,7 @@ struct FlyoutsConfig {
         "cast",
         "energy_saver",
         "rotation_lock",
+        "accessibility",
     };
 
     [[nodiscard]] QuickSettingsLayoutStyle GetQuickSettingsStyleEnum() const noexcept {
