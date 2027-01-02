@@ -256,6 +256,7 @@ void BrushAndFontCache::Shutdown() noexcept {
     }
     custom_formats_.clear();
     previous_formats_.clear();
+    retired_formats_.clear();
     text_layout_lru_.clear();
     text_layout_cache_.clear();
     single_line_width_lru_.clear();
@@ -353,6 +354,30 @@ void BrushAndFontCache::ComputeRoleColors(
     out_colors[static_cast<size_t>(ThemeBrushRole::Black)] = ColorRgba{0.0f, 0.0f, 0.0f, 1.0f};
 }
 
+void BrushAndFontCache::RetireAllCachedTextFormatsLocked() {
+    previous_semantic_formats_ = semantic_formats_;
+    retired_formats_.clear();
+    retired_formats_.reserve(custom_formats_.size() + previous_formats_.size());
+    for (auto& [key, fmt] : custom_formats_) {
+        (void)key;
+        if (fmt) {
+            retired_formats_.push_back(std::move(fmt));
+        }
+    }
+    custom_formats_.clear();
+    for (auto& [key, fmt] : previous_formats_) {
+        (void)key;
+        if (fmt) {
+            retired_formats_.push_back(std::move(fmt));
+        }
+    }
+    previous_formats_.clear();
+    text_layout_lru_.clear();
+    text_layout_cache_.clear();
+    single_line_width_lru_.clear();
+    single_line_width_cache_.clear();
+}
+
 void BrushAndFontCache::UpdateFromTheme(const ResolvedTheme& theme) {
     std::unique_lock lock(cache_mutex_);
 
@@ -382,17 +407,7 @@ void BrushAndFontCache::UpdateFromTheme(const ResolvedTheme& theme) {
     launcher_search_gradient_accent_key_ = 0;
 
     if (typography_changed) {
-        previous_semantic_formats_ = semantic_formats_;
-        if (!custom_formats_.empty()) {
-            previous_formats_ = std::move(custom_formats_);
-            custom_formats_.clear();
-        } else {
-            previous_formats_.clear();
-        }
-        text_layout_lru_.clear();
-        text_layout_cache_.clear();
-        single_line_width_lru_.clear();
-        single_line_width_cache_.clear();
+        RetireAllCachedTextFormatsLocked();
         (void)RebuildSemanticTextFormats(active_theme_);
         typography_generation_.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -402,18 +417,12 @@ void BrushAndFontCache::RefreshForLanguageChange() {
     if (!initialized_.load(std::memory_order_acquire)) {
         return;
     }
+    const Language current_lang = I18n::GetLanguage();
     std::unique_lock lock(cache_mutex_);
-    previous_semantic_formats_ = semantic_formats_;
-    if (!custom_formats_.empty()) {
-        previous_formats_ = std::move(custom_formats_);
-        custom_formats_.clear();
-    } else {
-        previous_formats_.clear();
+    if (active_language_ == current_lang) {
+        return;
     }
-    text_layout_lru_.clear();
-    text_layout_cache_.clear();
-    single_line_width_lru_.clear();
-    single_line_width_cache_.clear();
+    RetireAllCachedTextFormatsLocked();
     (void)RebuildSemanticTextFormats(active_theme_);
     typography_generation_.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -605,6 +614,7 @@ bool BrushAndFontCache::RebuildSemanticTextFormats(const ResolvedTheme& theme) {
     }
 
     IDWriteFactory* dwrite = render_engine_->GetDWriteFactoryBase();
+    active_language_ = I18n::GetLanguage();
     resolved_primary_font_family_ = ResolveInstalledPrimaryFontFamily(theme.font_family);
     resolved_icon_font_family_ = ResolveInstalledIconFontFamily(theme.icon_font_family);
     cjk_font_fallback_ = BuildCjkFontFallback(theme.cjk_fallback_font);
@@ -901,8 +911,10 @@ IDWriteTextFormat* BrushAndFontCache::GetOrCreateTextFormat(
     std::wstring effective_family(font_family);
     ComPtr<IDWriteFontFallback> cjk_fb;
     bool use_cjk_fallback = true;
+    uint64_t start_generation = 0;
     {
         std::shared_lock lock(cache_mutex_);
+        start_generation = typography_generation_.load(std::memory_order_acquire);
         if (effective_family.empty()) {
             effective_family = resolved_primary_font_family_;
         }
@@ -976,6 +988,10 @@ IDWriteTextFormat* BrushAndFontCache::GetOrCreateTextFormat(
     }
 
     std::unique_lock lock(cache_mutex_);
+    if (typography_generation_.load(std::memory_order_acquire) != start_generation) {
+        retired_formats_.push_back(std::move(format));
+        return retired_formats_.back().Get();
+    }
     if (IDWriteTextFormat* existing = promote_or_find_locked()) {
         return existing;
     }
@@ -1373,6 +1389,7 @@ void BrushAndFontCache::TrimTransientCaches() noexcept {
     std::unordered_map<uint32_t, ComPtr<ID2D1SolidColorBrush>> old_prev_brushes;
     std::array<ComPtr<IDWriteTextFormat>, static_cast<size_t>(TextFormatRole::Count)> old_prev_semantic_formats{};
     std::unordered_map<uint64_t, ComPtr<IDWriteTextFormat>> old_prev_formats;
+    std::vector<ComPtr<IDWriteTextFormat>> old_retired_formats;
     std::vector<CornerDiskCacheEntry> old_corner_disks;
     {
         std::unique_lock lock(cache_mutex_);
@@ -1384,6 +1401,7 @@ void BrushAndFontCache::TrimTransientCaches() noexcept {
         old_prev_brushes.swap(previous_solid_brushes_);
         old_prev_semantic_formats.swap(previous_semantic_formats_);
         old_prev_formats.swap(previous_formats_);
+        old_retired_formats.swap(retired_formats_);
         old_corner_disks.swap(corner_disk_cache_);
     }
 }

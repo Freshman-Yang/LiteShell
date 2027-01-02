@@ -1800,12 +1800,9 @@ void ShellHostApp::SyncLockScreenForCurrentOrientation(bool force_query_current)
 
 void ShellHostApp::OnConfigReloaded(ConfigReloadDomain domain_mask) {
     if (HasReloadDomain(domain_mask, ConfigReloadDomain::Config)) {
-        const Language prev_lang = I18n::GetLanguage();
         const auto app_cfg = config_center_.GetConfig();
         I18n::SetLanguageByCode(app_cfg.general.language);
-        if (I18n::GetLanguage() != prev_lang) {
-            brush_font_cache_.RefreshForLanguageChange();
-        }
+        brush_font_cache_.RefreshForLanguageChange();
 
         const LogLevel prev_level = Logger::Instance().GetLevel();
         const LogLevel next_level = ParseLogLevel(app_cfg.general.log_level);

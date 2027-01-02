@@ -549,6 +549,7 @@ public:
 
 private:
     void ComputeRoleColors(const ResolvedTheme& theme, std::array<ColorRgba, static_cast<size_t>(ThemeBrushRole::Count)>& out_colors) const noexcept;
+    void RetireAllCachedTextFormatsLocked();
     bool RebuildSemanticTextFormats(const ResolvedTheme& theme);
     [[nodiscard]] std::wstring ResolveInstalledPrimaryFontFamily(std::wstring_view preferred_family) const;
     [[nodiscard]] std::wstring ResolveInstalledIconFontFamily(std::wstring_view preferred_family) const;
@@ -563,6 +564,7 @@ private:
 
     mutable std::shared_mutex cache_mutex_;
     ResolvedTheme active_theme_;
+    Language active_language_{Language::ZhCN};
     std::wstring resolved_primary_font_family_{L"Segoe UI Variable Text"};
     std::wstring resolved_icon_font_family_{L"Segoe Fluent Icons"};
     Microsoft::WRL::ComPtr<IDWriteFontFallback> cjk_font_fallback_;
@@ -576,6 +578,7 @@ private:
     std::array<Microsoft::WRL::ComPtr<IDWriteTextFormat>, static_cast<size_t>(TextFormatRole::Count)> previous_semantic_formats_{};
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>> custom_formats_;
     std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>> previous_formats_;
+    std::vector<Microsoft::WRL::ComPtr<IDWriteTextFormat>> retired_formats_;
 
     inline static constexpr size_t kMaxCachedTextLayouts = 512;
     struct CachedTextLayoutEntry {
