@@ -8,6 +8,7 @@
 #include "modules/file_manager/DirectoryEnumerator.h"
 #include <array>
 #include <optional>
+#include <shared_mutex>
 #include <stop_token>
 
 namespace liteshell::modules::file_manager {
@@ -225,6 +226,10 @@ public:
     // and clears the active search state.
     void CancelSearch() noexcept;
 
+    // Drops any completed Track 2 recursive result cache so the next query re-scans disk
+    // (used on explicit F5 Refresh in This PC search and on WM_DEVICECHANGE volume changes).
+    void InvalidateCompletedTrack2Cache() noexcept;
+
     [[nodiscard]] bool IsSearchActive() const noexcept {
         return search_active_.load(std::memory_order_acquire);
     }
@@ -304,6 +309,8 @@ private:
     struct BfsSubfolderTask {
         std::wstring folder_path;
         uint16_t depth = 1;
+        uint8_t volume_index = 0;
+        bool is_hot_seed = false;
     };
 
     struct RecursiveMatchedItem {
@@ -339,11 +346,44 @@ private:
         SearchHitResult hit{};
     };
 
+    struct CompletedTrack2Cache {
+        uint64_t base_generation_id = 0;
+        std::wstring base_folder_path;
+        std::wstring lowercase_query;
+        std::shared_ptr<const SearchQuerySpec> query_spec;
+        bool show_hidden = false;
+        bool show_super_hidden = false;
+        bool show_extensions = true;
+        std::shared_ptr<const std::vector<RecursiveMatchedItem>> items;
+    };
+
     struct AsyncSearchLifetime {
         std::atomic<bool> alive{true};
         std::atomic<uint64_t> search_generation{0};
         // Bit 0: has_override, Bit 1: ascending, Bits 8..15: static_cast<uint8_t>(ShellSortField)
         std::atomic<uint32_t> packed_sort_override{0};
+        mutable std::shared_mutex callback_mutex;
+        core::EventBus* event_bus = nullptr;
+
+        void AttachEventBus(core::EventBus* bus) noexcept {
+            std::unique_lock lock(callback_mutex);
+            event_bus = bus;
+        }
+
+        void DetachAndInvalidate() noexcept {
+            std::unique_lock lock(callback_mutex);
+            alive.store(false, std::memory_order_release);
+            event_bus = nullptr;
+        }
+
+        bool PostToMainThread(std::function<void()> fn) const {
+            std::shared_lock lock(callback_mutex);
+            if (!alive.load(std::memory_order_acquire) || event_bus == nullptr) {
+                return false;
+            }
+            event_bus->PostCallbackToMainThread(std::move(fn));
+            return true;
+        }
 
         void SetSortOverride(
             std::optional<std::pair<shell_view::ShellSortField, bool>> ov) noexcept {
@@ -367,6 +407,24 @@ private:
                 (packed & 2u) != 0u);
         }
     };
+
+    [[nodiscard]] static SearchHitResult EvaluateRecursiveMatchedItem(
+        const RecursiveMatchedItem& item,
+        const SearchQuerySpec& spec,
+        std::wstring_view root_folder_path) noexcept;
+
+    [[nodiscard]] static std::vector<RecursiveMatchedItem> FilterCompletedRecursiveItems(
+        const std::vector<RecursiveMatchedItem>& cached_items,
+        const SearchQuerySpec& spec,
+        std::wstring_view root_folder_path);
+
+    [[nodiscard]] std::shared_ptr<const std::vector<RecursiveMatchedItem>>
+    TryMatchCompletedTrack2CacheLocked(
+        const std::shared_ptr<const DirectorySnapshot>& base_snap,
+        const SearchQuerySpec& new_spec,
+        bool show_hidden,
+        bool show_super_hidden,
+        bool show_extensions) const noexcept;
 
     [[nodiscard]] static std::shared_ptr<DirectorySnapshot> BuildSnapshotFromTrack1AndRecursive(
         const std::shared_ptr<const DirectorySnapshot>& base_snap,
@@ -397,6 +455,7 @@ private:
 
     // Track 1 Incremental Narrowing & Backspace Rollback Stack
     std::vector<NarrowingStep> narrowing_stack_;
+    std::optional<CompletedTrack2Cache> completed_track2_cache_;
     std::wstring active_query_;
     std::shared_ptr<const SearchQuerySpec> active_query_spec_;
     std::optional<std::pair<shell_view::ShellSortField, bool>> sort_override_;

@@ -2785,6 +2785,12 @@ private:
                     }
                 }
             }
+            if ((wparam == 0x8000 /* DBT_DEVICEARRIVAL */ ||
+                 wparam == 0x8004 /* DBT_DEVICEREMOVECOMPLETE */ ||
+                 wparam == 0x0007 /* DBT_DEVNODES_CHANGED */) &&
+                raw_bundle->search_engine) {
+                raw_bundle->search_engine->InvalidateCompletedTrack2Cache();
+            }
             if (raw_bundle->this_pc_view) {
                 raw_bundle->this_pc_view->OnDeviceChange(wparam, lparam);
             }
@@ -3039,6 +3045,12 @@ private:
                     raw_bundle->preview_pane->UpdatePreviewTarget(selected_path, pane_open);
                 }
             });
+
+        bundle->window->SetOnSearchCacheInvalidate([raw_bundle]() {
+            if (raw_bundle->search_engine) {
+                raw_bundle->search_engine->InvalidateCompletedTrack2Cache();
+            }
+        });
 
         bundle->window->SetOnSearchQueryDispatched(
             [raw_bundle](

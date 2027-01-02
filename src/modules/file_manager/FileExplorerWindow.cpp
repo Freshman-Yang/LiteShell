@@ -1604,10 +1604,17 @@ void FileExplorerWindow::BuildUiTree() {
         }
         SyncCommandBarState();
         if (IsValid() && !IsRecycleBinVirtualPath(active->current_path)) {
+            const bool is_broad_scope =
+                IsThisPcVirtualPath(active->current_path) ||
+                (active->current_path.size() <= 3 &&
+                 os::DriveStorageUtils::TryExtractDriveLetter(active->current_path) != 0);
+            const UINT debounce_ms = is_broad_scope
+                ? kSearchTrack2BroadScopeDebounceMs
+                : kSearchTrack2DebounceMs;
             if (::SetTimer(
                     GetHwnd(),
                     kSearchTrack2DebounceTimerId,
-                    kSearchTrack2DebounceMs,
+                    debounce_ms,
                     nullptr) != 0) {
                 search_track2_debounce_armed_ = true;
             }
@@ -3171,6 +3178,9 @@ void FileExplorerWindow::RefreshActiveView() {
         HasNonWhitespace(active_tab->search_query) &&
         IsThisPcVirtualPath(active_tab->current_path) &&
         on_search_dispatched_) {
+        if (on_search_cache_invalidate_) {
+            on_search_cache_invalidate_();
+        }
         on_search_dispatched_(active_tab->current_path, active_tab->search_query, true, true);
         return;
     }

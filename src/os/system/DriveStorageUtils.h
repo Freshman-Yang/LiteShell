@@ -55,10 +55,17 @@ enum class DriveBitLockerStatus : uint8_t {
     Locked = 4,     // BitLocker Locked (requires unlock)
 };
 
+enum class DriveSeekPenalty : uint8_t {
+    Unknown = 0,
+    NoSeekPenalty = 1,      // NVMe / SATA SSD / RAM disk (high random I/O concurrency)
+    IncursSeekPenalty = 2,  // Mechanical HDD / Optical (keep concurrency low to avoid thrashing)
+};
+
 struct StorageDriveInfo {
     wchar_t drive_letter = 0;
     UINT drive_type = DRIVE_UNKNOWN;
     DriveMediaKind media_kind = DriveMediaKind::FixedLocal;
+    DriveSeekPenalty seek_penalty = DriveSeekPenalty::Unknown;
     uint32_t bus_type = 0; // STORAGE_BUS_TYPE
     DWORD device_number = MAXDWORD;
     bool is_removable_media = false;
@@ -137,7 +144,8 @@ public:
         DriveMediaKind media_kind,
         bool is_virtual_disk,
         bool is_ejectable,
-        bool is_read_only_volume) noexcept;
+        bool is_read_only_volume,
+        DriveSeekPenalty seek_penalty = DriveSeekPenalty::Unknown) noexcept;
 
     // Invalidates one drive slot ('A'-'Z') or all slots when drive_letter == 0.
     static void InvalidateCachedDriveInfo(wchar_t drive_letter = 0) noexcept;
@@ -148,6 +156,7 @@ public:
     [[nodiscard]] static bool IsDriveVirtualFileSystemCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static bool IsDriveFormattableCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static DriveMediaKind GetDriveMediaKindCached(wchar_t drive_letter) noexcept;
+    [[nodiscard]] static DriveSeekPenalty GetDriveSeekPenaltyCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static bool IsDriveReadOnlyCached(wchar_t drive_letter) noexcept;
     [[nodiscard]] static bool IsPathOnReadOnlyVolume(std::wstring_view path) noexcept;
 

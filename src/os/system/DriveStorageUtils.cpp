@@ -28,8 +28,10 @@ namespace {
 
 struct DriveCacheSlot {
     bool populated = false;
+    bool seek_penalty_queried = false;
     UINT drive_type = DRIVE_UNKNOWN;
     DriveMediaKind media_kind = DriveMediaKind::FixedLocal;
+    DriveSeekPenalty seek_penalty = DriveSeekPenalty::Unknown;
     bool is_virtual_disk = false;
     bool is_ejectable = false;
     bool is_read_only_volume = false;
@@ -1243,6 +1245,7 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
     }
     if (info.drive_type == DRIVE_RAMDISK) {
         info.media_kind = DriveMediaKind::RamDisk;
+        info.seek_penalty = DriveSeekPenalty::NoSeekPenalty;
         return info;
     }
 
@@ -1311,6 +1314,32 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
             }
             if (desc->RemovableMedia || IsRemovableExternalBusType(info.bus_type)) {
                 is_usb_or_removable_bus = true;
+            }
+            if (desc->BusType == BusTypeNvme) {
+                info.seek_penalty = DriveSeekPenalty::NoSeekPenalty;
+            }
+        }
+
+        if (info.seek_penalty == DriveSeekPenalty::Unknown &&
+            (info.drive_type == DRIVE_FIXED || info.drive_type == DRIVE_REMOVABLE)) {
+            STORAGE_PROPERTY_QUERY seek_query{};
+            seek_query.PropertyId = StorageDeviceSeekPenaltyProperty;
+            seek_query.QueryType = PropertyStandardQuery;
+            DEVICE_SEEK_PENALTY_DESCRIPTOR seek_desc{};
+            DWORD seek_bytes = 0;
+            if (::DeviceIoControl(
+                    hvol,
+                    IOCTL_STORAGE_QUERY_PROPERTY,
+                    &seek_query,
+                    sizeof(seek_query),
+                    &seek_desc,
+                    sizeof(seek_desc),
+                    &seek_bytes,
+                    nullptr) &&
+                seek_bytes >= sizeof(DEVICE_SEEK_PENALTY_DESCRIPTOR)) {
+                info.seek_penalty = seek_desc.IncursSeekPenalty
+                    ? DriveSeekPenalty::IncursSeekPenalty
+                    : DriveSeekPenalty::NoSeekPenalty;
             }
         }
 
@@ -1416,6 +1445,7 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
         info.media_kind = info.is_virtual_disk
             ? DriveMediaKind::OpticalVirtual
             : DriveMediaKind::OpticalPhysical;
+        info.seek_penalty = DriveSeekPenalty::IncursSeekPenalty;
         info.is_ejectable = true;
         info.is_read_only_volume = true;
     } else if (is_virtual_fs) {
@@ -1511,7 +1541,8 @@ StorageDriveInfo DriveStorageUtils::QueryStorageDriveInfo(
         info.media_kind,
         info.is_virtual_disk,
         info.is_ejectable,
-        info.is_read_only_volume);
+        info.is_read_only_volume,
+        info.seek_penalty);
 
     return info;
 }
@@ -1643,7 +1674,8 @@ void DriveStorageUtils::UpdateCachedDriveInfo(
     DriveMediaKind media_kind,
     bool is_virtual_disk,
     bool is_ejectable,
-    bool is_read_only_volume) noexcept {
+    bool is_read_only_volume,
+    DriveSeekPenalty seek_penalty) noexcept {
     const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
     if (upper < L'A' || upper > L'Z') {
         return;
@@ -1654,6 +1686,10 @@ void DriveStorageUtils::UpdateCachedDriveInfo(
     slot.populated = true;
     slot.drive_type = drive_type;
     slot.media_kind = media_kind;
+    if (seek_penalty != DriveSeekPenalty::Unknown) {
+        slot.seek_penalty = seek_penalty;
+        slot.seek_penalty_queried = true;
+    }
     slot.is_virtual_disk = is_virtual_disk;
     slot.is_ejectable = is_ejectable;
     slot.is_read_only_volume = is_read_only_volume;
@@ -1777,6 +1813,39 @@ DriveMediaKind DriveStorageUtils::GetDriveMediaKindCached(wchar_t drive_letter) 
     if (dtype == DRIVE_UNKNOWN || dtype == DRIVE_NO_ROOT_DIR) return DriveMediaKind::FixedLocal;
     if (dtype == DRIVE_FIXED && IsSystemDriveLetter(upper)) return DriveMediaKind::FixedLocal;
     return QueryStorageDriveInfo(upper, nullptr, false).media_kind;
+}
+
+DriveSeekPenalty DriveStorageUtils::GetDriveSeekPenaltyCached(wchar_t drive_letter) noexcept {
+    const wchar_t upper = static_cast<wchar_t>(std::towupper(drive_letter));
+    if (upper < L'A' || upper > L'Z') {
+        return DriveSeekPenalty::Unknown;
+    }
+    {
+        auto& cache = GetDriveCache();
+        std::shared_lock lock(cache.mutex);
+        const auto& slot = cache.slots[static_cast<size_t>(upper - L'A')];
+        if (slot.seek_penalty_queried) {
+            return slot.seek_penalty;
+        }
+    }
+    const wchar_t root[4]{upper, L':', L'\\', L'\0'};
+    const UINT dtype = ::GetDriveTypeW(root);
+    DriveSeekPenalty resolved = DriveSeekPenalty::Unknown;
+    if (dtype == DRIVE_RAMDISK) {
+        resolved = DriveSeekPenalty::NoSeekPenalty;
+    } else if (dtype == DRIVE_CDROM) {
+        resolved = DriveSeekPenalty::IncursSeekPenalty;
+    } else if (dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE) {
+        resolved = QueryStorageDriveInfo(upper, nullptr, false).seek_penalty;
+    }
+    {
+        auto& cache = GetDriveCache();
+        std::unique_lock lock(cache.mutex);
+        auto& slot = cache.slots[static_cast<size_t>(upper - L'A')];
+        slot.seek_penalty = resolved;
+        slot.seek_penalty_queried = true;
+    }
+    return resolved;
 }
 
 bool DriveStorageUtils::IsDriveReadOnlyCached(wchar_t drive_letter) noexcept {

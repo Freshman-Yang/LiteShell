@@ -8,7 +8,10 @@
 #include <bit>
 #include <cwctype>
 #include <intrin.h>
+#include <shlobj.h>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #elif defined(_M_ARM64) || defined(__aarch64__)
@@ -129,12 +132,117 @@ namespace {
            EqualsAsciiCaseInsensitive(name, L"Program Files (x86)") ||
            EqualsAsciiCaseInsensitive(name, L"ProgramData") ||
            EqualsAsciiCaseInsensitive(name, L"MSOCache") ||
-           EqualsAsciiCaseInsensitive(name, L"PerfLogs");
+           EqualsAsciiCaseInsensitive(name, L"PerfLogs") ||
+           EqualsAsciiCaseInsensitive(name, L"Recovery") ||
+           EqualsAsciiCaseInsensitive(name, L"$WinREAgent") ||
+           EqualsAsciiCaseInsensitive(name, L"Windows.old");
 }
 
-[[nodiscard]] std::vector<std::wstring> CollectThisPcSearchDriveRoots() {
-    std::vector<std::wstring> data_drives;
-    std::vector<std::wstring> system_drives;
+[[nodiscard]] bool IsDeferredRootJunkDirName(std::wstring_view name) noexcept {
+    return EqualsAsciiCaseInsensitive(name, L"$Recycle.Bin") ||
+           EqualsAsciiCaseInsensitive(name, L"System Volume Information") ||
+           EqualsAsciiCaseInsensitive(name, L"Config.Msi") ||
+           EqualsAsciiCaseInsensitive(name, L"found.000");
+}
+
+[[nodiscard]] bool IsDeferredNoiseSubtreeDirName(std::wstring_view name) noexcept {
+    return EqualsAsciiCaseInsensitive(name, L"AppData") ||
+           EqualsAsciiCaseInsensitive(name, L"node_modules") ||
+           EqualsAsciiCaseInsensitive(name, L".git") ||
+           EqualsAsciiCaseInsensitive(name, L".hg") ||
+           EqualsAsciiCaseInsensitive(name, L".svn") ||
+           EqualsAsciiCaseInsensitive(name, L"__pycache__") ||
+           EqualsAsciiCaseInsensitive(name, L".cache") ||
+           EqualsAsciiCaseInsensitive(name, L"$Recycle.Bin") ||
+           EqualsAsciiCaseInsensitive(name, L"System Volume Information");
+}
+
+[[nodiscard]] std::wstring NormalizePathForDedupKey(std::wstring_view path) {
+    while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/')) {
+        path.remove_suffix(1);
+    }
+    std::wstring out;
+    out.reserve(path.size());
+    for (wchar_t ch : path) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+        out.push_back(FoldUnicodeLower(ch));
+    }
+    return out;
+}
+
+[[nodiscard]] uint16_t CountPathBackslashes(std::wstring_view path) noexcept {
+    uint16_t count = 0;
+    for (wchar_t ch : path) {
+        if (ch == L'\\' || ch == L'/') {
+            ++count;
+        }
+    }
+    return count;
+}
+
+struct ScopedComMta {
+    bool initialized = false;
+    ScopedComMta() noexcept {
+        const HRESULT hr = ::CoInitializeEx(
+            nullptr,
+            COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
+        initialized = SUCCEEDED(hr);
+    }
+    ~ScopedComMta() noexcept {
+        if (initialized) {
+            ::CoUninitialize();
+        }
+    }
+    ScopedComMta(const ScopedComMta&) = delete;
+    ScopedComMta& operator=(const ScopedComMta&) = delete;
+};
+
+constexpr uint32_t kMaxGlobalLiveBfsWorkers = 16u;
+std::atomic<uint32_t> g_live_bfs_workers{0};
+
+[[nodiscard]] bool TryAcquireLiveBfsWorkerSlot(bool allow_over_cap) noexcept {
+    if (allow_over_cap) {
+        g_live_bfs_workers.fetch_add(1u, std::memory_order_acq_rel);
+        return true;
+    }
+    uint32_t cur = g_live_bfs_workers.load(std::memory_order_acquire);
+    while (cur < kMaxGlobalLiveBfsWorkers) {
+        if (g_live_bfs_workers.compare_exchange_weak(
+                cur,
+                cur + 1u,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ScopedLiveBfsWorkerSlot {
+    bool active = true;
+    ScopedLiveBfsWorkerSlot() = default;
+    ~ScopedLiveBfsWorkerSlot() noexcept {
+        if (active) {
+            g_live_bfs_workers.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+    ScopedLiveBfsWorkerSlot(const ScopedLiveBfsWorkerSlot&) = delete;
+    ScopedLiveBfsWorkerSlot& operator=(const ScopedLiveBfsWorkerSlot&) = delete;
+};
+
+struct ThisPcDriveSeed {
+    std::wstring root_path;
+    wchar_t drive_letter = 0;
+    bool is_system_drive = false;
+    bool is_removable = false;
+};
+
+[[nodiscard]] std::vector<ThisPcDriveSeed> CollectThisPcSearchDriveSeeds() {
+    std::vector<ThisPcDriveSeed> fixed_data_drives;
+    std::vector<ThisPcDriveSeed> system_drives;
+    std::vector<ThisPcDriveSeed> removable_drives;
     const wchar_t sys_drive = GetSystemDriveLetterUpper();
     const DWORD mask = ::GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
@@ -147,14 +255,145 @@ namespace {
         if (dtype != DRIVE_FIXED && dtype != DRIVE_REMOVABLE && dtype != DRIVE_RAMDISK) {
             continue;
         }
-        if (letter == sys_drive) {
-            system_drives.emplace_back(root_buf, 3);
+        const os::DriveMediaKind media =
+            os::DriveStorageUtils::GetDriveMediaKindCached(letter);
+        const bool is_removable =
+            (dtype == DRIVE_REMOVABLE) ||
+            (media == os::DriveMediaKind::RemovableUsb) ||
+            (media == os::DriveMediaKind::OpticalPhysical) ||
+            (media == os::DriveMediaKind::OpticalVirtual);
+        ThisPcDriveSeed seed{};
+        seed.root_path.assign(root_buf, 3);
+        seed.drive_letter = letter;
+        seed.is_system_drive = (letter == sys_drive);
+        seed.is_removable = is_removable;
+        if (seed.is_system_drive) {
+            system_drives.push_back(std::move(seed));
+        } else if (seed.is_removable) {
+            removable_drives.push_back(std::move(seed));
         } else {
-            data_drives.emplace_back(root_buf, 3);
+            fixed_data_drives.push_back(std::move(seed));
         }
     }
-    data_drives.insert(data_drives.end(), system_drives.begin(), system_drives.end());
-    return data_drives;
+    fixed_data_drives.insert(
+        fixed_data_drives.end(),
+        std::make_move_iterator(system_drives.begin()),
+        std::make_move_iterator(system_drives.end()));
+    fixed_data_drives.insert(
+        fixed_data_drives.end(),
+        std::make_move_iterator(removable_drives.begin()),
+        std::make_move_iterator(removable_drives.end()));
+    return fixed_data_drives;
+}
+
+[[nodiscard]] std::vector<std::wstring> CollectThisPcHotUserFolders(
+    bool show_hidden,
+    bool show_super_hidden) {
+    const std::array<const KNOWNFOLDERID*, 6> hot_known_folders = {
+        &FOLDERID_Desktop,
+        &FOLDERID_Downloads,
+        &FOLDERID_Documents,
+        &FOLDERID_Pictures,
+        &FOLDERID_Videos,
+        &FOLDERID_Music,
+    };
+    std::vector<std::wstring> result;
+    std::unordered_set<std::wstring> seen_keys;
+    result.reserve(hot_known_folders.size());
+    for (const KNOWNFOLDERID* fid : hot_known_folders) {
+        PWSTR raw = nullptr;
+        if (FAILED(::SHGetKnownFolderPath(*fid, KF_FLAG_DONT_VERIFY, nullptr, &raw)) || raw == nullptr) {
+            continue;
+        }
+        std::wstring folder(raw);
+        ::CoTaskMemFree(raw);
+        while (folder.size() > 3 && (folder.back() == L'\\' || folder.back() == L'/')) {
+            folder.pop_back();
+        }
+        const wchar_t drv = os::DriveStorageUtils::TryExtractDriveLetter(folder);
+        if (drv == 0 || folder.size() <= 3) {
+            continue;
+        }
+        const wchar_t root[4]{drv, L':', L'\\', L'\0'};
+        const UINT dtype = ::GetDriveTypeW(root);
+        if (dtype != DRIVE_FIXED && dtype != DRIVE_RAMDISK) {
+            continue;
+        }
+        WIN32_FIND_DATAW ffd{};
+        HANDLE hfind = ::FindFirstFileExW(
+            folder.c_str(),
+            FindExInfoBasic,
+            &ffd,
+            FindExSearchNameMatch,
+            nullptr,
+            0);
+        if (hfind == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        ::FindClose(hfind);
+        const uint32_t attrs = ffd.dwFileAttributes;
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            continue;
+        }
+        if (shell_view::DesktopNamespaceModel::IsSuperHiddenFile(ffd.cFileName, attrs)) {
+            if (!show_super_hidden) {
+                continue;
+            }
+        } else if ((attrs & FILE_ATTRIBUTE_HIDDEN) != 0 && !show_hidden) {
+            continue;
+        }
+        if (DirectoryEnumerator::IsNameSurrogateReparsePoint(attrs, ffd.dwReserved0) ||
+            shell_view::CloudSyncRootManager::IsUnhydratedCloudDirectoryAttributes(attrs)) {
+            continue;
+        }
+        std::wstring key = NormalizePathForDedupKey(folder);
+        if (seen_keys.insert(std::move(key)).second) {
+            result.push_back(std::move(folder));
+        }
+    }
+    return result;
+}
+
+[[nodiscard]] uint32_t ComputeDriveSearchWorkerBudget(
+    wchar_t drive_letter,
+    uint32_t global_cap) noexcept {
+    if (global_cap <= 1u) {
+        return 1u;
+    }
+    if (drive_letter == 0) {
+        return 1u;
+    }
+    const os::DriveMediaKind media =
+        os::DriveStorageUtils::GetDriveMediaKindCached(drive_letter);
+    switch (media) {
+        case os::DriveMediaKind::OpticalPhysical:
+        case os::DriveMediaKind::OpticalVirtual:
+        case os::DriveMediaKind::NetworkRemote:
+        case os::DriveMediaKind::VirtualFileSystem:
+            return 1u;
+        case os::DriveMediaKind::RemovableUsb: {
+            const os::DriveSeekPenalty seek =
+                os::DriveStorageUtils::GetDriveSeekPenaltyCached(drive_letter);
+            return (seek == os::DriveSeekPenalty::NoSeekPenalty)
+                ? (std::min)(global_cap, 2u)
+                : 1u;
+        }
+        case os::DriveMediaKind::RamDisk:
+            return (std::min)(global_cap, 6u);
+        case os::DriveMediaKind::FixedLocal:
+        case os::DriveMediaKind::VirtualDisk:
+        default: {
+            const os::DriveSeekPenalty seek =
+                os::DriveStorageUtils::GetDriveSeekPenaltyCached(drive_letter);
+            if (seek == os::DriveSeekPenalty::NoSeekPenalty) {
+                return (std::min)(global_cap, 6u);
+            }
+            if (seek == os::DriveSeekPenalty::IncursSeekPenalty) {
+                return (std::min)(global_cap, 2u);
+            }
+            return (std::min)(global_cap, 4u);
+        }
+    }
 }
 
 class ScopedThreadErrorMode {
@@ -1555,11 +1794,12 @@ void DualTrackSearchEngine::Initialize(
     if (!async_lifetime_ || !async_lifetime_->alive.load(std::memory_order_acquire)) {
         async_lifetime_ = std::make_shared<AsyncSearchLifetime>();
     }
+    async_lifetime_->AttachEventBus(event_bus_);
 }
 
 void DualTrackSearchEngine::Shutdown() noexcept {
     if (async_lifetime_) {
-        async_lifetime_->alive.store(false, std::memory_order_release);
+        async_lifetime_->DetachAndInvalidate();
     }
     CancelSearch();
 }
@@ -1572,6 +1812,7 @@ void DualTrackSearchEngine::SetBaseDirectorySnapshot(
 
     if (new_gen != bound_base_generation_ || new_folder != bound_base_folder_) {
         narrowing_stack_.clear();
+        completed_track2_cache_.reset();
         if (new_folder != bound_base_folder_) {
             sort_override_.reset();
             if (async_lifetime_) {
@@ -1620,12 +1861,18 @@ void DualTrackSearchEngine::CancelSearch() noexcept {
     active_stop_source_ = std::stop_source{};
     active_query_.clear();
     active_query_spec_.reset();
+    completed_track2_cache_.reset();
     sort_override_.reset();
     if (async_lifetime_) {
         async_lifetime_->SetSortOverride(std::nullopt);
     }
     active_query_base_generation_ = 0;
     track2_launched_for_current_query_ = false;
+}
+
+void DualTrackSearchEngine::InvalidateCompletedTrack2Cache() noexcept {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    completed_track2_cache_.reset();
 }
 
 // ============================================================================
@@ -2249,6 +2496,160 @@ SearchHitResult DualTrackSearchEngine::EvaluateCandidateMatch(
 // Dual-Track Execution, Safe Incremental Narrowing & Track 2 Recursive BFS
 // ============================================================================
 
+SearchHitResult DualTrackSearchEngine::EvaluateRecursiveMatchedItem(
+    const RecursiveMatchedItem& item,
+    const SearchQuerySpec& spec,
+    std::wstring_view root_folder_path) noexcept {
+    if (!spec.has_effective_criteria) {
+        SearchHitResult passthrough{};
+        passthrough.rank = SearchMatchRank::SubstringMatch;
+        passthrough.depth = item.hit.depth;
+        return passthrough;
+    }
+
+    std::wstring_view parent_view;
+    std::wstring rel_parent;
+    if (!spec.path_predicates.empty()) {
+        parent_view = ExtractParentView(item.full_path);
+        rel_parent = ComputeRelativeParentLocation(item.full_path, root_folder_path);
+    }
+
+    if (!EvaluateMetadataFilters(
+            spec,
+            item.is_directory,
+            item.extension,
+            item.file_size,
+            item.last_write_time_100ns,
+            parent_view,
+            rel_parent)) {
+        return SearchHitResult{};
+    }
+
+    SearchHitResult hit = EvaluateNameTermsOnCandidate(
+        item.display_name,
+        spec,
+        item.hit.depth,
+        item.is_directory);
+    if (hit.IsMatched()) {
+        if (!item.is_directory &&
+            item.raw_name.size() != item.display_name.size() &&
+            !IsNeverShowExtLower(item.extension) &&
+            ViolatesAnyNegatedNameTerm(item.raw_name, spec)) {
+            return SearchHitResult{};
+        }
+        ClampAllHighlightSpans(hit, item.display_name.size());
+        return hit;
+    }
+
+    if (!item.is_directory &&
+        item.raw_name.size() != item.display_name.size() &&
+        !IsNeverShowExtLower(item.extension)) {
+        hit = EvaluateNameTermsOnCandidate(
+            item.raw_name,
+            spec,
+            item.hit.depth,
+            false);
+        if (hit.IsMatched()) {
+            if (item.raw_name.starts_with(item.display_name)) {
+                ClampAllHighlightSpans(hit, item.display_name.size());
+            } else {
+                hit.highlight_start = 0;
+                hit.highlight_length = 0;
+                hit.highlight_start_2 = 0;
+                hit.highlight_length_2 = 0;
+                hit.highlight_start_3 = 0;
+                hit.highlight_length_3 = 0;
+            }
+        }
+    }
+
+    return hit;
+}
+
+std::vector<DualTrackSearchEngine::RecursiveMatchedItem>
+DualTrackSearchEngine::FilterCompletedRecursiveItems(
+    const std::vector<RecursiveMatchedItem>& cached_items,
+    const SearchQuerySpec& spec,
+    std::wstring_view root_folder_path) {
+    std::vector<RecursiveMatchedItem> filtered;
+    filtered.reserve((std::min)(cached_items.size(), static_cast<size_t>(256u)));
+    for (const auto& item : cached_items) {
+        const SearchHitResult hit = EvaluateRecursiveMatchedItem(item, spec, root_folder_path);
+        if (!hit.IsMatched()) {
+            continue;
+        }
+        RecursiveMatchedItem copy = item;
+        copy.hit = hit;
+        copy.highlight_start = hit.highlight_start;
+        copy.highlight_length = hit.highlight_length;
+        copy.highlight_start_2 = hit.highlight_start_2;
+        copy.highlight_length_2 = hit.highlight_length_2;
+        copy.highlight_start_3 = hit.highlight_start_3;
+        copy.highlight_length_3 = hit.highlight_length_3;
+        filtered.push_back(std::move(copy));
+    }
+    return filtered;
+}
+
+std::shared_ptr<const std::vector<DualTrackSearchEngine::RecursiveMatchedItem>>
+DualTrackSearchEngine::TryMatchCompletedTrack2CacheLocked(
+    const std::shared_ptr<const DirectorySnapshot>& base_snap,
+    const SearchQuerySpec& new_spec,
+    bool show_hidden,
+    bool show_super_hidden,
+    bool show_extensions) const noexcept {
+    if (!completed_track2_cache_.has_value() || !base_snap) {
+        return nullptr;
+    }
+    const auto& cache = *completed_track2_cache_;
+    if (!cache.items || !cache.query_spec) {
+        return nullptr;
+    }
+    if (cache.base_generation_id != base_snap->generation_id ||
+        cache.base_folder_path != base_snap->folder_path) {
+        return nullptr;
+    }
+    if (cache.show_hidden != show_hidden ||
+        cache.show_super_hidden != show_super_hidden ||
+        cache.show_extensions != show_extensions) {
+        return nullptr;
+    }
+    if (!new_spec.has_effective_criteria || new_spec.scope_current_only) {
+        return nullptr;
+    }
+    // Relative date predicates (e.g. `date:today`) resolve to concrete local-day bounds at parse time.
+    // Ensure cached date bounds still match the newly parsed query (e.g. across midnight).
+    if (!cache.query_spec->date_predicates.empty()) {
+        if (new_spec.date_predicates.size() < cache.query_spec->date_predicates.size()) {
+            return nullptr;
+        }
+        for (size_t i = 0; i < cache.query_spec->date_predicates.size(); ++i) {
+            const auto& cached_dp = cache.query_spec->date_predicates[i];
+            const auto& new_dp = new_spec.date_predicates[i];
+            if (cached_dp.min_filetime_100ns != new_dp.min_filetime_100ns ||
+                cached_dp.max_filetime_100ns != new_dp.max_filetime_100ns ||
+                cached_dp.preset != new_dp.preset ||
+                cached_dp.is_negated != new_dp.is_negated) {
+                return nullptr;
+            }
+        }
+    }
+
+    const std::wstring& new_q = new_spec.normalized_query;
+    const std::wstring& cached_q = cache.lowercase_query;
+    if (new_q == cached_q) {
+        return cache.items;
+    }
+    if (cache.query_spec->is_strictly_monotonic_literal &&
+        new_q.size() > cached_q.size() &&
+        new_q.compare(0, cached_q.size(), cached_q) == 0) {
+        if (new_spec.is_strictly_monotonic_literal || new_q[cached_q.size()] == L' ') {
+            return cache.items;
+        }
+    }
+    return nullptr;
+}
+
 void DualTrackSearchEngine::ExecuteQuery(
     std::wstring query,
     bool launch_recursive_bfs,
@@ -2302,9 +2703,20 @@ void DualTrackSearchEngine::ExecuteQuery(
     NarrowingStep current_step;
     std::optional<NarrowingStep> prev_narrowing_step;
     std::optional<std::pair<shell_view::ShellSortField, bool>> sort_override_snap;
+    std::shared_ptr<const std::vector<RecursiveMatchedItem>> cached_track2_items;
     bool exact_rollback_hit = false;
     bool can_recurse = false;
     bool pending_this_pc_debounce = false;
+
+    bool show_hidden = false;
+    bool show_super_hidden = false;
+    bool show_extensions = true;
+    if (config_center_) {
+        const auto fm_cfg = config_center_->GetConfig().file_manager;
+        show_hidden = fm_cfg.show_hidden_files;
+        show_super_hidden = fm_cfg.show_super_hidden_files;
+        show_extensions = fm_cfg.show_file_extensions;
+    }
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -2326,14 +2738,30 @@ void DualTrackSearchEngine::ExecuteQuery(
         const bool allow_recursive_for_spec =
             parsed_spec->has_effective_criteria &&
             (is_this_pc_scope || !parsed_spec->scope_current_only);
-        track2_launched_for_current_query_ = launch_recursive_bfs;
         const bool scope_can_recurse =
             allow_recursive_for_spec &&
             CanRecurseFolderPath(base_snap->folder_path, base_snap->is_zip_archive_view) &&
             thread_pool_ != nullptr &&
             event_bus_ != nullptr;
-        can_recurse = launch_recursive_bfs && scope_can_recurse;
-        pending_this_pc_debounce = is_this_pc_scope && !launch_recursive_bfs && scope_can_recurse;
+
+        if (scope_can_recurse) {
+            cached_track2_items = TryMatchCompletedTrack2CacheLocked(
+                base_snap,
+                *parsed_spec,
+                show_hidden,
+                show_super_hidden,
+                show_extensions);
+        }
+
+        if (cached_track2_items != nullptr) {
+            track2_launched_for_current_query_ = true;
+            can_recurse = false;
+            pending_this_pc_debounce = false;
+        } else {
+            track2_launched_for_current_query_ = launch_recursive_bfs;
+            can_recurse = launch_recursive_bfs && scope_can_recurse;
+            pending_this_pc_debounce = is_this_pc_scope && !launch_recursive_bfs && scope_can_recurse;
+        }
 
         // Check Backspace rollback or safe Incremental Narrowing:
         // Pop any stack frames whose query is NOT a prefix of the new lower_q.
@@ -2366,10 +2794,13 @@ void DualTrackSearchEngine::ExecuteQuery(
                ? prev_narrowing_step->matched_base_indices.size()
                : base_snap->entries.size());
 
-    // Offload large Track-1 scans/sorts (>512 candidates) to MTA so typing in 10K+ folders never stalls UI.
+    // Offload large Track-1 scans/sorts (>512 candidates) or large cached Track-2 narrowing (>2048 items)
+    // to MTA so typing in 10K+ folders never stalls UI.
     constexpr size_t kAsyncTrack1Threshold = 512u;
+    constexpr size_t kAsyncTrack2NarrowThreshold = 2048u;
     const bool run_track1_async =
-        (candidate_count > kAsyncTrack1Threshold) &&
+        (candidate_count > kAsyncTrack1Threshold ||
+         (cached_track2_items && cached_track2_items->size() > kAsyncTrack2NarrowThreshold)) &&
         thread_pool_ != nullptr &&
         thread_pool_->IsRunning() &&
         event_bus_ != nullptr;
@@ -2421,6 +2852,7 @@ void DualTrackSearchEngine::ExecuteQuery(
                                  prev_narrowing_step = std::move(prev_narrowing_step),
                                  exact_rollback_hit,
                                  current_step = std::move(current_step),
+                                 cached_track2_items = std::move(cached_track2_items),
                                  can_recurse,
                                  preserve_view_anchor,
                                  sort_override_snap,
@@ -2435,10 +2867,18 @@ void DualTrackSearchEngine::ExecuteQuery(
                 return;
             }
 
+            std::vector<RecursiveMatchedItem> narrowed_recursive;
+            if (cached_track2_items != nullptr) {
+                narrowed_recursive = FilterCompletedRecursiveItems(
+                    *cached_track2_items,
+                    *parsed_spec,
+                    base_snap->folder_path);
+            }
+
             auto track1_result = BuildSnapshotFromTrack1AndRecursive(
                 base_snap,
                 current_step,
-                {},
+                narrowed_recursive,
                 gen,
                 sort_override_snap,
                 can_recurse,
@@ -2450,15 +2890,15 @@ void DualTrackSearchEngine::ExecuteQuery(
                 return;
             }
 
-            event_bus_->PostCallbackToMainThread([this,
-                                                  lifetime,
-                                                  gen,
-                                                  base_snap,
-                                                  parsed_spec,
-                                                  exact_rollback_hit,
-                                                  current_step = std::move(current_step),
-                                                  track1_result = std::move(track1_result),
-                                                  can_recurse]() mutable {
+            (void)lifetime->PostToMainThread([this,
+                                              lifetime,
+                                              gen,
+                                              base_snap,
+                                              parsed_spec,
+                                              exact_rollback_hit,
+                                              current_step = std::move(current_step),
+                                              track1_result = std::move(track1_result),
+                                              can_recurse]() mutable {
                 if (!lifetime || !lifetime->alive.load(std::memory_order_acquire) ||
                     lifetime->search_generation.load(std::memory_order_acquire) != gen) {
                     return;
@@ -2492,10 +2932,18 @@ void DualTrackSearchEngine::ExecuteQuery(
         narrowing_stack_.push_back(current_step);
     }
 
+    std::vector<RecursiveMatchedItem> narrowed_recursive;
+    if (cached_track2_items != nullptr) {
+        narrowed_recursive = FilterCompletedRecursiveItems(
+            *cached_track2_items,
+            *parsed_spec,
+            base_snap->folder_path);
+    }
+
     auto track1_result = BuildSnapshotFromTrack1AndRecursive(
         base_snap,
         current_step,
-        {},
+        narrowed_recursive,
         gen,
         sort_override_snap,
         can_recurse || pending_this_pc_debounce,
@@ -2830,68 +3278,35 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
 
     const bool is_this_pc_scope = IsThisPcSearchPath(root_folder_path);
     const wchar_t system_drive_upper = GetSystemDriveLetterUpper();
+    const wchar_t root_drive_letter = os::DriveStorageUtils::TryExtractDriveLetter(root_folder_path);
+    const bool is_any_drive_root =
+        is_this_pc_scope || (root_drive_letter != 0 && root_folder_path.size() <= 3);
     const bool is_system_drive_root =
-        is_this_pc_scope ||
-        (root_folder_path.size() <= 3 &&
-         os::DriveStorageUtils::TryExtractDriveLetter(root_folder_path) == system_drive_upper);
+        is_this_pc_scope || (is_any_drive_root && root_drive_letter == system_drive_upper);
 
-    std::deque<BfsSubfolderTask> initial_frontier;
-    if (is_this_pc_scope) {
-        const auto drive_roots = CollectThisPcSearchDriveRoots();
-        for (const auto& drv_root : drive_roots) {
-            initial_frontier.push_back(BfsSubfolderTask{drv_root, 0});
-        }
-    } else if (base_snap) {
-        for (const auto& entry : base_snap->entries) {
-            if (entry.is_directory &&
-                !entry.is_virtual_node &&
-                !entry.is_reparse_point &&
-                !entry.full_path.empty() &&
-                !StartsWithAsciiCaseInsensitive(entry.full_path, L"shell:") &&
-                !entry.full_path.starts_with(L"::{")) {
-                initial_frontier.push_back(BfsSubfolderTask{
-                    std::wstring(entry.full_path),
-                    1});
-            }
-        }
-    }
+    const uint32_t hw_threads = (std::max)(std::thread::hardware_concurrency(), 2u);
+    const uint32_t total_max_workers = (std::clamp)(hw_threads, 2u, 8u);
 
-    core::EventBus* const ev_bus = event_bus_;
-    core::ThreadPool* const pool = thread_pool_;
+    struct VolumeSearchQueue {
+        wchar_t drive_key = 0;
+        uint32_t max_workers = 1;
+        uint32_t active_workers = 0;
+        bool is_removable = false;
+        std::deque<BfsSubfolderTask> tier0;
+        std::deque<BfsSubfolderTask> tier1;
+        std::deque<BfsSubfolderTask> tier2;
 
-    if (initial_frontier.empty()) {
-        if (on_snapshot_ready_ && ev_bus != nullptr) {
-            std::shared_ptr<DirectorySnapshot> completed_empty;
-            if (track1_snapshot.matched_base_indices.empty()) {
-                completed_empty = BuildSnapshotFromTrack1AndRecursive(
-                    base_snap,
-                    track1_snapshot,
-                    {},
-                    search_gen,
-                    GetSortOverride(),
-                    false,
-                    false);
-                completed_empty->is_incremental_watcher_update = true;
-            }
-            ev_bus->PostCallbackToMainThread(
-                [this, lifetime, search_gen, snap = std::move(completed_empty)]() {
-                    if (!lifetime->alive.load(std::memory_order_acquire) ||
-                        lifetime->search_generation.load(std::memory_order_acquire) != search_gen) {
-                        return;
-                    }
-                    if (on_snapshot_ready_) {
-                        on_snapshot_ready_(snap, true);
-                    }
-                });
+        [[nodiscard]] size_t PendingCount() const noexcept {
+            return tier0.size() + tier1.size() + tier2.size();
         }
-        return;
-    }
+        [[nodiscard]] bool Empty() const noexcept {
+            return tier0.empty() && tier1.empty() && tier2.empty();
+        }
+    };
 
     struct SharedBfsContext {
         DualTrackSearchEngine* owner = nullptr;
         std::shared_ptr<AsyncSearchLifetime> lifetime;
-        core::ThreadPool* pool = nullptr;
-        core::EventBus* ev_bus = nullptr;
         std::stop_token cancel_tok;
         std::stop_source cap_stop_source;
         uint64_t search_gen = 0;
@@ -2903,13 +3318,18 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
         bool show_super_hidden = false;
         bool show_extensions = true;
         bool is_this_pc_scope = false;
+        bool is_any_drive_root = false;
         bool is_system_drive_root = false;
         wchar_t system_drive_upper = L'C';
-        uint32_t max_workers = 1;
+        uint32_t total_max_workers = 1;
+
+        // Immutable after bootstrap seeding: preseeded Tier-0 user hot folders for duplicate-free traversal.
+        std::unordered_set<std::wstring> preseeded_tier0_paths;
+        uint16_t max_preseeded_depth = 0;
 
         std::mutex frontier_mutex;
-        std::deque<BfsSubfolderTask> frontier;
-        std::deque<BfsSubfolderTask> low_priority_frontier;
+        std::vector<VolumeSearchQueue> volumes;
+        size_t rr_cursor = 0;
         uint32_t running_workers = 0;
 
         std::mutex hits_mutex;
@@ -2918,13 +3338,20 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
         size_t last_flushed_count = 0;
         std::atomic<size_t> pending_unflushed_hits{0};
         bool hit_match_cap = false;
+
+        [[nodiscard]] bool AllVolumesEmptyLocked() const noexcept {
+            for (const auto& vol : volumes) {
+                if (!vol.Empty()) {
+                    return false;
+                }
+            }
+            return true;
+        }
     };
 
     auto ctx = std::make_shared<SharedBfsContext>();
     ctx->owner = this;
     ctx->lifetime = lifetime;
-    ctx->pool = pool;
-    ctx->ev_bus = ev_bus;
     ctx->cancel_tok = cancel_tok;
     ctx->search_gen = search_gen;
     ctx->root_folder_path = std::move(root_folder_path);
@@ -2935,49 +3362,243 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
     ctx->show_super_hidden = show_super_hidden;
     ctx->show_extensions = show_extensions;
     ctx->is_this_pc_scope = is_this_pc_scope;
+    ctx->is_any_drive_root = is_any_drive_root;
     ctx->is_system_drive_root = is_system_drive_root;
     ctx->system_drive_upper = system_drive_upper;
-    uint32_t max_search_workers = (std::clamp)(pool->GetMtaWorkerCount(), 1u, 4u);
-    if (ctx->base_snap && !is_this_pc_scope) {
-        const wchar_t search_drv =
-            os::DriveStorageUtils::TryExtractDriveLetter(ctx->base_snap->folder_path);
-        if (search_drv != 0 &&
-            os::DriveStorageUtils::GetDriveMediaKindCached(search_drv) ==
-                os::DriveMediaKind::OpticalPhysical) {
-            max_search_workers = 1u;
-        }
-    }
-    ctx->max_workers = max_search_workers;
-    if (!is_this_pc_scope && is_system_drive_root) {
-        for (auto& task : initial_frontier) {
-            const size_t sep = task.folder_path.find_last_of(L"\\/");
-            const std::wstring_view leaf =
-                (sep != std::wstring::npos)
-                    ? std::wstring_view(task.folder_path).substr(sep + 1)
-                    : std::wstring_view(task.folder_path);
-            if (IsDeferredSystemRootDirName(leaf)) {
-                ctx->low_priority_frontier.push_back(std::move(task));
-            } else {
-                ctx->frontier.push_back(std::move(task));
-            }
-        }
-    } else {
-        ctx->frontier = std::move(initial_frontier);
-    }
+    ctx->total_max_workers = total_max_workers;
 
     struct BfsWorkerRunner {
-        static void SpawnWorker(const std::shared_ptr<SharedBfsContext>& c) {
-            c->pool->SubmitMta([c]() { RunLoop(c); });
-        }
-
         [[nodiscard]] static bool IsUserCancelled(const SharedBfsContext& c) noexcept {
             return c.cancel_tok.stop_requested() ||
                    !c.lifetime->alive.load(std::memory_order_acquire) ||
                    c.lifetime->search_generation.load(std::memory_order_acquire) != c.search_gen;
         }
 
-        static void RunLoop(const std::shared_ptr<SharedBfsContext>& c) {
+        static void PostEmptyCompletion(
+            const std::shared_ptr<SharedBfsContext>& c,
+            bool cache_empty_result) {
+            if (IsUserCancelled(*c)) {
+                return;
+            }
+            std::shared_ptr<DirectorySnapshot> completed_empty;
+            if (c->track1_snapshot.matched_base_indices.empty()) {
+                completed_empty = BuildSnapshotFromTrack1AndRecursive(
+                    c->base_snap,
+                    c->track1_snapshot,
+                    {},
+                    c->search_gen,
+                    c->lifetime->GetSortOverride(),
+                    false,
+                    false);
+                completed_empty->is_incremental_watcher_update = true;
+            }
+            std::shared_ptr<const std::vector<RecursiveMatchedItem>> empty_cache;
+            if (cache_empty_result) {
+                empty_cache = std::make_shared<const std::vector<RecursiveMatchedItem>>();
+            }
+            auto* self_ptr = c->owner;
+            auto life = c->lifetime;
+            const uint64_t gen = c->search_gen;
+            (void)life->PostToMainThread(
+                [self_ptr,
+                 life,
+                 gen,
+                 base_snap = c->base_snap,
+                 query_spec = c->query_spec,
+                 show_hidden = c->show_hidden,
+                 show_super_hidden = c->show_super_hidden,
+                 show_extensions = c->show_extensions,
+                 empty_cache = std::move(empty_cache),
+                 snap = std::move(completed_empty)]() {
+                    if (!life->alive.load(std::memory_order_acquire) ||
+                        life->search_generation.load(std::memory_order_acquire) != gen) {
+                        return;
+                    }
+                    if (empty_cache && base_snap && query_spec) {
+                        std::lock_guard<std::mutex> lock(self_ptr->state_mutex_);
+                        if (self_ptr->base_snapshot_ &&
+                            self_ptr->base_snapshot_->generation_id == base_snap->generation_id &&
+                            self_ptr->base_snapshot_->folder_path == base_snap->folder_path &&
+                            self_ptr->active_query_ == query_spec->normalized_query) {
+                            self_ptr->completed_track2_cache_ = CompletedTrack2Cache{
+                                base_snap->generation_id,
+                                base_snap->folder_path,
+                                query_spec->normalized_query,
+                                query_spec,
+                                show_hidden,
+                                show_super_hidden,
+                                show_extensions,
+                                empty_cache};
+                        }
+                    }
+                    if (self_ptr->on_snapshot_ready_) {
+                        self_ptr->on_snapshot_ready_(snap, true);
+                    }
+                });
+        }
+
+        // Spawns an additional worker for an already-bootstrapped search (caller itself holds >=1 running_workers).
+        static void SpawnExtraWorker(const std::shared_ptr<SharedBfsContext>& c) {
+            if (!IsUserCancelled(*c) && TryAcquireLiveBfsWorkerSlot(false)) {
+                try {
+                    std::thread([c]() {
+                        ScopedLiveBfsWorkerSlot slot_guard{};
+                        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                        (void)::SetThreadDescription(::GetCurrentThread(), L"LiteShell.SearchBfs");
+                        ScopedThreadErrorMode error_mode_guard;
+                        ScopedComMta com_guard;
+                        RunLoopBody(c);
+                    }).detach();
+                    return;
+                } catch (...) {
+                    g_live_bfs_workers.fetch_sub(1u, std::memory_order_acq_rel);
+                }
+            }
+            std::lock_guard<std::mutex> lock(c->frontier_mutex);
+            if (c->running_workers > 0) {
+                --c->running_workers;
+            }
+        }
+
+        // Background bootstrap worker: performs all drive/volume IOCTL & known-folder probing off the UI thread,
+        // spawns peer workers up to the media-aware budget, then executes RunLoopBody itself.
+        static void BootstrapAndRun(const std::shared_ptr<SharedBfsContext>& c) {
+            ScopedLiveBfsWorkerSlot slot_guard{};
+            ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            (void)::SetThreadDescription(::GetCurrentThread(), L"LiteShell.SearchBfs");
             ScopedThreadErrorMode error_mode_guard;
+            ScopedComMta com_guard;
+
+            if (IsUserCancelled(*c)) {
+                std::lock_guard<std::mutex> lock(c->frontier_mutex);
+                if (c->running_workers > 0) {
+                    --c->running_workers;
+                }
+                return;
+            }
+
+            auto get_or_add_volume = [&](wchar_t drv, std::optional<bool> is_removable_override) -> uint8_t {
+                for (size_t i = 0; i < c->volumes.size(); ++i) {
+                    if (c->volumes[i].drive_key == drv) {
+                        return static_cast<uint8_t>(i);
+                    }
+                }
+                VolumeSearchQueue vol{};
+                vol.drive_key = drv;
+                vol.max_workers = ComputeDriveSearchWorkerBudget(drv, c->total_max_workers);
+                if (is_removable_override.has_value()) {
+                    vol.is_removable = *is_removable_override;
+                } else {
+                    vol.is_removable = (drv != 0 &&
+                        os::DriveStorageUtils::GetDriveMediaKindCached(drv) ==
+                            os::DriveMediaKind::RemovableUsb);
+                }
+                c->volumes.push_back(std::move(vol));
+                return static_cast<uint8_t>(c->volumes.size() - 1);
+            };
+
+            size_t total_seeded = 0;
+            if (c->is_this_pc_scope) {
+                const auto drive_seeds = CollectThisPcSearchDriveSeeds();
+                for (const auto& seed : drive_seeds) {
+                    const uint8_t vol_idx = get_or_add_volume(seed.drive_letter, seed.is_removable);
+                    BfsSubfolderTask task{seed.root_path, 0, vol_idx, false};
+                    if (seed.is_removable) {
+                        c->volumes[vol_idx].tier2.push_back(std::move(task));
+                    } else if (seed.is_system_drive) {
+                        c->volumes[vol_idx].tier1.push_back(std::move(task));
+                    } else {
+                        c->volumes[vol_idx].tier0.push_back(std::move(task));
+                    }
+                    ++total_seeded;
+                }
+
+                if (!c->query_spec->scope_current_only && !IsUserCancelled(*c)) {
+                    auto hot_folders = CollectThisPcHotUserFolders(c->show_hidden, c->show_super_hidden);
+                    // Push in reverse order via push_front so Desktop/Downloads stay at the head of Tier 0.
+                    for (auto it = hot_folders.rbegin(); it != hot_folders.rend(); ++it) {
+                        std::wstring& folder = *it;
+                        const wchar_t drv = os::DriveStorageUtils::TryExtractDriveLetter(folder);
+                        const uint8_t vol_idx = get_or_add_volume(drv, false);
+                        c->max_preseeded_depth = (std::max)(
+                            c->max_preseeded_depth,
+                            CountPathBackslashes(folder));
+                        c->preseeded_tier0_paths.insert(NormalizePathForDedupKey(folder));
+                        c->volumes[vol_idx].tier0.push_front(
+                            BfsSubfolderTask{std::move(folder), 1, vol_idx, true});
+                        ++total_seeded;
+                    }
+                }
+            } else if (c->base_snap) {
+                for (const auto& entry : c->base_snap->entries) {
+                    if (entry.is_directory &&
+                        !entry.is_virtual_node &&
+                        !entry.is_reparse_point &&
+                        !entry.full_path.empty() &&
+                        !StartsWithAsciiCaseInsensitive(entry.full_path, L"shell:") &&
+                        !entry.full_path.starts_with(L"::{")) {
+                        const wchar_t drv = os::DriveStorageUtils::TryExtractDriveLetter(entry.full_path);
+                        const uint8_t vol_idx = get_or_add_volume(drv, std::nullopt);
+                        const size_t sep = entry.full_path.find_last_of(L"\\/");
+                        const std::wstring_view leaf =
+                            (sep != std::wstring::npos)
+                                ? std::wstring_view(entry.full_path).substr(sep + 1)
+                                : std::wstring_view(entry.full_path);
+                        const bool defer =
+                            IsDeferredNoiseSubtreeDirName(leaf) ||
+                            (c->is_any_drive_root && IsDeferredRootJunkDirName(leaf)) ||
+                            (c->is_system_drive_root && IsDeferredSystemRootDirName(leaf));
+                        BfsSubfolderTask task{std::wstring(entry.full_path), 1, vol_idx, false};
+                        if (defer) {
+                            c->volumes[vol_idx].tier2.push_back(std::move(task));
+                        } else {
+                            c->volumes[vol_idx].tier1.push_back(std::move(task));
+                        }
+                        ++total_seeded;
+                    }
+                }
+            }
+
+            if (IsUserCancelled(*c)) {
+                std::lock_guard<std::mutex> lock(c->frontier_mutex);
+                if (c->running_workers > 0) {
+                    --c->running_workers;
+                }
+                return;
+            }
+
+            if (total_seeded == 0) {
+                {
+                    std::lock_guard<std::mutex> lock(c->frontier_mutex);
+                    if (c->running_workers > 0) {
+                        --c->running_workers;
+                    }
+                }
+                PostEmptyCompletion(c, true);
+                return;
+            }
+
+            uint32_t extra_to_spawn = 0;
+            {
+                std::lock_guard<std::mutex> lock(c->frontier_mutex);
+                size_t eligible_demand = 0;
+                for (const auto& vol : c->volumes) {
+                    eligible_demand +=
+                        (std::min)(vol.PendingCount(), static_cast<size_t>(vol.max_workers));
+                }
+                const uint32_t target_initial = static_cast<uint32_t>(
+                    (std::min)(eligible_demand, static_cast<size_t>(c->total_max_workers)));
+                extra_to_spawn = (target_initial > 1u) ? (target_initial - 1u) : 0u;
+                c->running_workers += extra_to_spawn;
+            }
+            for (uint32_t w = 0; w < extra_to_spawn; ++w) {
+                SpawnExtraWorker(c);
+            }
+
+            RunLoopBody(c);
+        }
+
+        static void RunLoopBody(const std::shared_ptr<SharedBfsContext>& c) {
             const SearchQuerySpec& spec = *c->query_spec;
             const bool need_path_filter = !spec.path_predicates.empty();
             const bool need_ext_or_kind_filter =
@@ -2989,12 +3610,16 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                 need_path_filter || need_ext_or_kind_filter || need_size_filter || need_date_filter;
 
             std::vector<RecursiveMatchedItem> local_batch_hits;
-            std::vector<BfsSubfolderTask> local_discovered_dirs;
-            std::vector<BfsSubfolderTask> local_low_priority_dirs;
+            std::vector<BfsSubfolderTask> local_tier0_dirs;
+            std::vector<BfsSubfolderTask> local_tier1_dirs;
+            std::vector<BfsSubfolderTask> local_tier2_dirs;
             local_batch_hits.reserve(32);
-            local_discovered_dirs.reserve(32);
+            local_tier0_dirs.reserve(16);
+            local_tier1_dirs.reserve(32);
+            local_tier2_dirs.reserve(16);
 
             std::array<BfsSubfolderTask, 4> popped_tasks{};
+            int held_volume_idx = -1;
             bool is_final_finishing_worker = false;
 
             for (;;) {
@@ -3002,13 +3627,39 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                 const bool cap_reached = c->cap_stop_source.stop_requested();
 
                 size_t popped_count = 0;
+                uint32_t newly_spawned = 0;
                 {
                     std::lock_guard<std::mutex> lock(c->frontier_mutex);
-                    if (user_cancelled || cap_reached ||
-                        (c->frontier.empty() && c->low_priority_frontier.empty())) {
+
+                    if (held_volume_idx >= 0) {
+                        auto& prev_vol = c->volumes[static_cast<size_t>(held_volume_idx)];
+                        if (!user_cancelled && !cap_reached) {
+                            for (auto& d : local_tier0_dirs) {
+                                prev_vol.tier0.push_back(std::move(d));
+                            }
+                            for (auto& d : local_tier1_dirs) {
+                                prev_vol.tier1.push_back(std::move(d));
+                            }
+                            for (auto& d : local_tier2_dirs) {
+                                prev_vol.tier2.push_back(std::move(d));
+                            }
+                        }
+                        local_tier0_dirs.clear();
+                        local_tier1_dirs.clear();
+                        local_tier2_dirs.clear();
+                        if (prev_vol.active_workers > 0) {
+                            --prev_vol.active_workers;
+                        }
+                        held_volume_idx = -1;
+                    }
+
+                    if (user_cancelled || cap_reached) {
                         if (cap_reached) {
-                            c->frontier.clear();
-                            c->low_priority_frontier.clear();
+                            for (auto& vol : c->volumes) {
+                                vol.tier0.clear();
+                                vol.tier1.clear();
+                                vol.tier2.clear();
+                            }
                         }
                         if (c->running_workers > 0) {
                             --c->running_workers;
@@ -3016,21 +3667,93 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                         is_final_finishing_worker =
                             (!user_cancelled &&
                              c->running_workers == 0 &&
-                             c->frontier.empty() &&
-                             c->low_priority_frontier.empty());
+                             c->AllVolumesEmptyLocked());
                         break;
                     }
 
-                    auto& active_q = !c->frontier.empty() ? c->frontier : c->low_priority_frontier;
+                    // Select highest-priority eligible volume (Tier 0 -> Tier 1 -> Tier 2) with
+                    // round-robin fairness across drives so slow/HDD drives cannot starve NVMe SSDs.
+                    int chosen_vol = -1;
+                    int chosen_tier = -1;
+                    const size_t vol_count = c->volumes.size();
+                    for (int tier = 0; tier < 3 && chosen_vol < 0; ++tier) {
+                        for (size_t offset = 0; offset < vol_count; ++offset) {
+                            const size_t vi = (c->rr_cursor + offset) % vol_count;
+                            auto& vol = c->volumes[vi];
+                            if (vol.active_workers >= vol.max_workers) {
+                                continue;
+                            }
+                            const bool has_work =
+                                (tier == 0) ? !vol.tier0.empty()
+                                            : (tier == 1 ? !vol.tier1.empty() : !vol.tier2.empty());
+                            if (has_work) {
+                                chosen_vol = static_cast<int>(vi);
+                                chosen_tier = tier;
+                                c->rr_cursor = (vi + 1) % vol_count;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (chosen_vol < 0) {
+                        if (c->running_workers > 0) {
+                            --c->running_workers;
+                        }
+                        is_final_finishing_worker =
+                            (!user_cancelled &&
+                             c->running_workers == 0 &&
+                             c->AllVolumesEmptyLocked());
+                        break;
+                    }
+
+                    auto& vol = c->volumes[static_cast<size_t>(chosen_vol)];
+                    ++vol.active_workers;
+                    held_volume_idx = chosen_vol;
+
+                    auto& active_q =
+                        (chosen_tier == 0) ? vol.tier0
+                                           : (chosen_tier == 1 ? vol.tier1 : vol.tier2);
                     const size_t max_batch = (std::clamp)(
-                        active_q.size() / static_cast<size_t>(c->max_workers),
+                        active_q.size() / static_cast<size_t>(vol.max_workers),
                         static_cast<size_t>(1),
                         static_cast<size_t>(4));
                     while (popped_count < max_batch && !active_q.empty()) {
                         popped_tasks[popped_count++] = std::move(active_q.front());
                         active_q.pop_front();
                     }
+
+                    if (c->running_workers < c->total_max_workers) {
+                        uint32_t total_active = 0;
+                        size_t eligible_demand = 0;
+                        for (const auto& v : c->volumes) {
+                            total_active += v.active_workers;
+                            if (v.active_workers < v.max_workers) {
+                                const size_t cap_left =
+                                    static_cast<size_t>(v.max_workers - v.active_workers);
+                                eligible_demand += (std::min)(v.PendingCount(), cap_left);
+                            }
+                        }
+                        const uint32_t unassigned = (c->running_workers > total_active)
+                            ? (c->running_workers - total_active)
+                            : 0u;
+                        if (eligible_demand > unassigned) {
+                            const size_t needed = eligible_demand - unassigned;
+                            const uint32_t avail_global = c->total_max_workers - c->running_workers;
+                            newly_spawned = static_cast<uint32_t>(
+                                (std::min)(needed, static_cast<size_t>(avail_global)));
+                            c->running_workers += newly_spawned;
+                        }
+                    }
                 }
+
+                for (uint32_t s = 0; s < newly_spawned; ++s) {
+                    SpawnExtraWorker(c);
+                }
+
+                const wchar_t current_vol_drive =
+                    c->volumes[static_cast<size_t>(held_volume_idx)].drive_key;
+                const bool current_vol_removable =
+                    c->volumes[static_cast<size_t>(held_volume_idx)].is_removable;
 
                 for (size_t ti = 0; ti < popped_count; ++ti) {
                     if (IsUserCancelled(*c) || c->cap_stop_source.stop_requested()) {
@@ -3126,19 +3849,45 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                                 child_full.push_back(L'\\');
                             }
                             child_full.append(raw_name);
-                            const bool defer_sys_tree =
-                                c->is_this_pc_scope &&
-                                current_dir_task.depth == 0 &&
-                                os::DriveStorageUtils::TryExtractDriveLetter(current_dir_task.folder_path) ==
-                                    c->system_drive_upper &&
-                                IsDeferredSystemRootDirName(raw_name);
-                            BfsSubfolderTask child_task{
-                                std::move(child_full),
-                                static_cast<uint16_t>(current_dir_task.depth + 1)};
-                            if (defer_sys_tree) {
-                                local_low_priority_dirs.push_back(std::move(child_task));
-                            } else {
-                                local_discovered_dirs.push_back(std::move(child_task));
+
+                            const bool already_preseeded =
+                                !c->preseeded_tier0_paths.empty() &&
+                                current_dir_task.depth <= c->max_preseeded_depth &&
+                                c->preseeded_tier0_paths.contains(NormalizePathForDedupKey(child_full));
+
+                            if (!already_preseeded) {
+                                const bool defer_dir =
+                                    IsDeferredNoiseSubtreeDirName(raw_name) ||
+                                    (current_dir_task.depth == 0 && IsDeferredRootJunkDirName(raw_name)) ||
+                                    (c->is_this_pc_scope &&
+                                     current_dir_task.depth == 0 &&
+                                     current_vol_drive == c->system_drive_upper &&
+                                     IsDeferredSystemRootDirName(raw_name)) ||
+                                    (!c->is_this_pc_scope &&
+                                     c->is_system_drive_root &&
+                                     current_dir_task.depth == 0 &&
+                                     IsDeferredSystemRootDirName(raw_name));
+
+                                const uint16_t child_depth =
+                                    static_cast<uint16_t>(current_dir_task.depth + 1);
+                                const bool keep_hot_tier =
+                                    !defer_dir &&
+                                    current_dir_task.is_hot_seed &&
+                                    current_dir_task.depth < 3;
+
+                                BfsSubfolderTask child_task{
+                                    std::move(child_full),
+                                    child_depth,
+                                    static_cast<uint8_t>(held_volume_idx),
+                                    keep_hot_tier};
+
+                                if (defer_dir || (c->is_this_pc_scope && current_vol_removable)) {
+                                    local_tier2_dirs.push_back(std::move(child_task));
+                                } else if (keep_hot_tier) {
+                                    local_tier0_dirs.push_back(std::move(child_task));
+                                } else {
+                                    local_tier1_dirs.push_back(std::move(child_task));
+                                }
                             }
                         }
 
@@ -3383,14 +4132,29 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                             const size_t new_since_flush =
                                 c->accumulated_hits.size() - c->last_flushed_count;
                             const uint64_t elapsed_ms = now_ms - c->last_flush_tick_ms;
-                            const bool burst_flush =
-                                (new_since_flush >= kStreamBatchFlushThreshold &&
-                                 elapsed_ms >= kStreamFlushIntervalMs);
-                            const bool first_hit_flush =
-                                (c->last_flushed_count == 0 && new_since_flush > 0 && elapsed_ms >= 120u);
-                            const bool periodic_flush =
-                                (new_since_flush > 0 && elapsed_ms >= 350u);
-                            if (burst_flush || first_hit_flush || periodic_flush) {
+
+                            // Adaptive flush backoff: fast <80ms first screen, then progressively
+                            // widen batch/interval as result count grows to cut copy+sort churn.
+                            bool should_flush_now = false;
+                            if (c->last_flushed_count == 0) {
+                                should_flush_now =
+                                    (new_since_flush >= 32u) ||
+                                    (new_since_flush > 0 && elapsed_ms >= 80u);
+                            } else if (c->last_flushed_count < 256u) {
+                                should_flush_now =
+                                    (new_since_flush >= kStreamBatchFlushThreshold && elapsed_ms >= 120u) ||
+                                    (new_since_flush > 0 && elapsed_ms >= 300u);
+                            } else if (c->last_flushed_count < 1024u) {
+                                should_flush_now =
+                                    (new_since_flush >= 192u && elapsed_ms >= 300u) ||
+                                    (new_since_flush > 0 && elapsed_ms >= 550u);
+                            } else {
+                                should_flush_now =
+                                    (new_since_flush >= 512u && elapsed_ms >= 600u) ||
+                                    (new_since_flush > 0 && elapsed_ms >= 900u);
+                            }
+
+                            if (should_flush_now) {
                                 snapshot_copy = c->accumulated_hits;
                                 c->last_flushed_count = c->accumulated_hits.size();
                                 c->last_flush_tick_ms = now_ms;
@@ -3404,8 +4168,7 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
 
                     if (should_stream_flush &&
                         !IsUserCancelled(*c) &&
-                        !c->cap_stop_source.stop_requested() &&
-                        c->ev_bus != nullptr) {
+                        !c->cap_stop_source.stop_requested()) {
                         const auto live_sort = c->lifetime->GetSortOverride();
                         auto progressive_snap = BuildSnapshotFromTrack1AndRecursive(
                             c->base_snap,
@@ -3421,7 +4184,7 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                         DualTrackSearchEngine* const self_ptr = c->owner;
                         const auto life = c->lifetime;
                         const uint64_t gen = c->search_gen;
-                        c->ev_bus->PostCallbackToMainThread(
+                        (void)life->PostToMainThread(
                             [self_ptr, life, gen, snap = std::move(progressive_snap)]() {
                                 if (!life->alive.load(std::memory_order_acquire) ||
                                     life->search_generation.load(std::memory_order_acquire) != gen) {
@@ -3433,43 +4196,9 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                             });
                     }
                 }
-
-                uint32_t newly_spawned = 0;
-                if (!local_discovered_dirs.empty() || !local_low_priority_dirs.empty()) {
-                    if (IsUserCancelled(*c) || c->cap_stop_source.stop_requested()) {
-                        local_discovered_dirs.clear();
-                        local_low_priority_dirs.clear();
-                    } else {
-                        std::lock_guard<std::mutex> lock(c->frontier_mutex);
-                        for (auto& d : local_discovered_dirs) {
-                            c->frontier.push_back(std::move(d));
-                        }
-                        local_discovered_dirs.clear();
-                        for (auto& d : local_low_priority_dirs) {
-                            c->low_priority_frontier.push_back(std::move(d));
-                        }
-                        local_low_priority_dirs.clear();
-
-                        if (!IsUserCancelled(*c) &&
-                            !c->cap_stop_source.stop_requested() &&
-                            c->running_workers < c->max_workers) {
-                            const uint32_t avail_slots = c->max_workers - c->running_workers;
-                            const size_t total_pending =
-                                c->frontier.size() + c->low_priority_frontier.size();
-                            newly_spawned = static_cast<uint32_t>(
-                                (std::min)(total_pending, static_cast<size_t>(avail_slots)));
-                            c->running_workers += newly_spawned;
-                        }
-                    }
-                }
-                for (uint32_t s = 0; s < newly_spawned; ++s) {
-                    SpawnWorker(c);
-                }
             }
 
-            if (is_final_finishing_worker &&
-                !IsUserCancelled(*c) &&
-                c->ev_bus != nullptr) {
+            if (is_final_finishing_worker && !IsUserCancelled(*c)) {
                 std::vector<RecursiveMatchedItem> final_hits;
                 size_t flushed_count = 0;
                 bool truncated = false;
@@ -3484,10 +4213,10 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                 const auto life = c->lifetime;
                 const uint64_t gen = c->search_gen;
 
+                std::shared_ptr<DirectorySnapshot> final_snap;
                 if (flushed_count == 0 && final_hits.empty()) {
-                    std::shared_ptr<DirectorySnapshot> completed_empty;
                     if (c->track1_snapshot.matched_base_indices.empty()) {
-                        completed_empty = BuildSnapshotFromTrack1AndRecursive(
+                        final_snap = BuildSnapshotFromTrack1AndRecursive(
                             c->base_snap,
                             c->track1_snapshot,
                             {},
@@ -3495,21 +4224,11 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                             c->lifetime->GetSortOverride(),
                             false,
                             false);
-                        completed_empty->is_incremental_watcher_update = true;
+                        final_snap->is_incremental_watcher_update = true;
                     }
-                    c->ev_bus->PostCallbackToMainThread(
-                        [self_ptr, life, gen, snap = std::move(completed_empty)]() {
-                            if (!life->alive.load(std::memory_order_acquire) ||
-                                life->search_generation.load(std::memory_order_acquire) != gen) {
-                                return;
-                            }
-                            if (self_ptr->on_snapshot_ready_) {
-                                self_ptr->on_snapshot_ready_(snap, true);
-                            }
-                        });
                 } else {
                     const auto live_sort = c->lifetime->GetSortOverride();
-                    auto final_snap = BuildSnapshotFromTrack1AndRecursive(
+                    final_snap = BuildSnapshotFromTrack1AndRecursive(
                         c->base_snap,
                         c->track1_snapshot,
                         final_hits,
@@ -3518,33 +4237,65 @@ void DualTrackSearchEngine::StartTrack2RecursiveBfs(
                         false,
                         truncated);
                     final_snap->is_incremental_watcher_update = true;
-
-                    c->ev_bus->PostCallbackToMainThread(
-                        [self_ptr, life, gen, snap = std::move(final_snap)]() {
-                            if (!life->alive.load(std::memory_order_acquire) ||
-                                life->search_generation.load(std::memory_order_acquire) != gen) {
-                                return;
-                            }
-                            if (self_ptr->on_snapshot_ready_) {
-                                self_ptr->on_snapshot_ready_(snap, true);
-                            }
-                        });
                 }
+
+                std::shared_ptr<const std::vector<RecursiveMatchedItem>> cache_items;
+                if (!truncated) {
+                    cache_items = std::make_shared<const std::vector<RecursiveMatchedItem>>(
+                        std::move(final_hits));
+                }
+
+                (void)life->PostToMainThread(
+                    [self_ptr,
+                     life,
+                     gen,
+                     base_snap = c->base_snap,
+                     query_spec = c->query_spec,
+                     show_hidden = c->show_hidden,
+                     show_super_hidden = c->show_super_hidden,
+                     show_extensions = c->show_extensions,
+                     cache_items = std::move(cache_items),
+                     snap = std::move(final_snap)]() {
+                        if (!life->alive.load(std::memory_order_acquire) ||
+                            life->search_generation.load(std::memory_order_acquire) != gen) {
+                            return;
+                        }
+                        if (cache_items && base_snap && query_spec) {
+                            std::lock_guard<std::mutex> lock(self_ptr->state_mutex_);
+                            if (self_ptr->base_snapshot_ &&
+                                self_ptr->base_snapshot_->generation_id == base_snap->generation_id &&
+                                self_ptr->base_snapshot_->folder_path == base_snap->folder_path &&
+                                self_ptr->active_query_ == query_spec->normalized_query) {
+                                self_ptr->completed_track2_cache_ = CompletedTrack2Cache{
+                                    base_snap->generation_id,
+                                    base_snap->folder_path,
+                                    query_spec->normalized_query,
+                                    query_spec,
+                                    show_hidden,
+                                    show_super_hidden,
+                                    show_extensions,
+                                    cache_items};
+                            }
+                        }
+                        if (self_ptr->on_snapshot_ready_) {
+                            self_ptr->on_snapshot_ready_(snap, true);
+                        }
+                    });
             }
         }
     };
 
-    uint32_t initial_workers = 0;
-    {
-        std::lock_guard<std::mutex> lock(ctx->frontier_mutex);
-        const size_t total_initial =
-            ctx->frontier.size() + ctx->low_priority_frontier.size();
-        initial_workers = static_cast<uint32_t>(
-            (std::min)(total_initial, static_cast<size_t>(ctx->max_workers)));
-        ctx->running_workers = initial_workers;
-    }
-    for (uint32_t w = 0; w < initial_workers; ++w) {
-        BfsWorkerRunner::SpawnWorker(ctx);
+    // Launch a single bootstrap worker off the UI thread so volume IOCTLs and known-folder probes
+    // never block the message pump. Always acquire a slot (allow_over_cap = true) so a new search
+    // cannot be starved to 0 workers by a previous cancelled search stuck on a slow USB/network drive.
+    ctx->running_workers = 1u;
+    (void)TryAcquireLiveBfsWorkerSlot(true);
+    try {
+        std::thread([ctx]() { BfsWorkerRunner::BootstrapAndRun(ctx); }).detach();
+    } catch (...) {
+        g_live_bfs_workers.fetch_sub(1u, std::memory_order_acq_rel);
+        ctx->running_workers = 0u;
+        BfsWorkerRunner::PostEmptyCompletion(ctx, false);
     }
 }
 

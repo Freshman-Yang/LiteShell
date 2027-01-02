@@ -92,6 +92,7 @@ public:
     inline static constexpr float kStatusBarHeightDip = 28.0f;
     inline static constexpr UINT_PTR kSearchTrack2DebounceTimerId = 0x4C535344u; // 'LSSD'
     inline static constexpr UINT kSearchTrack2DebounceMs = 140u;
+    inline static constexpr UINT kSearchTrack2BroadScopeDebounceMs = 320u;
     inline static constexpr UINT_PTR kSlowRenameTimerId = FileListViewport::kSlowRenameTimerId; // 'LSFR'
 
     FileExplorerWindow();
@@ -181,6 +182,9 @@ public:
     void SetSpecialPathViewRouter(SpecialPathViewRouterCallback cb) { special_view_router_ = std::move(cb); }
     void SetOnPreviewTargetChanged(PreviewTargetChangedCallback cb) { on_preview_target_changed_ = std::move(cb); }
     void SetOnSearchQueryDispatched(SearchQueryDispatchedCallback cb) { on_search_dispatched_ = std::move(cb); }
+    void SetOnSearchCacheInvalidate(std::function<void()> cb) {
+        on_search_cache_invalidate_ = std::move(cb);
+    }
     void SetOnSearchSortOverrideChanged(
         std::function<void(std::optional<std::pair<shell_view::ShellSortField, bool>>)> cb) {
         on_search_sort_override_changed_ = std::move(cb);
@@ -365,6 +369,7 @@ private:
     SpecialPathViewRouterCallback special_view_router_;
     PreviewTargetChangedCallback on_preview_target_changed_;
     SearchQueryDispatchedCallback on_search_dispatched_;
+    std::function<void()> on_search_cache_invalidate_;
     std::function<void(std::optional<std::pair<shell_view::ShellSortField, bool>>)>
         on_search_sort_override_changed_;
     DeviceChangeCallback on_device_change_;
