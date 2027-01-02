@@ -1638,7 +1638,7 @@ void TaskbarContextMenus::ShowAppGroupMenu(
     };
 
     // ------------------------------------------------------------------------
-    // Top Group: Application-Registered Jump List (CustomDestinations Protocol)
+    // Top Group: Application Jump List (CustomDestinations + AutomaticDestinations)
     // ------------------------------------------------------------------------
     {
         bool prefer_dark = true;
@@ -1649,10 +1649,10 @@ void TaskbarContextMenus::ShowAppGroupMenu(
         const AppJumpList jump_list =
             JumpListReader::QueryForAppGroup(group, ctx_.appCatalog, icon_px, prefer_dark);
         if (!jump_list.Empty()) {
-            bool has_custom_category = false;
+            bool has_non_task_category = false;
             for (const auto& cat : jump_list.categories) {
-                if (!cat.is_tasks) {
-                    has_custom_category = true;
+                if (cat.kind != JumpListCategoryKind::Tasks) {
+                    has_non_task_category = true;
                     break;
                 }
             }
@@ -1664,10 +1664,28 @@ void TaskbarContextMenus::ShowAppGroupMenu(
                 if (!items_.empty() && !items_.back().is_separator) {
                     add_separator();
                 }
-                if (!cat.is_tasks && !cat.title.empty()) {
-                    add_header(cat.title);
-                } else if (cat.is_tasks && has_custom_category) {
-                    add_header(SelectZhEn(L"任务", L"Tasks"));
+
+                switch (cat.kind) {
+                    case JumpListCategoryKind::Pinned:
+                        add_header(SelectZhEn(L"已固定", L"Pinned"));
+                        break;
+                    case JumpListCategoryKind::Recent:
+                        add_header(SelectZhEn(L"最近使用", L"Recent"));
+                        break;
+                    case JumpListCategoryKind::Frequent:
+                        add_header(SelectZhEn(L"常用", L"Frequent"));
+                        break;
+                    case JumpListCategoryKind::Tasks:
+                        if (has_non_task_category) {
+                            add_header(SelectZhEn(L"任务", L"Tasks"));
+                        }
+                        break;
+                    case JumpListCategoryKind::Custom:
+                    default:
+                        if (!cat.title.empty()) {
+                            add_header(cat.title);
+                        }
+                        break;
                 }
 
                 for (const auto& jl_item : cat.items) {
@@ -1683,8 +1701,9 @@ void TaskbarContextMenus::ShowAppGroupMenu(
                     entry.bitmap_icon = ResolveJumpListIconBitmap(jl_item, icon_px);
                     if (entry.bitmap_icon == nullptr) {
                         entry.has_icon = true;
-                        entry.icon = cat.is_tasks ? core::FluentIconGlyph::ArrowRight
-                                                  : core::FluentIconGlyph::Document;
+                        entry.icon = (cat.kind == JumpListCategoryKind::Tasks)
+                                         ? core::FluentIconGlyph::ArrowRight
+                                         : core::FluentIconGlyph::Document;
                     }
                     entry.on_invoke = [jl_item, resolved_mon]() {
                         InvokeJumpListEntry(jl_item, resolved_mon);

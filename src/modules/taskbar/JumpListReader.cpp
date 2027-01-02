@@ -8,6 +8,8 @@
 #include "shell_view/IconExtractionPipeline.h"
 
 #include <appmodel.h>
+#include <cmath>
+#include <cstring>
 #include <ole2.h>
 
 namespace liteshell::modules::taskbar {
@@ -20,11 +22,18 @@ constexpr uint32_t kCatTypeCustom = 0u;
 constexpr uint32_t kCatTypeKnown = 1u;
 constexpr uint32_t kCatTypeTasks = 2u;
 
+// Standard Windows KNOWNDESTCATEGORY enum values serialized in CustomDestinations kCatTypeKnown
+constexpr uint32_t kKnownCategoryFrequent = 1u; // KDC_FREQUENT
+constexpr uint32_t kKnownCategoryRecent = 2u;   // KDC_RECENT
+
 constexpr size_t kMaxJumpListFileBytes = 2u * 1024u * 1024u; // 2 MB hard cap
+constexpr size_t kMinAutoDestFileBytes = 512u;               // Minimum OLE compound file header
 constexpr uint32_t kMaxCategoriesPerFile = 32u;
 constexpr uint32_t kMaxRawItemsPerCategory = 64u;
-constexpr size_t kMaxVisibleCustomItems = 8u;
-constexpr size_t kMaxVisibleTaskItems = 12u;
+constexpr uint32_t kMaxAutoDestListEntries = 256u;
+constexpr size_t kMaxVisibleCustomItems = 6u;
+constexpr size_t kMaxVisibleNonTaskItemsTotal = 8u;
+constexpr size_t kMaxVisibleTaskItems = 10u;
 constexpr size_t kMaxJumpListCacheEntries = 16u;
 
 // Standard Windows property keys used inside CustomDestinations serialized IShellLink objects
@@ -55,10 +64,24 @@ constexpr PROPERTYKEY kPkeyLinkArguments = {
     100
 };
 
-struct CachedJumpListEntry {
-    std::wstring file_path;
-    uint64_t file_size = 0;
+struct JumpListFileStamp {
+    std::wstring path;
+    uint64_t size = 0;
     uint64_t write_time_100ns = 0;
+
+    [[nodiscard]] bool Valid() const noexcept {
+        return !path.empty();
+    }
+
+    [[nodiscard]] bool operator==(const JumpListFileStamp& other) const noexcept {
+        return path == other.path && size == other.size &&
+               write_time_100ns == other.write_time_100ns;
+    }
+};
+
+struct CachedJumpListEntry {
+    JumpListFileStamp custom_file;
+    JumpListFileStamp auto_file;
     uint32_t icon_px = 24;
     bool prefer_dark = true;
     AppJumpList result;
@@ -237,7 +260,7 @@ std::unordered_map<std::wstring, std::wstring> g_start_menu_exe_to_aumid;
     return std::wstring(s.substr(start, end - start));
 }
 
-[[nodiscard]] std::wstring GetCustomDestinationsDirectory() {
+[[nodiscard]] std::wstring GetRecentSubdirectory(std::wstring_view subdir) {
     PWSTR recent_path = nullptr;
     if (FAILED(::SHGetKnownFolderPath(FOLDERID_Recent, KF_FLAG_DEFAULT, nullptr, &recent_path)) ||
         recent_path == nullptr) {
@@ -248,14 +271,75 @@ std::unordered_map<std::wstring, std::wstring> g_start_menu_exe_to_aumid;
     if (!dir.empty() && dir.back() != L'\\') {
         dir.push_back(L'\\');
     }
-    dir += L"CustomDestinations\\";
+    dir.append(subdir);
+    if (!dir.empty() && dir.back() != L'\\') {
+        dir.push_back(L'\\');
+    }
     return dir;
 }
 
-[[nodiscard]] std::wstring FormatHashHex(uint64_t hash) {
+// Windows Shell formats CRC64 AppID filenames with %I64x (lowercase hex WITHOUT leading zeros,
+// e.g. Notepad 0x0a61657a5e5dfbdc -> "a61657a5e5dfbdc.automaticDestinations-ms").
+[[nodiscard]] std::wstring FormatHashHexUnpadded(uint64_t hash) {
+    wchar_t buf[20]{};
+    std::swprintf(buf, std::size(buf), L"%llx", static_cast<unsigned long long>(hash));
+    return std::wstring(buf);
+}
+
+[[nodiscard]] std::wstring FormatHashHexPadded(uint64_t hash) {
     wchar_t buf[20]{};
     std::swprintf(buf, std::size(buf), L"%016llx", static_cast<unsigned long long>(hash));
     return std::wstring(buf);
+}
+
+[[nodiscard]] bool ReadFileIntoMemory(
+    const std::wstring& path,
+    size_t min_bytes,
+    size_t max_bytes,
+    std::vector<uint8_t>& out_bytes) {
+    out_bytes.clear();
+    if (path.empty()) {
+        return false;
+    }
+
+    // Permissive sharing ensures running applications writing Jump Lists are never blocked.
+    wil::unique_hfile file(::CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr));
+    if (!file.is_valid()) {
+        return false;
+    }
+
+    LARGE_INTEGER file_size_li{};
+    if (::GetFileSizeEx(file.get(), &file_size_li) == FALSE ||
+        file_size_li.QuadPart < static_cast<LONGLONG>(min_bytes) ||
+        static_cast<uint64_t>(file_size_li.QuadPart) > max_bytes) {
+        return false;
+    }
+
+    std::vector<uint8_t> bytes(static_cast<size_t>(file_size_li.QuadPart));
+    DWORD total_read = 0;
+    while (total_read < bytes.size()) {
+        DWORD chunk = 0;
+        if (::ReadFile(
+                file.get(),
+                bytes.data() + total_read,
+                static_cast<DWORD>(bytes.size() - total_read),
+                &chunk,
+                nullptr) == FALSE ||
+            chunk == 0) {
+            return false;
+        }
+        total_read += chunk;
+    }
+
+    out_bytes = std::move(bytes);
+    return true;
 }
 
 [[nodiscard]] bool ReadExactFromStream(IStream* stm, void* dst, ULONG bytes) noexcept {
@@ -651,29 +735,16 @@ void EnsureStartMenuExeToAumidMapBuiltLocked() {
     }
 }
 
-struct ResolvedCustomDestFile {
+struct ResolvedJumpListFiles {
     std::wstring aumid;
-    std::wstring file_path;
-    uint64_t file_size = 0;
-    uint64_t write_time_100ns = 0;
+    JumpListFileStamp custom_file;
+    JumpListFileStamp auto_file;
 };
 
-[[nodiscard]] bool TryProbeAumidFile(
-    std::wstring_view custom_dest_dir,
-    std::wstring_view candidate_aumid,
-    std::unordered_set<uint64_t>& tested_hashes,
-    ResolvedCustomDestFile& out_file) {
-    if (candidate_aumid.empty() || IsSyntheticInternalAumid(candidate_aumid)) {
-        return false;
-    }
-    const uint64_t hash = JumpListReader::ComputeAppIdHash(candidate_aumid);
-    if (!tested_hashes.insert(hash).second) {
-        return false;
-    }
-    std::wstring path(custom_dest_dir);
-    path += FormatHashHex(hash);
-    path += L".customDestinations-ms";
-
+[[nodiscard]] bool TryStatJumpListFile(
+    const std::wstring& path,
+    uint64_t min_bytes,
+    JumpListFileStamp& out_stamp) {
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) == FALSE) {
         return false;
@@ -683,41 +754,112 @@ struct ResolvedCustomDestFile {
     }
     const uint64_t size =
         (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
-    if (size <= 12u || size > kMaxJumpListFileBytes) {
+    if (size < min_bytes || size > kMaxJumpListFileBytes) {
         return false;
     }
     const uint64_t wt =
         (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
         static_cast<uint64_t>(fad.ftLastWriteTime.dwLowDateTime);
-    out_file.aumid = std::wstring(candidate_aumid);
-    out_file.file_path = std::move(path);
-    out_file.file_size = size;
-    out_file.write_time_100ns = wt;
+    out_stamp.path = path;
+    out_stamp.size = size;
+    out_stamp.write_time_100ns = wt;
     return true;
 }
 
-[[nodiscard]] std::optional<ResolvedCustomDestFile> ResolveCustomDestinationsFileForGroup(
+[[nodiscard]] bool TryProbeHashedFile(
+    std::wstring_view dir,
+    std::wstring_view hash_unpadded,
+    std::wstring_view hash_padded,
+    std::wstring_view extension,
+    uint64_t min_bytes,
+    JumpListFileStamp& out_stamp) {
+    if (dir.empty()) {
+        return false;
+    }
+    std::wstring path(dir);
+    path.append(hash_unpadded);
+    path.append(extension);
+    if (TryStatJumpListFile(path, min_bytes, out_stamp)) {
+        return true;
+    }
+    if (hash_unpadded != hash_padded) {
+        path.assign(dir);
+        path.append(hash_padded);
+        path.append(extension);
+        if (TryStatJumpListFile(path, min_bytes, out_stamp)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool TryProbeAumidFiles(
+    std::wstring_view custom_dest_dir,
+    std::wstring_view auto_dest_dir,
+    std::wstring_view candidate_aumid,
+    std::unordered_set<uint64_t>& tested_hashes,
+    ResolvedJumpListFiles& out_files) {
+    if (candidate_aumid.empty() || IsSyntheticInternalAumid(candidate_aumid)) {
+        return false;
+    }
+    const uint64_t hash = JumpListReader::ComputeAppIdHash(candidate_aumid);
+    if (!tested_hashes.insert(hash).second) {
+        return false;
+    }
+
+    const std::wstring hash_unpadded = FormatHashHexUnpadded(hash);
+    const std::wstring hash_padded = FormatHashHexPadded(hash);
+
+    JumpListFileStamp custom_stamp{};
+    JumpListFileStamp auto_stamp{};
+    const bool has_custom = TryProbeHashedFile(
+        custom_dest_dir,
+        hash_unpadded,
+        hash_padded,
+        L".customDestinations-ms",
+        13u,
+        custom_stamp);
+    const bool has_auto = TryProbeHashedFile(
+        auto_dest_dir,
+        hash_unpadded,
+        hash_padded,
+        L".automaticDestinations-ms",
+        kMinAutoDestFileBytes,
+        auto_stamp);
+
+    if (!has_custom && !has_auto) {
+        return false;
+    }
+
+    out_files.aumid = std::wstring(candidate_aumid);
+    out_files.custom_file = std::move(custom_stamp);
+    out_files.auto_file = std::move(auto_stamp);
+    return true;
+}
+
+[[nodiscard]] std::optional<ResolvedJumpListFiles> ResolveJumpListFilesForGroup(
     const TaskbarAppGroup& group,
     const shell_view::AppCatalogBridge* app_catalog) {
-    const std::wstring custom_dir = GetCustomDestinationsDirectory();
-    if (custom_dir.empty()) {
+    const std::wstring custom_dir = GetRecentSubdirectory(L"CustomDestinations");
+    const std::wstring auto_dir = GetRecentSubdirectory(L"AutomaticDestinations");
+    if (custom_dir.empty() && auto_dir.empty()) {
         return std::nullopt;
     }
 
     std::unordered_set<uint64_t> tested_hashes;
-    ResolvedCustomDestFile found{};
+    ResolvedJumpListFiles found{};
 
     // Priority 1: Explicit AUMIDs attached to the group, active window instance, or pinned entry
-    if (TryProbeAumidFile(custom_dir, group.aumid, tested_hashes, found)) {
+    if (TryProbeAumidFiles(custom_dir, auto_dir, group.aumid, tested_hashes, found)) {
         return found;
     }
     if (const auto* primary = group.GetPrimaryInstance()) {
-        if (TryProbeAumidFile(custom_dir, primary->aumid, tested_hashes, found)) {
+        if (TryProbeAumidFiles(custom_dir, auto_dir, primary->aumid, tested_hashes, found)) {
             return found;
         }
     }
     if (group.is_pinned &&
-        TryProbeAumidFile(custom_dir, group.pinned_item.aumid, tested_hashes, found)) {
+        TryProbeAumidFiles(custom_dir, auto_dir, group.pinned_item.aumid, tested_hashes, found)) {
         return found;
     }
 
@@ -737,16 +879,18 @@ struct ResolvedCustomDestFile {
 
     // Priority 2: Windows automatic KnownFolder-substituted AppID + raw exe path
     if (const std::wstring auto_aumid = SynthesizeKnownFolderAutoAppId(exe_path);
-        !auto_aumid.empty() && TryProbeAumidFile(custom_dir, auto_aumid, tested_hashes, found)) {
+        !auto_aumid.empty() &&
+        TryProbeAumidFiles(custom_dir, auto_dir, auto_aumid, tested_hashes, found)) {
         return found;
     }
-    if (TryProbeAumidFile(custom_dir, exe_path, tested_hashes, found)) {
+    if (TryProbeAumidFiles(custom_dir, auto_dir, exe_path, tested_hashes, found)) {
         return found;
     }
 
     // Priority 3: Registry HKCR\Applications\<exe>\AppUserModelID
     if (const std::wstring reg_aumid = QueryRegistryAppUserModelId(exe_path);
-        !reg_aumid.empty() && TryProbeAumidFile(custom_dir, reg_aumid, tested_hashes, found)) {
+        !reg_aumid.empty() &&
+        TryProbeAumidFiles(custom_dir, auto_dir, reg_aumid, tested_hashes, found)) {
         return found;
     }
 
@@ -770,7 +914,7 @@ struct ResolvedCustomDestFile {
                     if (shell_view::IconExtractionPipeline::ParseLnkBinaryInMemory(
                             entry.action_path, parsed) &&
                         !parsed.aumid.empty() &&
-                        TryProbeAumidFile(custom_dir, parsed.aumid, tested_hashes, found)) {
+                        TryProbeAumidFiles(custom_dir, auto_dir, parsed.aumid, tested_hashes, found)) {
                         return found;
                     }
                 }
@@ -791,7 +935,7 @@ struct ResolvedCustomDestFile {
             }
         }
         if (!mapped_aumid.empty() &&
-            TryProbeAumidFile(custom_dir, mapped_aumid, tested_hashes, found)) {
+            TryProbeAumidFiles(custom_dir, auto_dir, mapped_aumid, tested_hashes, found)) {
             return found;
         }
     }
@@ -919,9 +1063,10 @@ struct ResolvedCustomDestFile {
             }
         }
 
-        // Prune deleted local document/folder shortcuts from Custom categories (e.g. deleted recent files),
-        // without touching remote UNC paths or URI targets.
-        if (!is_tasks_category && entry.arguments.empty() && !LooksLikeUriTarget(entry.target_path)) {
+        // Prune deleted local document/folder shortcuts from non-Tasks categories (e.g. deleted recent files),
+        // without touching remote UNC paths, URI targets, or virtual shell CLSID parsing paths.
+        if (!is_tasks_category && entry.arguments.empty() &&
+            !LooksLikeUriTarget(entry.target_path) && !entry.target_path.starts_with(L"::{")) {
             const auto remote =
                 shell_view::IconExtractionPipeline::AnalyzePathRemoteCharacteristics(entry.target_path);
             if (!remote.is_remote && !IsSafeLocalExistingPath(entry.target_path)) {
@@ -969,53 +1114,308 @@ struct ResolvedCustomDestFile {
     return entry;
 }
 
-[[nodiscard]] AppJumpList ParseCustomDestinationsFile(
-    const ResolvedCustomDestFile& resolved,
+struct AutoDestListRecord {
+    uint32_t entry_id = 0;
+    float access_count = 0.0f;
+    uint64_t last_access_ft = 0;
+    int32_t pin_status = -1;
+};
+
+template <typename T>
+[[nodiscard]] T ReadUnalignedLE(const uint8_t* ptr) noexcept {
+    T value{};
+    std::memcpy(&value, ptr, sizeof(T));
+    return value;
+}
+
+class AutomaticDestinationsStore {
+public:
+    bool LoadFromFile(const std::wstring& path) {
+        std::vector<uint8_t> bytes;
+        if (!ReadFileIntoMemory(path, kMinAutoDestFileBytes, kMaxJumpListFileBytes, bytes)) {
+            return false;
+        }
+
+        // Open the OLE Compound File strictly in memory so no handle is held on disk.
+        HGLOBAL hglobal = ::GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+        if (hglobal == nullptr) {
+            return false;
+        }
+        void* locked = ::GlobalLock(hglobal);
+        if (locked == nullptr) {
+            ::GlobalFree(hglobal);
+            return false;
+        }
+        std::memcpy(locked, bytes.data(), bytes.size());
+        ::GlobalUnlock(hglobal);
+
+        Microsoft::WRL::ComPtr<ILockBytes> lock_bytes;
+        if (FAILED(::CreateILockBytesOnHGlobal(hglobal, TRUE, &lock_bytes)) ||
+            lock_bytes == nullptr) {
+            ::GlobalFree(hglobal);
+            return false;
+        }
+
+        Microsoft::WRL::ComPtr<IStorage> storage;
+        if (FAILED(::StgOpenStorageOnILockBytes(
+                lock_bytes.Get(),
+                nullptr,
+                STGM_READ | STGM_SHARE_EXCLUSIVE,
+                nullptr,
+                0,
+                &storage)) ||
+            storage == nullptr) {
+            return false;
+        }
+
+        Microsoft::WRL::ComPtr<IStream> dest_list_stm;
+        if (FAILED(storage->OpenStream(
+                L"DestList", nullptr, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &dest_list_stm)) ||
+            dest_list_stm == nullptr) {
+            return false;
+        }
+
+        STATSTG st{};
+        if (FAILED(dest_list_stm->Stat(&st, STATFLAG_NONAME))) {
+            return false;
+        }
+        const uint64_t stream_len = st.cbSize.QuadPart;
+        if (stream_len < 32u || stream_len > kMaxJumpListFileBytes) {
+            return false;
+        }
+
+        std::vector<uint8_t> dl(static_cast<size_t>(stream_len));
+        ULONG total_read = 0;
+        while (total_read < dl.size()) {
+            ULONG chunk = 0;
+            if (FAILED(dest_list_stm->Read(
+                    dl.data() + total_read,
+                    static_cast<ULONG>(dl.size() - total_read),
+                    &chunk)) ||
+                chunk == 0) {
+                return false;
+            }
+            total_read += chunk;
+        }
+
+        const uint32_t version = ReadUnalignedLE<uint32_t>(dl.data() + 0);
+        const uint32_t total_entries = ReadUnalignedLE<uint32_t>(dl.data() + 4);
+        if (total_entries == 0 || total_entries > kMaxAutoDestListEntries) {
+            return false;
+        }
+
+        size_t fixed_entry_bytes = 0;
+        size_t trailing_bytes = 0;
+        if (version == 1u) {
+            fixed_entry_bytes = 112u;
+            trailing_bytes = 0u;
+        } else if (version >= 3u && version <= 10u) {
+            fixed_entry_bytes = 128u;
+            trailing_bytes = 4u;
+        } else {
+            return false;
+        }
+
+        std::vector<AutoDestListRecord> parsed_records;
+        parsed_records.reserve(total_entries);
+
+        size_t off = 32u;
+        for (uint32_t i = 0; i < total_entries; ++i) {
+            if (off + fixed_entry_bytes + 2u > dl.size()) {
+                break;
+            }
+            AutoDestListRecord rec{};
+            rec.entry_id = ReadUnalignedLE<uint32_t>(dl.data() + off + 88u);
+            float raw_access = ReadUnalignedLE<float>(dl.data() + off + 96u);
+            rec.access_count = std::isfinite(raw_access) ? raw_access : 0.0f;
+            rec.last_access_ft = ReadUnalignedLE<uint64_t>(dl.data() + off + 100u);
+            rec.pin_status = ReadUnalignedLE<int32_t>(dl.data() + off + 108u);
+
+            const uint16_t str_chars = ReadUnalignedLE<uint16_t>(dl.data() + off + fixed_entry_bytes);
+            const size_t str_bytes = static_cast<size_t>(str_chars) * sizeof(wchar_t);
+            const size_t next_off = off + fixed_entry_bytes + 2u + str_bytes + trailing_bytes;
+            if (next_off > dl.size()) {
+                break;
+            }
+
+            parsed_records.push_back(rec);
+            off = next_off;
+        }
+
+        if (parsed_records.empty()) {
+            return false;
+        }
+
+        lock_bytes_ = std::move(lock_bytes);
+        storage_ = std::move(storage);
+        records_ = std::move(parsed_records);
+        return true;
+    }
+
+    [[nodiscard]] bool IsLoaded() const noexcept {
+        return storage_ != nullptr && !records_.empty();
+    }
+
+    [[nodiscard]] JumpListCategory BuildCategory(
+        JumpListCategoryKind kind,
+        std::wstring_view app_aumid,
+        uint32_t target_icon_px,
+        bool prefer_dark_theme,
+        size_t max_items) const {
+        JumpListCategory cat{};
+        cat.kind = kind;
+        cat.is_tasks = false;
+        if (!IsLoaded() || max_items == 0) {
+            return cat;
+        }
+
+        std::vector<const AutoDestListRecord*> candidates;
+        candidates.reserve(records_.size());
+        for (const auto& rec : records_) {
+            if (kind == JumpListCategoryKind::Pinned) {
+                if (rec.pin_status >= 0) {
+                    candidates.push_back(&rec);
+                }
+            } else {
+                if (rec.pin_status < 0) {
+                    candidates.push_back(&rec);
+                }
+            }
+        }
+        if (candidates.empty()) {
+            return cat;
+        }
+
+        if (kind == JumpListCategoryKind::Pinned) {
+            std::stable_sort(
+                candidates.begin(),
+                candidates.end(),
+                [](const AutoDestListRecord* a, const AutoDestListRecord* b) {
+                    if (a->pin_status != b->pin_status) {
+                        return a->pin_status < b->pin_status;
+                    }
+                    return a->last_access_ft > b->last_access_ft;
+                });
+        } else if (kind == JumpListCategoryKind::Frequent) {
+            std::stable_sort(
+                candidates.begin(),
+                candidates.end(),
+                [](const AutoDestListRecord* a, const AutoDestListRecord* b) {
+                    if (a->access_count != b->access_count) {
+                        return a->access_count > b->access_count;
+                    }
+                    return a->last_access_ft > b->last_access_ft;
+                });
+        } else {
+            // JumpListCategoryKind::Recent
+            std::stable_sort(
+                candidates.begin(),
+                candidates.end(),
+                [](const AutoDestListRecord* a, const AutoDestListRecord* b) {
+                    return a->last_access_ft > b->last_access_ft;
+                });
+        }
+
+        for (const AutoDestListRecord* rec : candidates) {
+            if (cat.items.size() >= max_items) {
+                break;
+            }
+            wchar_t stream_name[16]{};
+            std::swprintf(stream_name, std::size(stream_name), L"%x", rec->entry_id);
+
+            Microsoft::WRL::ComPtr<IStream> link_stm;
+            if (FAILED(storage_->OpenStream(
+                    stream_name, nullptr, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &link_stm)) ||
+                link_stm == nullptr) {
+                continue;
+            }
+
+            Microsoft::WRL::ComPtr<IShellLinkW> link;
+            if (FAILED(::CoCreateInstance(
+                    CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+                link == nullptr) {
+                continue;
+            }
+
+            Microsoft::WRL::ComPtr<IPersistStream> persist;
+            if (FAILED(link.As(&persist)) || persist == nullptr ||
+                FAILED(persist->Load(link_stm.Get()))) {
+                continue;
+            }
+
+            auto parsed = ParseSingleDestinationObject(
+                link.Get(), app_aumid, false, target_icon_px, prefer_dark_theme);
+            if (!parsed.has_value() || parsed->is_separator) {
+                continue;
+            }
+            cat.items.push_back(std::move(*parsed));
+        }
+
+        return cat;
+    }
+
+private:
+    Microsoft::WRL::ComPtr<ILockBytes> lock_bytes_;
+    Microsoft::WRL::ComPtr<IStorage> storage_;
+    std::vector<AutoDestListRecord> records_;
+};
+
+[[nodiscard]] AppJumpList ParseResolvedJumpListFiles(
+    const ResolvedJumpListFiles& resolved,
     uint32_t target_icon_px,
     bool prefer_dark_theme) {
     AppJumpList out{};
     out.resolved_aumid = resolved.aumid;
 
-    // Read file into memory with permissive sharing so running apps are never blocked
-    wil::unique_hfile file(::CreateFileW(
-        resolved.file_path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr));
-    if (!file.is_valid()) {
-        return out;
+    AutomaticDestinationsStore auto_store;
+    if (resolved.auto_file.Valid()) {
+        (void)auto_store.LoadFromFile(resolved.auto_file.path);
     }
 
-    LARGE_INTEGER file_size_li{};
-    if (::GetFileSizeEx(file.get(), &file_size_li) == FALSE ||
-        file_size_li.QuadPart <= 12 ||
-        static_cast<uint64_t>(file_size_li.QuadPart) > kMaxJumpListFileBytes) {
-        return out;
-    }
+    std::vector<JumpListCategory> custom_cats;
+    std::vector<JumpListCategory> task_cats;
+    size_t non_task_remaining = kMaxVisibleNonTaskItemsTotal;
 
-    std::vector<uint8_t> bytes(static_cast<size_t>(file_size_li.QuadPart));
-    DWORD total_read = 0;
-    while (total_read < bytes.size()) {
-        DWORD chunk = 0;
-        if (::ReadFile(
-                file.get(),
-                bytes.data() + total_read,
-                static_cast<DWORD>(bytes.size() - total_read),
-                &chunk,
-                nullptr) == FALSE ||
-            chunk == 0) {
-            return out;
+    // Pinned items from AutomaticDestinations always appear at the top when present.
+    if (auto_store.IsLoaded() && non_task_remaining > 0) {
+        const size_t limit = (std::min)(kMaxVisibleCustomItems, non_task_remaining);
+        JumpListCategory pinned = auto_store.BuildCategory(
+            JumpListCategoryKind::Pinned, resolved.aumid, target_icon_px, prefer_dark_theme, limit);
+        if (!pinned.items.empty()) {
+            non_task_remaining -= pinned.items.size();
+            custom_cats.push_back(std::move(pinned));
         }
-        total_read += chunk;
     }
-    file.reset();
+
+    if (!resolved.custom_file.Valid()) {
+        // AutomaticDestinations-only app (e.g. Win11 Notepad): show Pinned + Recent.
+        if (auto_store.IsLoaded() && non_task_remaining > 0) {
+            const size_t limit = (std::min)(kMaxVisibleCustomItems, non_task_remaining);
+            JumpListCategory recent = auto_store.BuildCategory(
+                JumpListCategoryKind::Recent,
+                resolved.aumid,
+                target_icon_px,
+                prefer_dark_theme,
+                limit);
+            if (!recent.items.empty()) {
+                non_task_remaining -= recent.items.size();
+                custom_cats.push_back(std::move(recent));
+            }
+        }
+        out.categories = std::move(custom_cats);
+        return out;
+    }
+
+    std::vector<uint8_t> bytes;
+    if (!ReadFileIntoMemory(resolved.custom_file.path, 13u, kMaxJumpListFileBytes, bytes)) {
+        out.categories = std::move(custom_cats);
+        return out;
+    }
 
     Microsoft::WRL::ComPtr<IStream> stm;
     stm.Attach(::SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size())));
     if (stm == nullptr) {
+        out.categories = std::move(custom_cats);
         return out;
     }
 
@@ -1025,14 +1425,16 @@ struct ResolvedCustomDestFile {
     if (!ReadUInt32(stm.Get(), version) ||
         !ReadUInt32(stm.Get(), cat_count) ||
         !ReadUInt32(stm.Get(), reserved)) {
+        out.categories = std::move(custom_cats);
         return out;
     }
-    if (version != kCustomDestVersion || cat_count == 0 || cat_count > kMaxCategoriesPerFile) {
+    if (version != kCustomDestVersion || cat_count > kMaxCategoriesPerFile) {
+        out.categories = std::move(custom_cats);
         return out;
     }
 
-    std::vector<JumpListCategory> custom_cats;
-    std::vector<JumpListCategory> task_cats;
+    bool emitted_recent = false;
+    bool emitted_frequent = false;
 
     for (uint32_t c = 0; c < cat_count; ++c) {
         uint32_t cat_type = 0;
@@ -1047,6 +1449,34 @@ struct ResolvedCustomDestFile {
                 footer != kCustomDestFooter) {
                 break;
             }
+            if (auto_store.IsLoaded() && non_task_remaining > 0) {
+                const size_t limit = (std::min)(kMaxVisibleCustomItems, non_task_remaining);
+                if (known_id == kKnownCategoryFrequent && !emitted_frequent) {
+                    emitted_frequent = true;
+                    JumpListCategory freq = auto_store.BuildCategory(
+                        JumpListCategoryKind::Frequent,
+                        resolved.aumid,
+                        target_icon_px,
+                        prefer_dark_theme,
+                        limit);
+                    if (!freq.items.empty()) {
+                        non_task_remaining -= freq.items.size();
+                        custom_cats.push_back(std::move(freq));
+                    }
+                } else if (known_id == kKnownCategoryRecent && !emitted_recent) {
+                    emitted_recent = true;
+                    JumpListCategory recent = auto_store.BuildCategory(
+                        JumpListCategoryKind::Recent,
+                        resolved.aumid,
+                        target_icon_px,
+                        prefer_dark_theme,
+                        limit);
+                    if (!recent.items.empty()) {
+                        non_task_remaining -= recent.items.size();
+                        custom_cats.push_back(std::move(recent));
+                    }
+                }
+            }
             continue;
         }
 
@@ -1056,6 +1486,8 @@ struct ResolvedCustomDestFile {
 
         JumpListCategory category{};
         category.is_tasks = (cat_type == kCatTypeTasks);
+        category.kind =
+            category.is_tasks ? JumpListCategoryKind::Tasks : JumpListCategoryKind::Custom;
 
         if (cat_type == kCatTypeCustom) {
             std::wstring raw_cat_title;
@@ -1070,7 +1502,9 @@ struct ResolvedCustomDestFile {
             break;
         }
 
-        const size_t max_visible = category.is_tasks ? kMaxVisibleTaskItems : kMaxVisibleCustomItems;
+        const size_t max_visible =
+            category.is_tasks ? kMaxVisibleTaskItems
+                              : (std::min)(kMaxVisibleCustomItems, non_task_remaining);
         size_t non_sep_count = 0;
         bool stream_ok = true;
 
@@ -1117,12 +1551,13 @@ struct ResolvedCustomDestFile {
             if (category.is_tasks) {
                 task_cats.push_back(std::move(category));
             } else {
+                non_task_remaining -= (std::min)(non_task_remaining, non_sep_count);
                 custom_cats.push_back(std::move(category));
             }
         }
     }
 
-    // Windows 11 ergonomic ordering: Custom categories at top, Tasks right above standard actions
+    // Windows 11 ergonomic ordering: Pinned / Custom / Known at top, Tasks right above standard actions
     out.categories.reserve(custom_cats.size() + task_cats.size());
     for (auto& cat : custom_cats) {
         out.categories.push_back(std::move(cat));
@@ -1156,7 +1591,7 @@ AppJumpList JumpListReader::QueryForAppGroup(
     const shell_view::AppCatalogBridge* app_catalog,
     uint32_t target_icon_px,
     bool prefer_dark_theme) {
-    const auto resolved = ResolveCustomDestinationsFileForGroup(group, app_catalog);
+    const auto resolved = ResolveJumpListFilesForGroup(group, app_catalog);
     if (!resolved.has_value()) {
         return {};
     }
@@ -1164,9 +1599,8 @@ AppJumpList JumpListReader::QueryForAppGroup(
     {
         std::lock_guard<std::mutex> lock(g_jump_list_mutex);
         for (const auto& entry : g_jump_list_cache) {
-            if (entry.file_path == resolved->file_path &&
-                entry.file_size == resolved->file_size &&
-                entry.write_time_100ns == resolved->write_time_100ns &&
+            if (entry.custom_file == resolved->custom_file &&
+                entry.auto_file == resolved->auto_file &&
                 entry.icon_px == target_icon_px &&
                 entry.prefer_dark == prefer_dark_theme) {
                 return entry.result;
@@ -1174,18 +1608,20 @@ AppJumpList JumpListReader::QueryForAppGroup(
         }
     }
 
-    AppJumpList parsed = ParseCustomDestinationsFile(*resolved, target_icon_px, prefer_dark_theme);
+    AppJumpList parsed = ParseResolvedJumpListFiles(*resolved, target_icon_px, prefer_dark_theme);
 
     {
         std::lock_guard<std::mutex> lock(g_jump_list_mutex);
         auto it = std::find_if(
             g_jump_list_cache.begin(),
             g_jump_list_cache.end(),
-            [&](const CachedJumpListEntry& e) { return e.file_path == resolved->file_path; });
+            [&](const CachedJumpListEntry& e) {
+                return e.custom_file.path == resolved->custom_file.path &&
+                       e.auto_file.path == resolved->auto_file.path;
+            });
         CachedJumpListEntry fresh{};
-        fresh.file_path = resolved->file_path;
-        fresh.file_size = resolved->file_size;
-        fresh.write_time_100ns = resolved->write_time_100ns;
+        fresh.custom_file = resolved->custom_file;
+        fresh.auto_file = resolved->auto_file;
         fresh.icon_px = target_icon_px;
         fresh.prefer_dark = prefer_dark_theme;
         fresh.result = parsed;

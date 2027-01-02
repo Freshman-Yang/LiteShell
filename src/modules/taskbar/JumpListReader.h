@@ -10,13 +10,23 @@ class AppCatalogBridge;
 namespace liteshell::modules::taskbar {
 
 // ============================================================================
-// JumpListReader: Standard Windows CustomDestinations Jump List Protocol
-// Reads application-registered tasks and custom categories from:
+// JumpListReader: Standard Windows Jump List Protocol
+// Reads application-registered tasks, custom categories, pinned items, and
+// system-tracked Recent/Frequent destinations from:
 //   %APPDATA%\Microsoft\Windows\Recent\CustomDestinations\<CRC64(AUMID)>.customDestinations-ms
+//   %APPDATA%\Microsoft\Windows\Recent\AutomaticDestinations\<CRC64(AUMID)>.automaticDestinations-ms
 // Supports Win32 IShellLinkW items, SLDF_RUNAS_USER elevation, UWP JumpList
 // activation items, SHLoadIndirectString localization, and ms-appx/ms-appdata
 // qualified logo resolution without any application hardcoding.
 // ============================================================================
+
+enum class JumpListCategoryKind : uint8_t {
+    Custom = 0,
+    Pinned = 1,
+    Recent = 2,
+    Frequent = 3,
+    Tasks = 4,
+};
 
 struct JumpListEntry {
     std::wstring label;
@@ -32,14 +42,15 @@ struct JumpListEntry {
 };
 
 struct JumpListCategory {
-    std::wstring title;         // Custom category heading (empty for Tasks category)
-    bool is_tasks = false;
+    JumpListCategoryKind kind = JumpListCategoryKind::Custom;
+    std::wstring title;         // Custom category heading (empty for built-in kinds)
+    bool is_tasks = false;      // Convenience mirror of (kind == JumpListCategoryKind::Tasks)
     std::vector<JumpListEntry> items;
 };
 
 struct AppJumpList {
     std::wstring resolved_aumid;
-    std::vector<JumpListCategory> categories; // Custom categories first, Tasks last (closest to taskbar)
+    std::vector<JumpListCategory> categories; // Pinned/Custom/Known first, Tasks last (closest to taskbar)
 
     [[nodiscard]] bool Empty() const noexcept {
         return categories.empty();
@@ -52,8 +63,8 @@ public:
     // polynomial 0x92C64265D32139A4) over uppercased UTF-16LE bytes of app_id.
     [[nodiscard]] static uint64_t ComputeAppIdHash(std::wstring_view app_id);
 
-    // Resolves the matching CustomDestinations file for a taskbar app group and returns
-    // its parsed categories and items (cached by file path + size + LastWriteTime).
+    // Resolves the matching CustomDestinations / AutomaticDestinations files for a taskbar
+    // app group and returns merged categories and items (cached by file stamps).
     [[nodiscard]] static AppJumpList QueryForAppGroup(
         const TaskbarAppGroup& group,
         const shell_view::AppCatalogBridge* app_catalog = nullptr,
